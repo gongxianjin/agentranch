@@ -1,11 +1,14 @@
 pub mod action;
 pub mod approval;
 pub mod connection_settings;
+pub mod exit_status;
 pub mod launch;
 pub mod pending;
 pub mod projects;
 pub mod project_activity;
+pub mod skills;
 pub mod worker_settings;
+pub mod settings_wizard;
 mod worker_submit;
 pub mod theme;
 use worker_submit::WorkerSubmitGate;
@@ -16,6 +19,22 @@ use std::{collections::VecDeque, sync::Arc, time::{Duration, SystemTime, UNIX_EP
 use agentranch::{api::backend::Backend, config::Mode, core::{provision_ledger::LedgerState, service::{validate_provision_input, AppSnapshot, ProvisionRequest, ServiceError, ServiceHandle, ServiceOptions, UiCommand, SubmitError, Readiness, RunView}}};
 use serde_json::Value;
 use eframe::egui::{self, RichText};
+
+/// Page label of the settings wizard, used by the "第 N / M 页" line so the
+/// current page is named even when its fields are empty.
+fn settings_page_title(
+    page: settings_wizard::Page,
+    workers: &[connection_settings::ConfiguredWorker],
+) -> String {
+    match page {
+        settings_wizard::Page::Model => "模型配置".to_owned(),
+        settings_wizard::Page::Worker(index) => match workers.get(index) {
+            Some(worker) => format!("Worker 配置机：{}", worker.role.label()),
+            None => "Worker 配置机".to_owned(),
+        },
+        settings_wizard::Page::Summary => "确认与保存".to_owned(),
+    }
+}
 
 /// Convert only the validator's stable, non-secret categories into actionable
 /// novice-facing copy. Unknown diagnostics stay generic so arbitrary helper or
@@ -153,6 +172,9 @@ pub struct Workbench {
     connection_settings_store: connection_settings::ConnectionSettingsStore,
     gateway_worker: String,
     onboarding_form_open: bool,
+    /// Which page of the settings wizard is open. The model section and each
+    /// worker live on their own page so their saves cannot be confused.
+    settings_step: settings_wizard::Wizard,
     onboarding_input_error: Option<String>,
     onboarding_failure: Option<(String, String)>,
     onboarding_reprepare_requested: bool,
@@ -164,15 +186,78 @@ pub struct Workbench {
     confirm_close: bool,
     closing: bool,
     close_requested: bool,
+    close_reason: Option<exit_status::CloseReason>,
     projects: projects::Projects,
+    /// "技能" area: import/list/preview/bind. Display state only; the store is
+    /// the core's.
+    skills: skills::SkillsPanel,
     diagnostics: bool,
     project_diagnostics: bool,
+    /// Per-run abandon form state (reason text and force checkbox), keyed by run
+    /// id. Abandon requires a human reason, so it is a small inline form rather
+    /// than a one-click button.
+    abandon_reason: String,
+    abandon_force: bool,
+    abandon_for: Option<String>,
     #[cfg(test)]
     snapshot_override: Option<AppSnapshot>,
 }
 impl Workbench {
     pub fn new(options: ServiceOptions, ctx: &egui::Context) -> anyhow::Result<Self> {
-        Self::new_inner(options, ctx, None)
+        Self::new_inner(options, ctx, None, None)
+    }
+
+    /// M2 backend selection: when `api` is `Some(url)` or a `--real` launch finds
+    /// a live `api-endpoint.json` under the state dir, attach an HTTP `Backend`
+    /// to the daemon instead of holding the engine in-process. `AGENTRANCH_BACKEND=inproc`
+    /// forces the in-process path (rollback, design §8.3). Provisioner/factory
+    /// seams are unavailable in HTTP mode — the daemon owns provisioning.
+    pub fn new_with_backend(
+        options: ServiceOptions,
+        api: Option<String>,
+        ctx: &egui::Context,
+    ) -> anyhow::Result<Self> {
+        let force_inproc = std::env::var("AGENTRANCH_BACKEND").map(|v| v.eq_ignore_ascii_case("inproc")).unwrap_or(false);
+        Self::new_with_backend_choice(options, api, force_inproc, ctx)
+    }
+
+    /// Backend-selection decision with injectable `force_inproc` so it can be
+    /// tested without mutating the process environment (which is process-global
+    /// and racy under parallel test execution).
+    fn new_with_backend_choice(
+        options: ServiceOptions,
+        api: Option<String>,
+        force_inproc: bool,
+        ctx: &egui::Context,
+    ) -> anyhow::Result<Self> {
+        let state_dir = options.state_dir.clone();
+        let resolved = if force_inproc { None } else { api.clone() };
+        let try_discover = resolved.is_none() && !force_inproc;
+        // An explicit --api always wins (even over a missing endpoint file it will
+        // error clearly); otherwise try discovering the endpoint under the state dir.
+        if let Some(url) = resolved {
+            let backend = agentranch::api::client::HttpBackend::connect(&url, Some(state_dir.clone()))?;
+            return Ok(Self::from_backend(Box::new(backend), ctx, state_dir.display().to_string()));
+        }
+        if try_discover {
+            if let Ok(backend) = agentranch::api::client::HttpBackend::discover(&state_dir) {
+                return Ok(Self::from_backend(Box::new(backend), ctx, state_dir.display().to_string()));
+            }
+            // No live daemon and no --api: fall back to the in-process engine so a
+            // double-click still works (design §8.3 rollback; M2 keeps both).
+        }
+        Self::new_inner(options, ctx, None, None)
+    }
+
+    /// Test-only: the selection decision without touching the process env.
+    #[cfg(test)]
+    pub fn new_with_backend_for_test(
+        options: ServiceOptions,
+        api: Option<String>,
+        force_inproc: bool,
+        ctx: &egui::Context,
+    ) -> anyhow::Result<Self> {
+        Self::new_with_backend_choice(options, api, force_inproc, ctx)
     }
 
     #[cfg(test)]
@@ -181,19 +266,37 @@ impl Workbench {
         ctx: &egui::Context,
         provisioner: Box<dyn agentranch::core::provision::Provisioner>,
     ) -> anyhow::Result<Self> {
-        Self::new_inner(options, ctx, Some(provisioner))
+        Self::new_inner(options, ctx, Some(provisioner), None)
+    }
+
+    /// Test seam for the unattended GUI regression: a real provisioner and a real
+    /// transport factory pinned at a packaged `tools/`+`runtime/`, so a headless
+    /// `Workbench` can run the genuine provisioning + model path. Not used by the
+    /// shipping window (which relies on the bundled defaults).
+    #[cfg(test)]
+    pub fn new_with_provisioner_and_factory(
+        options: ServiceOptions,
+        ctx: &egui::Context,
+        provisioner: Box<dyn agentranch::core::provision::Provisioner>,
+        factory: Arc<dyn agentranch::core::service::GatewayTransportFactory>,
+    ) -> anyhow::Result<Self> {
+        Self::new_inner(options, ctx, Some(provisioner), Some(factory))
     }
 
     fn new_inner(
         options: ServiceOptions,
         ctx: &egui::Context,
         provisioner: Option<Box<dyn agentranch::core::provision::Provisioner>>,
+        factory: Option<Arc<dyn agentranch::core::service::GatewayTransportFactory>>,
     ) -> anyhow::Result<Self> {
         let repaint = ctx.clone();
         let state_dir = options.state_dir.display().to_string();
-        let service = match provisioner {
-            Some(provisioner) => ServiceHandle::spawn_with_provisioner(options, Arc::new(move || repaint.request_repaint()), provisioner)?,
-            None => ServiceHandle::spawn(options, Arc::new(move || repaint.request_repaint()))?,
+        let repaint = Arc::new(move || repaint.request_repaint());
+        let service = match (provisioner, factory) {
+            (Some(provisioner), Some(factory)) => ServiceHandle::spawn_with_clock_provisioner_and_factory(
+                options, repaint, Arc::new(agentranch::core::native_worker::clock), provisioner, factory)?,
+            (Some(provisioner), None) => ServiceHandle::spawn_with_provisioner(options, repaint, provisioner)?,
+            (None, _) => ServiceHandle::spawn(options, repaint)?,
         };
         Ok(Self::from_service(service, ctx, state_dir))
     }
@@ -221,7 +324,7 @@ impl Workbench {
         #[cfg(test)]
         let settings_store = worker_settings::SettingsStore::with_vault(std::path::Path::new(&state_dir), Box::new(settings_vault::TestVault));
         let connection_settings_store = connection_settings::ConnectionSettingsStore::new(std::path::Path::new(&state_dir));
-        let mut app = Self { service, pending: Default::default(), receipts: VecDeque::new(), selected: None, template, onboarding_model_base_url: String::new(), onboarding_model_token: String::new(), onboarding_model: String::new(), configured_workers: Vec::new(), connection_settings_store, gateway_worker: String::new(), onboarding_form_open: false, onboarding_input_error: None, onboarding_failure: None, onboarding_reprepare_requested: false, settings_store, settings_notice: None, token_origin: String::new(), state_dir, notice: None, confirm_close: false, closing: false, close_requested: false, projects: Default::default(), diagnostics: false, project_diagnostics: false, #[cfg(test)] snapshot_override: None };
+        let mut app = Self { service, pending: Default::default(), receipts: VecDeque::new(), selected: None, template, onboarding_model_base_url: String::new(), onboarding_model_token: String::new(), onboarding_model: String::new(), configured_workers: Vec::new(), connection_settings_store, gateway_worker: String::new(), onboarding_form_open: false, settings_step: settings_wizard::Wizard::new(), onboarding_input_error: None, onboarding_failure: None, onboarding_reprepare_requested: false, settings_store, settings_notice: None, token_origin: String::new(), state_dir, notice: None, confirm_close: false, closing: false, close_requested: false, close_reason: None, projects: Default::default(), skills: Default::default(), diagnostics: false, project_diagnostics: false, abandon_reason: String::new(), abandon_force: false, abandon_for: None, #[cfg(test)] snapshot_override: None };
         app.restore_connection_settings();
         // At least one worker must always be configurable; a role's fields are
         // only ever added here, never inferred from a previous single-worker form.
@@ -239,6 +342,10 @@ impl Workbench {
             app.onboarding_form_open = true;
             app.onboarding_reprepare_requested = true;
         }
+        // T3: from this point a harness can tell "open", "waiting for a close
+        // confirmation", and "shutting down" apart instead of inferring from a
+        // timeout alone.
+        app.record_exit(exit_status::ExitState::Open, None, 0);
         app
     }
 
@@ -287,14 +394,19 @@ impl Workbench {
         }
     }
 
+    /// The model section exactly as it would be saved, shared by the settings
+    /// wizard pages and the save path so the two cannot drift apart.
+    fn draft_model_settings(&self) -> connection_settings::ModelSettings {
+        connection_settings::ModelSettings {
+            base_url: self.onboarding_model_base_url.trim().into(),
+            api_key: self.onboarding_model_token.clone(),
+            model: self.onboarding_model.trim().into(),
+        }
+    }
     fn save_connection_settings(&mut self) -> bool {
         let settings = connection_settings::ConnectionSettings {
             schema: connection_settings::CURRENT_SCHEMA,
-            model: connection_settings::ModelSettings {
-                base_url: self.onboarding_model_base_url.trim().into(),
-                api_key: self.onboarding_model_token.clone(),
-                model: self.onboarding_model.trim().into(),
-            },
+            model: self.draft_model_settings(),
             workers: self.configured_workers.clone(),
         };
         match self.connection_settings_store.save(&settings) {
@@ -308,6 +420,14 @@ impl Workbench {
     }
     fn record_result(&mut self, request_id: u64, action: String, result: Result<Value, ServiceError>) {
         let is_provision = action == "worker-provision";
+        // Skill receipts feed the panel's own state (list, preview, binding) and
+        // may ask for one follow-up read (a list after import/delete, a binding
+        // after a save). The request's pending key is already released.
+        let skill_follow = if action.starts_with("skills:") || action.starts_with("project-skills:") {
+            self.skills.apply_result(&action, &result)
+        } else {
+            Vec::new()
+        };
         let (detail, diagnostic_detail, failed) = match result {
             Ok(value) => {
                 if is_provision {
@@ -343,6 +463,7 @@ impl Workbench {
         };
         self.receipts.push_front(Receipt { id: request_id, action, detail, diagnostic_detail, failed });
         self.receipts.truncate(20);
+        for (key, command) in skill_follow { self.send(key, command); }
     }
 
     pub fn poll(&mut self) {
@@ -462,18 +583,6 @@ impl Workbench {
         self.onboarding_input_error = None;
     }
 
-    fn password_text_edit_with_copy(ui: &mut egui::Ui, value: &mut String) {
-        let output = egui::TextEdit::singleline(value).password(true).show(ui);
-        let copy_requested = ui.input(|input| {
-            input.events.iter().any(|event| matches!(event, egui::Event::Copy))
-        });
-        if copy_requested {
-            if let Some(range) = output.cursor_range.filter(|range| !range.is_empty()) {
-                ui.ctx().copy_text(range.slice_str(value).to_owned());
-            }
-        }
-    }
-
     #[cfg(test)]
     pub fn reprepare_for_test(&mut self) { self.reopen_onboarding_form(); }
 
@@ -499,13 +608,14 @@ impl Workbench {
             // eframe exits at the end of this frame unless closure is cancelled.
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if !self.closing {
-                if snapshot.unfinished > 0 || self.pending_count() > 0 { self.confirm_close = true; }
-                else { self.begin_close(); }
+                if snapshot.unfinished > 0 || self.pending_count() > 0 { self.request_close_confirmation(snapshot.unfinished); }
+                else { self.begin_close(exit_status::CloseReason::Normal, snapshot.unfinished); }
             }
         }
         if self.closing {
             if !snapshot.running && self.pending_count() == 0 {
                 if !self.close_requested {
+                    self.record_exit(exit_status::ExitState::Closed, self.close_reason, snapshot.unfinished);
                     self.close_requested = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -523,13 +633,20 @@ impl Workbench {
                 ui.label(format!("服务：{}", if self.diagnostics { readiness(&snapshot.readiness) } else if snapshot.running { "后台运行；执行依赖见项目阻塞" } else { "后台已停止" }));
                 ui.label(format!("等待回执：{}", self.pending_count()));
                 if ui.button("项目工作流").clicked() { self.diagnostics = false; self.project_diagnostics = false; }
+                if ui.button(if self.skills.open { "收起技能" } else { "技能" }).clicked() {
+                    self.skills.open = !self.skills.open;
+                    if self.skills.open {
+                        self.skills.set_projects(&snapshot.projects);
+                        self.send("skills:list".into(), UiCommand::SkillsList);
+                    }
+                }
                 if ui.button("高级 · 本地诊断").clicked() { self.diagnostics = true; self.project_diagnostics = false; }
                 if self.diagnostics && snapshot.mode == Mode::Local {
                     self.button(ui, "启动本地体验", matches!(snapshot.readiness, Readiness::NotStarted | Readiness::NotReady), "start".into(), UiCommand::StartLocal);
                 }
                 if ui.button("关闭工作台").clicked() {
-                    if snapshot.unfinished > 0 || self.pending_count() > 0 { self.confirm_close = true; }
-                    else { self.begin_close(); }
+                    if snapshot.unfinished > 0 || self.pending_count() > 0 { self.request_close_confirmation(snapshot.unfinished); }
+                    else { self.begin_close(exit_status::CloseReason::Normal, snapshot.unfinished); }
                 }
             });
             if !self.diagnostics && snapshot.mode == Mode::Local { ui.small("本地体验仅用于可选诊断；项目真实执行不会回退到模拟 AO / Reason / 模型。"); }
@@ -571,6 +688,14 @@ impl Workbench {
                 });
             }
             let receipts: Vec<_> = self.receipts.iter().map(|r| (format!("#{} {} · {}", r.id, r.action, if r.failed { "失败" } else { "核心已返回" }), if self.diagnostics { r.diagnostic_detail.clone() } else { r.detail.clone() })).collect();
+            if self.skills.open {
+                self.skills.set_projects(&snapshot.projects);
+                let mut skill_commands = Vec::new();
+                egui::Panel::top("skills-panel").resizable(true).default_size(320.).show(ui, |ui| {
+                    skill_commands = self.skills.show(ui);
+                });
+                for (key, command) in skill_commands { self.send(key, command); }
+            }
             for (key, command) in self.projects.show(ui, &snapshot, &self.pending, &receipts, self.diagnostics) { self.send(key, command); }
         } else if self.project_diagnostics {
             egui::Panel::top("advanced-kind").show(ui, |ui| {
@@ -651,8 +776,11 @@ impl Workbench {
                 ui.label(format!("{} 个未完成任务，{} 个请求等待回执。", snapshot.unfinished, self.pending_count()));
                 ui.label("关闭只停止本地工作台，不证明远端已取消。未确认的任务可能继续，重开后可能显示 UNKNOWN。");
                 ui.horizontal(|ui| {
-                    if ui.button("继续查看").clicked() { self.confirm_close = false; }
-                    if ui.button("仍然关闭").clicked() { self.begin_close(); }
+                    if ui.button("继续查看").clicked() {
+                        self.confirm_close = false;
+                        self.record_exit(exit_status::ExitState::Open, None, snapshot.unfinished);
+                    }
+                    if ui.button("仍然关闭").clicked() { self.begin_close(exit_status::CloseReason::Confirmed, snapshot.unfinished); }
                 });
             });
         }
@@ -726,6 +854,9 @@ impl Workbench {
         self.onboarding_reprepare_requested = false;
         for worker in &mut self.configured_workers { worker.password.clear(); }
         self.onboarding_model_token.clear();
+        // Reopening always starts on the model page again.
+        self.settings_step = settings_wizard::Wizard::new();
+        self.onboarding_input_error = None;
     }
 
     fn render_connection_settings(&mut self, ctx: &egui::Context, snapshot: &AppSnapshot) {
@@ -733,7 +864,11 @@ impl Workbench {
             let viewport = ctx.content_rect().size();
             ui.set_width((viewport.x - 64.).clamp(280., 720.));
             ui.heading("连接 Linux Worker");
-            let body_height = (viewport.y - 190.).clamp(120., 640.);
+            let body_height = (viewport.y - 250.).clamp(120., 640.);
+            // Page geometry is needed by the body and by the footer below it.
+            let mut worker_count = self.configured_workers.len();
+            self.settings_step.clamp(worker_count);
+            let mut total = settings_wizard::Wizard::pages(worker_count).len();
             egui::ScrollArea::vertical().id_salt("connection-settings-body")
                 .max_height(body_height).show(ui, |ui| {
             if let Some(notice) = &self.settings_notice { ui.label(notice); }
@@ -742,112 +877,195 @@ impl Workbench {
             if snapshot.gateway.as_ref().is_some_and(|gateway| gateway.credentials_available) { ui.small("已连接的 Worker 不会被替换；如需更换，请关闭并重新打开工作台。"); }
             if snapshot.gateway.as_ref().is_some_and(|gateway| !gateway.credentials_available) { ui.small("会话已超时；本次重新准备会创建新的隔离输出，不会删除旧远端残留。"); }
             ui.small("支持 Ctrl+C/Ctrl+V：可从记事本复制内容后粘贴到任意输入框。");
-
-            ui.separator();
-            ui.heading("模型配置");
-            ui.small("三项：模型服务地址、API key、默认模型。全部明文保存在本机配置文件。");
-            ui.horizontal(|ui| {
-                ui.label("模型服务地址");
-                if ui.text_edit_singleline(&mut self.onboarding_model_base_url).changed() && !self.token_origin.is_empty() {
-                    self.onboarding_model_token.clear();
-                    self.token_origin.clear();
-                    self.settings_notice = Some("服务地址已改变，请重新输入 API key；旧保存配置尚未改变。".into());
-                }
-                ui.small("例如 https://boapi.uno:18317；必须是 HTTPS origin");
-            });
-            ui.horizontal(|ui| {
-                ui.label("API key");
-                Self::password_text_edit_with_copy(ui, &mut self.onboarding_model_token);
-                ui.small("明文保存在本机配置文件，不写入日志或回执");
-            });
-            ui.horizontal(|ui| {
-                ui.label("默认模型");
-                ui.text_edit_singleline(&mut self.onboarding_model);
-                ui.small("例如 gpt-6.1-sol");
-            });
-
-            ui.separator();
-            ui.heading("Worker 配置机");
-            ui.small("四台固定角色，各一台：拆分 → 开发 → 测试 → 审查。每组含 IP、账号、密码。");
             ui.small("当前版本只连接并执行列表中的第一台 Worker；其余角色仅保存配置，尚不参与调度。");
-            for role in connection_settings::WorkerRole::ALL {
-                let label = role.label();
-                let Some(index) = self.configured_workers.iter().position(|worker| worker.role == role) else { continue; };
-                egui::Frame::group(ui.style()).inner_margin(6).show(ui, |ui| {
+            ui.small("Windows 只负责控制和显示；任务负载、模型调用和资源门禁在 Linux Worker 上执行。");
+
+            ui.separator();
+            // One page per section: the model's three fields, then one page per
+            // configured worker, then a review page. A page never shows another
+            // page's fields, so saving one section cannot be confused with
+            // another; the save itself still writes one settings file.
+            let page = self.settings_step.page(worker_count);
+            ui.small(format!(
+                "第 {} / {} 页 · {}",
+                self.settings_step.step() + 1,
+                total,
+                settings_page_title(page, &self.configured_workers),
+            ));
+            match page {
+                settings_wizard::Page::Model => {
+                    ui.heading("模型配置");
+                    ui.small("三项：模型服务地址、API key、默认模型。全部明文保存在本机配置文件。");
                     ui.horizontal(|ui| {
-                        ui.strong(format!("角色：{label}"));
-                        if ui.small_button("移除").clicked() { self.configured_workers.remove(index); }
-                    });
-                    let worker = &mut self.configured_workers[index];
-                    ui.horizontal(|ui| {
-                        ui.label("IP");
-                        ui.text_edit_singleline(&mut worker.host);
-                        ui.small("例如 192.168.1.20");
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("账号");
-                        ui.text_edit_singleline(&mut worker.username);
-                        ui.small("通常为 root");
+                        ui.label("模型服务地址");
+                        if ui.text_edit_singleline(&mut self.onboarding_model_base_url).changed() && !self.token_origin.is_empty() {
+                            self.onboarding_model_token.clear();
+                            self.token_origin.clear();
+                            self.settings_notice = Some("服务地址已改变，请重新输入 API key；旧保存配置尚未改变。".into());
+                        }
+                        ui.small("例如 https://boapi.uno:18317；必须是 HTTPS origin");
                     });
                     ui.horizontal(|ui| {
-                        ui.label("密码");
-                        Self::password_text_edit_with_copy(ui, &mut worker.password);
-                        ui.small("明文保存；不写入日志或回执");
+                        ui.label("API key");
+                        ui.text_edit_singleline(&mut self.onboarding_model_token);
+                        ui.small("明文输入并保存在本机配置文件，不写入日志或回执");
                     });
-                });
-            }
-            let addable: Vec<_> = connection_settings::WorkerRole::ALL.iter()
-                .copied().filter(|role| !self.configured_workers.iter().any(|worker| worker.role == *role)).collect();
-            if addable.is_empty() {
-                ui.small("四个角色已全部配置；如需更换，请先移除对应角色。");
-            } else {
-                ui.horizontal(|ui| {
-                    if ui.button("＋ 添加 Worker").clicked() {
-                        self.configured_workers.push(connection_settings::ConfiguredWorker {
-                            id: format!("worker-{}", addable[0].as_str()), role: addable[0],
-                            host: String::new(), username: "root".into(), password: String::new(),
+                    ui.horizontal(|ui| {
+                        ui.label("默认模型");
+                        ui.text_edit_singleline(&mut self.onboarding_model);
+                        ui.small("例如 gpt-6.1-sol");
+                    });
+                }
+                settings_wizard::Page::Worker(index) => {
+                    ui.heading(match self.configured_workers.get(index) {
+                        Some(worker) => format!("Worker 配置机：{}", worker.role.label()),
+                        None => "Worker 配置机".to_owned(),
+                    });
+                    ui.small("四台固定角色，各一台：拆分 → 开发 → 测试 → 审查。每页含 IP、账号、密码。");
+                    let mut remove = false;
+                    match self.configured_workers.get_mut(index) {
+                        Some(worker) => {
+                            ui.horizontal(|ui| {
+                                ui.label("IP");
+                                ui.text_edit_singleline(&mut worker.host);
+                                ui.small("例如 192.168.1.20");
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("账号");
+                                ui.text_edit_singleline(&mut worker.username);
+                                ui.small("通常为 root");
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("密码");
+                                ui.text_edit_singleline(&mut worker.password);
+                                ui.small("明文输入并保存；不写入日志或回执");
+                            });
+                            remove = ui.small_button("移除这台 Worker").clicked();
+                        }
+                        None => {
+                            ui.colored_label(theme::WARN, "这台 Worker 已不存在；请返回上一页。");
+                        }
+                    }
+                    if remove {
+                        self.configured_workers.remove(index);
+                        self.onboarding_input_error = None;
+                        self.settings_step.clamp(self.configured_workers.len());
+                    }
+                }
+                settings_wizard::Page::Summary => {
+                    let model = self.draft_model_settings();
+                    let base_url = if model.base_url.is_empty() { "（未填写服务地址）" } else { model.base_url.as_str() };
+                    let model_name = if model.model.is_empty() { "（未填写默认模型）" } else { model.model.as_str() };
+                    ui.heading("确认与保存");
+                    ui.small("模型与每台 Worker 分页填写；保存只写一份本机配置文件，不改变当前连接状态。");
+                    ui.label(format!(
+                        "{} 模型配置：{base_url} · {model_name}",
+                        if model.validate_shape() { "✓" } else { "✗" },
+                    ));
+                    for (index, worker) in self.configured_workers.iter().enumerate() {
+                        let host = if worker.host.trim().is_empty() { "（未填写 IP）" } else { worker.host.trim() };
+                        ui.label(format!(
+                            "{} {}：{host} · {}",
+                            if worker.validate_shape() { "✓" } else { "✗" },
+                            format!("Worker 配置机 {}/{}（{}）", index + 1, worker_count, worker.role.label()),
+                            worker.username.trim(),
+                        ));
+                    }
+                    let addable: Vec<_> = connection_settings::WorkerRole::ALL.iter()
+                        .copied().filter(|role| !self.configured_workers.iter().any(|worker| worker.role == *role)).collect();
+                    if addable.is_empty() {
+                        ui.small("四个角色已全部配置；如需更换，请先移除对应角色。");
+                    } else {
+                        ui.horizontal(|ui| {
+                            if ui.button("＋ 添加 Worker").clicked() {
+                                self.configured_workers.push(connection_settings::ConfiguredWorker {
+                                    id: format!("worker-{}", addable[0].as_str()), role: addable[0],
+                                    host: String::new(), username: "root".into(), password: String::new(),
+                                });
+                                // The new worker has its own page just before this
+                                // one: land on it so its fields can be filled now.
+                                self.settings_step.clamp(self.configured_workers.len());
+                            }
+                            ui.small(format!("下一个可添加角色：{}", addable[0].label()));
                         });
                     }
-                    ui.small(format!("下一个可添加角色：{}", addable[0].label()));
-                });
-            }            ui.small("Windows 只负责控制和显示；任务负载、模型调用和资源门禁在 Linux Worker 上执行。");
-            });
-            ui.separator();
-            let ready = !self.pending.contains("worker-provision");
-            if ui.add_enabled(ready, egui::Button::new("保存配置")).clicked() { self.save_connection_settings(); }
-            if ui.add_enabled(ready, egui::Button::new(if self.pending.contains("worker-provision") { "正在准备 Worker（等待回执）" } else { "自动准备并连接 Worker" })).clicked() {
-                let Some(worker) = self.configured_workers.first() else {
-                    self.onboarding_input_error = Some("至少配置一台 Worker".into());
-                    return;
-                };
-                let request = ProvisionRequest {
-                    host: worker.host.trim().into(),
-                    root_user: worker.username.trim().into(),
-                    root_password: worker.password.as_bytes().to_vec(),
-                    model_base_url: self.onboarding_model_base_url.trim().into(),
-                    model_token: self.onboarding_model_token.as_bytes().to_vec(),
-                    model: self.onboarding_model.trim().into(),
-                };
-                match validate_provision_input(&request) {
-                    Ok(()) => {
-                        if !self.save_connection_settings() { return; }
-                        self.onboarding_input_error = None;
-                        self.onboarding_failure = None;
-                        self.onboarding_reprepare_requested = false;
-                        self.send("worker-provision".into(), UiCommand::ProvisionWorker { request });
-                        for worker in &mut self.configured_workers { worker.password.clear(); }
-                        self.onboarding_model_token.clear();
-                    }
-                    Err(error) => self.onboarding_input_error = Some(onboarding_input_error_copy(&error)),
                 }
             }
-            if ui.button("关闭设置").clicked() { self.dismiss_connection_settings(); }
+            // Section-scoped status: a page comments only on its own fields, so
+            // a half-filled worker page cannot look like a broken model section.
+            // Kept neutral (small text, not the warning colour) because a fresh
+            // page is empty by definition and has nothing to apologise for.
+            if let Err(copy) = settings_wizard::validate_page(page, &self.draft_model_settings(), &self.configured_workers) {
+                ui.small(copy);
+            }
+            });
+            // A page may have added or removed a worker above; the footer must
+            // act on the page list as it is now, not as it was before the body.
+            worker_count = self.configured_workers.len();
+            total = settings_wizard::Wizard::pages(worker_count).len();
+            self.settings_step.clamp(worker_count);
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.add_enabled(self.settings_step.step() > 0, egui::Button::new("上一步")).clicked() {
+                    self.onboarding_input_error = None;
+                    self.settings_step.back();
+                }
+                if ui.add_enabled(self.settings_step.step() + 1 < total, egui::Button::new("下一步")).clicked() {
+                    self.onboarding_input_error = None;
+                    self.settings_step.next(worker_count);
+                }
+                if ui.button("关闭设置").clicked() { self.dismiss_connection_settings(); }
+            });
+            let ready = !self.pending.contains("worker-provision");
+            ui.horizontal(|ui| {
+                if ui.add_enabled(ready, egui::Button::new("保存配置")).clicked() { self.save_connection_settings(); }
+                if ui.add_enabled(ready, egui::Button::new(if self.pending.contains("worker-provision") { "正在准备 Worker（等待回执）" } else { "自动准备并连接 Worker" })).clicked() {
+                    let Some(worker) = self.configured_workers.first() else {
+                        self.onboarding_input_error = Some("至少配置一台 Worker".into());
+                        return;
+                    };
+                    let request = ProvisionRequest {
+                        host: worker.host.trim().into(),
+                        root_user: worker.username.trim().into(),
+                        root_password: worker.password.as_bytes().to_vec(),
+                        model_base_url: self.onboarding_model_base_url.trim().into(),
+                        model_token: self.onboarding_model_token.as_bytes().to_vec(),
+                        model: self.onboarding_model.trim().into(),
+                    };
+                    match validate_provision_input(&request) {
+                        Ok(()) => {
+                            if !self.save_connection_settings() { return; }
+                            self.onboarding_input_error = None;
+                            self.onboarding_failure = None;
+                            self.onboarding_reprepare_requested = false;
+                            self.send("worker-provision".into(), UiCommand::ProvisionWorker { request });
+                            for worker in &mut self.configured_workers { worker.password.clear(); }
+                            self.onboarding_model_token.clear();
+                        }
+                        Err(error) => self.onboarding_input_error = Some(onboarding_input_error_copy(&error)),
+                    }
+                }
+            });
         });
         if response.should_close() { self.dismiss_connection_settings(); }
     }
-    fn begin_close(&mut self) {
+    /// Record one close-path state in `--state-dir`. Best effort by design: a
+    /// failed write leaves the previous record in place and the harness reads
+    /// the situation as unrecorded rather than as whatever it might have been.
+    fn record_exit(&self, state: exit_status::ExitState, reason: Option<exit_status::CloseReason>, unfinished: usize) {
+        exit_status::record(std::path::Path::new(&self.state_dir), state, reason, unfinished, self.pending_count());
+    }
+    fn request_close_confirmation(&mut self, unfinished: usize) {
+        if !self.confirm_close {
+            self.confirm_close = true;
+            self.record_exit(exit_status::ExitState::CloseConfirmPending, None, unfinished);
+        }
+    }
+    fn begin_close(&mut self, reason: exit_status::CloseReason, unfinished: usize) {
         self.confirm_close = false;
+        self.close_reason = Some(reason);
         self.closing = true;
+        self.record_exit(exit_status::ExitState::Closing, Some(reason), unfinished);
         self.service.disconnect();
     }
     fn run_detail(&mut self, ui: &mut egui::Ui, view: &RunView) {
@@ -863,6 +1081,45 @@ impl Workbench {
             self.button(ui, "重试", view.can_retry, format!("retry:{}", r.id), UiCommand::Retry { run_id: r.id.clone(), attempt: r.attempt });
             self.button(ui, "取消任务", view.can_cancel, format!("cancel:{}", r.id), UiCommand::Cancel { run_id: r.id.clone() });
         });
+        // Run reattach (T5): query the worker's ledger, take over what it proves,
+        // or abandon with a human reason. Query and takeover are one-click; abandon
+        // collects a reason (and an optional force flag) first, because it releases
+        // the slot without exit proof.
+        if view.can_query || view.can_takeover || view.can_abandon {
+            ui.horizontal_wrapped(|ui| {
+                self.button(ui, "查询 Worker 账本", view.can_query, format!("run_query:{}", r.id), UiCommand::RunQuery { run_id: r.id.clone() });
+                self.button(ui, "接管已证明的结果", view.can_takeover, format!("run_takeover:{}", r.id), UiCommand::RunTakeover { run_id: r.id.clone(), query_message_id: format!("gui-takeover:{}", r.id) });
+                if view.can_abandon {
+                    let open = self.abandon_for.as_deref() == Some(r.id.as_str());
+                    if ui.add_enabled(!open, egui::Button::new("放弃任务…")).clicked() {
+                        self.abandon_for = Some(r.id.clone());
+                        self.abandon_reason.clear();
+                        self.abandon_force = false;
+                    }
+                }
+            });
+            if self.abandon_for.as_deref() == Some(r.id.as_str()) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("放弃原因（必填）：");
+                    ui.text_edit_singleline(&mut self.abandon_reason);
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut self.abandon_force, "强制（worker 账本仍显示执行中）");
+                    let reason = self.abandon_reason.trim().to_owned();
+                    let can_submit = !reason.is_empty() && !self.pending.contains(&format!("run_abandon:{}", r.id));
+                    if ui.add_enabled(can_submit, egui::Button::new("确认放弃")).clicked() {
+                        self.send(format!("run_abandon:{}", r.id), UiCommand::RunAbandon {
+                            run_id: r.id.clone(), reason, force: self.abandon_force,
+                            query_message_id: Some(format!("gui-abandon:{}", r.id)),
+                        });
+                        self.abandon_for = None;
+                        self.abandon_reason.clear();
+                        self.abandon_force = false;
+                    }
+                    if ui.button("取消").clicked() { self.abandon_for = None; }
+                });
+            }
+        }
         for (label, field) in [("创建", "created_at"), ("实际进度", "progress_at"), ("实际联系", "contact_at")] {
             ui.small(format!("{label}：{}", r.detail.get(field).and_then(|v| v.as_u64()).map(stamp).unwrap_or_else(|| "未观测".into())));
         }

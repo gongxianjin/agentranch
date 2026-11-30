@@ -73,7 +73,7 @@ class WindowsPackagingCliTests(unittest.TestCase):
         self.metadata.write_text(json.dumps(metadata), encoding="utf-8")
 
         self.binary_dir.mkdir()
-        for binary in ("agentranch.exe", "aw-cli.exe"):
+        for binary in ("agentranch.exe", "aw-cli.exe", "agentranchd.exe"):
             (self.binary_dir / binary).write_bytes(b"MZ" + binary.encode("ascii"))
         canonical = json.dumps(inventory["files"], sort_keys=True, separators=(",", ":")).encode("utf-8")
         self.build_identity.write_text(json.dumps({
@@ -88,7 +88,7 @@ class WindowsPackagingCliTests(unittest.TestCase):
                     "sha256": hashlib.sha256((self.binary_dir / binary).read_bytes()).hexdigest(),
                     "bytes": (self.binary_dir / binary).stat().st_size,
                 }
-                for binary in ("agentranch.exe", "aw-cli.exe")
+                for binary in ("agentranch.exe", "aw-cli.exe", "agentranchd.exe")
             },
         }), encoding="utf-8")
         self.system_dir.mkdir(parents=True)
@@ -532,7 +532,7 @@ class WindowsPackagingCliTests(unittest.TestCase):
         manifest = json.loads((package_dir / "PACKAGE-MANIFEST.json").read_text(encoding="utf-8"))
 
         self.assertEqual(manifest["status"], "PACKAGE_CREATED_RUNTIME_NOT_YET_VERIFIED")
-        self.assertEqual(set(manifest["executables"]), {"agentranch.exe", "aw-cli.exe"})
+        self.assertEqual(set(manifest["executables"]), {"agentranch.exe", "aw-cli.exe", "agentranchd.exe"})
         self.assertTrue((package_dir / "README.md").is_file())
         self.assertEqual((package_dir / "BUILD-IDENTITY.json").read_bytes(), self.build_identity.read_bytes())
         for binary, spec in manifest["executables"].items():

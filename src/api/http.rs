@@ -21,7 +21,11 @@ use crate::{
     },
     config::Mode,
     connection_settings::{ConnectionSettings, ConnectionSettingsStore},
-    core::service::UiCommand,
+    core::{
+        service::UiCommand,
+        skill_package,
+        skills::{self, SKILL_UPLOAD_LIMIT},
+    },
 };
 use bytes::Bytes;
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full};
@@ -170,6 +174,24 @@ impl EventHubAccess {
         lock_hub(&self.hub).head()
     }
 
+    /// Blocks until the hub has published at least one frame, then returns
+    /// `true`; `false` once `timeout` elapses without a publication. A frame
+    /// published before the call counts. Synchronous by design: the daemon
+    /// calls this before its async runtime exists.
+    pub fn wait_for_publication(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.head() >= 1 {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(2)));
+        }
+    }
+
     pub fn published_view(&self) -> PublishedView {
         lock_hub(&self.hub).published_view()
     }
@@ -254,6 +276,19 @@ async fn handle_request(request: Request<Incoming>, app: Arc<HttpApp>) -> Respon
     }
     if path == "/v1/settings/connection" {
         return settings(request, app).await;
+    }
+    if path == "/v1/skills" {
+        return skills_collection(request, app).await;
+    }
+    if let Some(id) = path.strip_prefix("/v1/skills/") {
+        let id = id.to_owned();
+        return skill_item(request, app, id).await;
+    }
+    if let Some(rest) = path.strip_prefix("/v1/projects/") {
+        if let Some(project) = rest.strip_suffix("/skills") {
+            let project = project.to_owned();
+            return project_skills(request, app, project).await;
+        }
     }
     if path.starts_with("/v1/artifacts/") {
         return artifact(request, app).await;
@@ -446,6 +481,320 @@ async fn settings(request: Request<Incoming>, app: Arc<HttpApp>) -> Response<Res
     }
 }
 
+/// One JSON error with a stable code, in the same envelope as every other
+/// application error (`{code, message, next_step}`). The detail a validator
+/// carries stays server-side: it can quote the uploaded bundle, and this
+/// module never echoes request content.
+fn coded_error(status: StatusCode, code: &str, message: &str, next_step: &str) -> Response<ResponseBody> {
+    json_response(
+        status,
+        &json!({"error": {"code": code, "message": message, "next_step": next_step}}),
+    )
+}
+
+fn skill_json(record: &skills::SkillRecord) -> Value {
+    record.view()
+}
+
+/// Store errors from a route that takes a client-supplied id are client
+/// errors; anything else (`bad_index`, `io`) is server state and must not be
+/// reported as the client's fault.
+fn skill_id_error(error: skills::SkillError) -> Response<ResponseBody> {
+    match error.code {
+        "bad_id" => coded_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            error.code,
+            "技能标识无效",
+            "使用 name@<sha256 前 12 位> 形式的技能标识重试",
+        ),
+        // The stored file no longer matches the index it was imported with.
+        // Local tampering, still a conflict the client must see, not a 500.
+        "skill_file_changed" => coded_error(
+            StatusCode::CONFLICT,
+            error.code,
+            "技能文件与索引不一致",
+            "重新导入该技能包后再试",
+        ),
+        // A project still binds this version; delete refuses rather than leave
+        // a binding the next dispatch cannot satisfy.
+        "skill_in_use" => coded_error(
+            StatusCode::CONFLICT,
+            error.code,
+            "技能已被项目绑定，先解除绑定",
+            "先在绑定该技能的项目中移除它，再删除",
+        ),
+        _ => internal(),
+    }
+}
+
+/// Bundle-validation codes are the caller's ZIP being wrong: a 422 with the
+/// store's stable code is honest. Any other code the store returns (`io`,
+/// `bad_index`) means the store itself could not be read or written, and a 422
+/// would tell a caller holding a valid bundle to keep fixing it.
+fn bundle_rejection(error: skills::SkillError) -> Response<ResponseBody> {
+    if is_bundle_fault(error.code) {
+        coded_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            error.code,
+            "技能包被拒绝",
+            "按技能包规范修正 ZIP 内容后重新上传",
+        )
+    } else {
+        internal()
+    }
+}
+
+const BUNDLE_FAULTS: &[&str] = &[
+    // archive container
+    "bad_zip",
+    "entry_count",
+    "not_utf8",
+    "encrypted",
+    "unsupported_compression",
+    "crc_mismatch",
+    "size_mismatch",
+    "duplicate_path",
+    "mixed_roots",
+    "bad_extension",
+    "symlink",
+    "device",
+    // bundle shape re-checked by the store before writing
+    "missing_skill_md",
+    "missing_frontmatter",
+    "bad_name",
+    "bad_description",
+    "unsafe_path",
+    "file_too_large",
+    "total_too_large",
+];
+
+fn is_bundle_fault(code: &str) -> bool {
+    BUNDLE_FAULTS.contains(&code)
+}
+
+/// A binding request is judged by these codes: the id, the reference set or the
+/// prompt budget is the caller's to fix. `io` / `bad_index` / `bad_binding` are
+/// store state and answer 500 instead of blaming the request.
+fn binding_rejection(error: skills::SkillError) -> Response<ResponseBody> {
+    if is_binding_fault(error.code) {
+        coded_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            error.code,
+            "技能绑定被拒绝",
+            "按错误码修正绑定请求后重试",
+        )
+    } else {
+        internal()
+    }
+}
+
+const BINDING_FAULTS: &[&str] = &[
+    "bad_id",
+    "unknown_skill",
+    "private_unconfirmed",
+    "duplicate_skill",
+    "duplicate_name",
+    "too_many_skills",
+    "skill_budget",
+    // The stored file no longer matches its index entry; re-import fixes it.
+    "skill_file_changed",
+];
+
+fn is_binding_fault(code: &str) -> bool {
+    BINDING_FAULTS.contains(&code)
+}
+
+fn skill_json_content_type(value: Option<&HeaderValue>) -> bool {
+    value.and_then(|value| value.to_str().ok()).is_some_and(|value| {
+        value.split(';').next().is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/zip"))
+    })
+}
+
+/// `POST /v1/skills` uploads one ZIP bundle; `GET /v1/skills` lists stored
+/// versions. The bundle is validated and stored on the blocking pool so a
+/// hash or inflate never stalls the SSE timer.
+async fn skills_collection(request: Request<Incoming>, app: Arc<HttpApp>) -> Response<ResponseBody> {
+    let method = request.method().clone();
+    let Some(state_dir) = app.state_dir.clone() else {
+        return match method {
+            hyper::Method::GET | hyper::Method::POST => route_deferred(),
+            _ => method_not_allowed(),
+        };
+    };
+    // The store root is the shared state dir itself — `<state>/skills.json`
+    // and `<state>/<name>/<version>/` — because that is exactly where the
+    // manager's dispatch-time resolver reads it. A subdirectory here would
+    // import into a store injection never consults.
+    let root = state_dir.clone();
+    match method {
+        hyper::Method::GET => match tokio::task::spawn_blocking(move || skills::list(&root)).await {
+            Ok(Ok(records)) => {
+                let list: Vec<Value> = records.iter().map(skill_json).collect();
+                json_response(StatusCode::OK, &json!({"skills": list}))
+            }
+            Ok(Err(_)) | Err(_) => internal(),
+        },
+        hyper::Method::POST => {
+            if !skill_json_content_type(request.headers().get(CONTENT_TYPE)) {
+                return unsupported_media_type();
+            }
+            if let Some(length) = request.headers().get(CONTENT_LENGTH) {
+                match length.to_str().ok().and_then(|value| value.parse::<u64>().ok()) {
+                    Some(length) if length > SKILL_UPLOAD_LIMIT as u64 => return payload_too_large(),
+                    Some(_) => {}
+                    None => return bad_request(),
+                }
+            }
+            let (_, body) = request.into_parts();
+            let body = match tokio::time::timeout(BODY_DEADLINE, read_limited_to(body, SKILL_UPLOAD_LIMIT)).await {
+                Ok(Ok(body)) => body,
+                Ok(Err(BodyReadError::TooLarge)) => return payload_too_large(),
+                Ok(Err(BodyReadError::Read)) => return bad_request(),
+                Err(_) => return bad_request(),
+            };
+            match tokio::task::spawn_blocking(move || {
+                let bundle = skill_package::parse_zip(&body)?;
+                skills::import(&root, &bundle, "zip-upload", unix_seconds())
+            })
+            .await
+            {
+                Ok(Ok(record)) => json_response(StatusCode::OK, &json!({"skill": skill_json(&record)})),
+                Ok(Err(error)) => bundle_rejection(error),
+                Err(_) => internal(),
+            }
+        }
+        _ => method_not_allowed(),
+    }
+}
+
+/// `GET /v1/skills/<id>` returns metadata plus a bounded `SKILL.md` preview;
+/// `DELETE` refuses while any project binds the version.
+async fn skill_item(request: Request<Incoming>, app: Arc<HttpApp>, id: String) -> Response<ResponseBody> {
+    let method = request.method().clone();
+    let Some(state_dir) = app.state_dir.clone() else {
+        return match method {
+            hyper::Method::GET | hyper::Method::DELETE => route_deferred(),
+            _ => method_not_allowed(),
+        };
+    };
+    // Same root the manager resolves from (see `skills_collection`).
+    let root = state_dir.clone();
+    match method {
+        hyper::Method::GET => {
+            let lookup = id.clone();
+            match tokio::task::spawn_blocking(move || {
+                let Some(record) = skills::get(&root, &lookup)? else {
+                    return Ok(None);
+                };
+                // The preview reads through the same verified reader injection
+                // uses: size and digest re-checked against the index.
+                let preview = skills::skill_md(&root, &record)?;
+                let mut value = skill_json(&record);
+                value["skill_md"] = Value::String(skills::preview_text(preview.as_bytes()));
+                Ok(Some(value))
+            })
+            .await
+            {
+                Ok(Ok(Some(value))) => json_response(StatusCode::OK, &json!({"skill": value})),
+                Ok(Ok(None)) => not_found(),
+                Ok(Err(error)) => skill_id_error(error),
+                Err(_) => internal(),
+            }
+        }
+        hyper::Method::DELETE => {
+            // No separate in-use check here: `skills::delete` refuses a bound
+            // version itself, so a concurrent bind cannot slip between a check
+            // in this route and the removal.
+            match tokio::task::spawn_blocking(move || skills::delete(&root, &id)).await {
+                Ok(Ok(true)) => json_response(StatusCode::OK, &json!({"deleted": true})),
+                Ok(Ok(false)) => not_found(),
+                Ok(Err(error)) => skill_id_error(error),
+                Err(_) => internal(),
+            }
+        }
+        _ => method_not_allowed(),
+    }
+}
+
+/// `GET/PUT /v1/projects/<id>/skills` binds already-imported versions. A
+/// private version needs explicit confirmation before it may be injected.
+async fn project_skills(request: Request<Incoming>, app: Arc<HttpApp>, project: String) -> Response<ResponseBody> {
+    let method = request.method().clone();
+    let Some(state_dir) = app.state_dir.clone() else {
+        return match method {
+            hyper::Method::GET | hyper::Method::PUT => route_deferred(),
+            _ => method_not_allowed(),
+        };
+    };
+    let Ok(project_id) = Uuid::parse_str(&project) else {
+        return not_found();
+    };
+    let published = app.events.published_view();
+    let registered = published
+        .snapshot
+        .projects
+        .iter()
+        .any(|entry| Uuid::parse_str(&entry.id).is_ok_and(|id| id == project_id));
+    if !registered {
+        return not_found();
+    }
+    // Canonical form: the manager's dispatch reads the binding at the UUID it
+    // stores, so a hand-written uppercase or simple UUID must land on the same
+    // directory or the binding would appear saved and inject nothing.
+    let binding_path = state_dir.join("projects").join(project_id.to_string()).join("skills.json");
+    let skills_root = state_dir.clone();
+    match method {
+        hyper::Method::GET => match tokio::task::spawn_blocking(move || {
+            skills::load_binding(&binding_path)
+        })
+        .await
+        {
+            Ok(Ok(bound)) => json_response(StatusCode::OK, &json!({"skills": bound})),
+            Ok(Err(_)) | Err(_) => internal(),
+        },
+        hyper::Method::PUT => {
+            if !json_content_type(request.headers().get(CONTENT_TYPE)) {
+                return unsupported_media_type();
+            }
+            if let Some(length) = request.headers().get(CONTENT_LENGTH) {
+                match length.to_str().ok().and_then(|value| value.parse::<u64>().ok()) {
+                    Some(length) if length > BODY_LIMIT as u64 => return payload_too_large(),
+                    Some(_) => {}
+                    None => return bad_request(),
+                }
+            }
+            let (_, body) = request.into_parts();
+            let body = match tokio::time::timeout(BODY_DEADLINE, read_limited(body)).await {
+                Ok(Ok(body)) => body,
+                Ok(Err(BodyReadError::TooLarge)) => return payload_too_large(),
+                Ok(Err(BodyReadError::Read)) => return bad_request(),
+                Err(_) => return bad_request(),
+            };
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct BindingRequest {
+                skills: Vec<skills::ProjectSkillRef>,
+            }
+            let requested: BindingRequest = match serde_json::from_slice(&body) {
+                Ok(requested) => requested,
+                Err(_) => return bad_request(),
+            };
+            match tokio::task::spawn_blocking(move || {
+                // The store validates every reference with the same rules the
+                // next dispatch applies, then writes the binding atomically.
+                skills::bind_project(&skills_root, &binding_path, &requested.skills)
+            })
+            .await
+            {
+                Ok(Ok(bound)) => json_response(StatusCode::OK, &json!({"skills": bound})),
+                Ok(Err(error)) => binding_rejection(error),
+                Err(_) => internal(),
+            }
+        }
+        _ => method_not_allowed(),
+    }
+}
+
 /// Read-only artifact below the trusted isolated product root. Every illegal,
 /// linked, oversized or missing case is the same fixed 404.
 async fn artifact(request: Request<Incoming>, app: Arc<HttpApp>) -> Response<ResponseBody> {
@@ -606,12 +955,16 @@ enum BodyReadError {
     Read,
 }
 
-async fn read_limited(mut body: Incoming) -> Result<Vec<u8>, BodyReadError> {
+async fn read_limited(body: Incoming) -> Result<Vec<u8>, BodyReadError> {
+    read_limited_to(body, BODY_LIMIT).await
+}
+
+async fn read_limited_to(mut body: Incoming, limit: usize) -> Result<Vec<u8>, BodyReadError> {
     let mut data = Vec::new();
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|_| BodyReadError::Read)?;
         if let Some(chunk) = frame.data_ref() {
-            if data.len().saturating_add(chunk.len()) > BODY_LIMIT {
+            if data.len().saturating_add(chunk.len()) > limit {
                 return Err(BodyReadError::TooLarge);
             }
             data.extend_from_slice(chunk);
@@ -1010,4 +1363,77 @@ fn unix_seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs())
+}
+
+#[cfg(test)]
+mod policy_tests {
+    //! The M1 command allow-list is a security boundary (design §5 L71). These
+    //! tests pin every kind to Allowed or Disabled so a future edit cannot widen
+    //! the HTTP surface by accident. Local mode adds the execution commands; Real
+    //! mode keeps them closed.
+    use super::{command_policy, CommandPolicy};
+    use crate::config::Mode;
+    use crate::core::service::UiCommand;
+    use std::path::PathBuf;
+
+    fn is_disabled(command: &UiCommand, mode: &Mode) -> bool {
+        matches!(command_policy(command, mode, true), CommandPolicy::Disabled)
+    }
+
+    #[test]
+    fn project_setup_commands_are_allowed_in_real_mode() {
+        for command in [
+            UiCommand::ProjectCreate { name: "x".into() },
+            UiCommand::ProjectConfirm { project_id: "p".into(), version: 1, sha256: "0".repeat(64) },
+            UiCommand::ProjectRefresh { project_id: "p".into() },
+            UiCommand::StartLocal,
+        ] {
+            assert!(!is_disabled(&command, &Mode::Real), "{command:?} must be allowed in Real");
+        }
+    }
+
+    #[test]
+    fn project_workflow_steps_beyond_setup_are_disabled_in_real_mode() {
+        // These dispatch real work and need an operator-loaded host config; M1
+        // refuses them so an unauthenticated loopback caller cannot run them.
+        for command in [
+            UiCommand::ProjectSplit { project_id: "p".into() },
+            UiCommand::TaskReview { project_id: "p".into(), task_id: "t".into(), approve: true, reason: String::new() },
+            UiCommand::TaskRedo { project_id: "p".into(), task_id: "t".into() },
+            UiCommand::ProjectStart { project_id: "p".into() },
+            UiCommand::ProjectTest { project_id: "p".into() },
+            UiCommand::ProjectRepair { project_id: "p".into(), reason: "r".into() },
+            UiCommand::ProjectAccept { project_id: "p".into() },
+            UiCommand::ProjectConfigure { config_path: PathBuf::from("g.json") },
+            UiCommand::Dispatch { template: "sum-native-v1".into() },
+            UiCommand::Status { run_id: "r".into() },
+            UiCommand::RunQuery { run_id: "r".into() },
+            UiCommand::RunTakeover { run_id: "r".into(), query_message_id: "q".into() },
+            UiCommand::RunAbandon { run_id: "r".into(), reason: "x".into(), force: false, query_message_id: None },
+        ] {
+            assert!(is_disabled(&command, &Mode::Real), "{command:?} must be disabled in Real");
+        }
+    }
+
+    #[test]
+    fn local_mode_allows_execution_commands_but_keeps_setup_scope() {
+        for command in [
+            UiCommand::Dispatch { template: "sum-native-v1".into() },
+            UiCommand::Status { run_id: "r".into() },
+            UiCommand::Cancel { run_id: "r".into() },
+        ] {
+            assert!(!is_disabled(&command, &Mode::Local), "{command:?} must be allowed in Local");
+        }
+        // Setup commands stay allowed in Local too; the workflow steps beyond
+        // setup remain disabled even in Local (they need a real host config).
+        assert!(!is_disabled(&UiCommand::ProjectCreate { name: "x".into() }, &Mode::Local));
+        assert!(is_disabled(&UiCommand::ProjectSplit { project_id: "p".into() }, &Mode::Local));
+    }
+
+    #[test]
+    fn import_requires_a_state_dir() {
+        let import = UiCommand::ProjectImport { project_id: "p".into(), path: PathBuf::from("d.md") };
+        assert!(matches!(command_policy(&import, &Mode::Real, true), CommandPolicy::Import));
+        assert!(matches!(command_policy(&import, &Mode::Real, false), CommandPolicy::ImportDeferred));
+    }
 }

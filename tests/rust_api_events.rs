@@ -3,8 +3,14 @@ use agentranch::{
     config::Mode,
     core::service::{AppSnapshot, Readiness, ServiceError},
 };
+#[cfg(feature = "daemon")]
+use agentranch::api::http::EventHubAccess;
 use serde_json::json;
 use std::sync::Arc;
+#[cfg(feature = "daemon")]
+use std::sync::Mutex;
+#[cfg(feature = "daemon")]
+use std::time::Duration;
 use uuid::Uuid;
 
 fn snapshot() -> AppSnapshot {
@@ -254,4 +260,56 @@ fn byte_budget_eviction_precedes_frame_count_and_reports_boundary_gap() {
         other => panic!("expected pre-boundary gap, got {other:?}"),
     }
     assert!(published.len() < MAX_EVENT_FRAMES);
+}
+
+// -- startup: a published endpoint must not expose a head that moves on its own
+//
+// `EventHubAccess` lives behind the `daemon` feature, so these three are too:
+// the default-feature regression build (gui only) must still compile the rest
+// of this file.
+
+#[cfg(feature = "daemon")]
+/// The wait is bounded: on a hub nobody publishes to it gives up and reports
+/// that the first publication was not observed, instead of hanging.
+#[test]
+fn waiting_for_the_first_publication_times_out_on_an_idle_hub() {
+    let events = EventHubAccess::new(Arc::new(Mutex::new(EventHub::new(Arc::new(snapshot())))));
+    let started = std::time::Instant::now();
+    assert!(!events.wait_for_publication(Duration::from_millis(150)));
+    assert_eq!(events.head(), 0);
+    assert!(started.elapsed() >= Duration::from_millis(150), "returned before the timeout");
+    assert!(started.elapsed() < Duration::from_secs(30), "far past the timeout");
+}
+
+/// Once anything was published the wait returns promptly, without waiting
+/// out its whole timeout.
+#[cfg(feature = "daemon")]
+#[test]
+fn waiting_for_the_first_publication_returns_as_soon_as_the_head_moves() {
+    // The test keeps its own mutable handle; the access wrapper still never
+    // exposes one.
+    let hub = Arc::new(Mutex::new(EventHub::new(Arc::new(snapshot()))));
+    let events = EventHubAccess::new(hub.clone());
+    assert_eq!(events.head(), 0);
+    let publisher = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        hub.lock().unwrap().publish(PublishedEvent::Snapshot(snapshot()));
+    });
+    let started = std::time::Instant::now();
+    assert!(events.wait_for_publication(Duration::from_secs(10)));
+    publisher.join().unwrap();
+    assert_eq!(events.head(), 1);
+    assert!(started.elapsed() < Duration::from_secs(9), "waited out the timeout despite a publication");
+}
+
+/// A publication that happened before the wait began counts; the caller need
+/// not race to subscribe first.
+#[cfg(feature = "daemon")]
+#[test]
+fn a_publication_before_the_wait_is_not_missed() {
+    let hub = Arc::new(Mutex::new(EventHub::new(Arc::new(snapshot()))));
+    hub.lock().unwrap().publish(PublishedEvent::Snapshot(snapshot()));
+    let events = EventHubAccess::new(hub);
+    assert!(events.wait_for_publication(Duration::from_millis(0)));
+    assert_eq!(events.head(), 1);
 }

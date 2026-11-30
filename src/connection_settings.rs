@@ -80,39 +80,54 @@ impl fmt::Debug for ConnectionSettings {
             .finish()
     }
 }
+impl ModelSettings {
+    /// Field rules of the model section alone. The settings wizard validates
+    /// one page at a time, so this must not depend on any worker.
+    pub fn validate_shape(&self) -> bool {
+        let base_url = self.base_url.trim();
+        let authority = base_url.strip_prefix("https://").unwrap_or_default();
+        !(authority.is_empty() || authority.len() > 2048
+            || authority.contains(['/', '?', '#', '@'])
+            || authority.chars().any(|c| c.is_control() || c.is_whitespace())
+            || authority.split(':').next().is_none_or(str::is_empty)
+            || self.api_key.is_empty() || self.api_key.len() > MAX_SECRET_BYTES
+            || self.api_key.chars().any(char::is_control)
+            || self.model.trim().is_empty() || self.model.len() > 128
+            || self.model.chars().any(char::is_control))
+    }
+}
+
+impl ConfiguredWorker {
+    /// Field rules of one worker entry alone; uniqueness across workers stays
+    /// in [`ConnectionSettings::validate`].
+    pub fn validate_shape(&self) -> bool {
+        let host = self.host.trim();
+        !(self.id.is_empty() || self.id.len() > 128
+            || !self.id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            || host.parse::<std::net::Ipv4Addr>().is_err()
+            || self.username.trim().is_empty() || self.username.len() > 128
+            || self.username.chars().any(|c| c.is_control() || c.is_whitespace())
+            || self.password.is_empty() || self.password.len() > MAX_SECRET_BYTES
+            || self.password.chars().any(char::is_control))
+    }
+}
+
 impl ConnectionSettings {
     pub fn validate(&self) -> Result<(), ConnectionSettingsError> {
         if self.schema != CURRENT_SCHEMA || self.workers.is_empty() {
             return Err(ConnectionSettingsError::InvalidInput);
         }
-        let base_url = self.model.base_url.trim();
-        let authority = base_url.strip_prefix("https://").unwrap_or_default();
-        if authority.is_empty() || authority.len() > 2048
-            || authority.contains(['/', '?', '#', '@'])
-            || authority.chars().any(|c| c.is_control() || c.is_whitespace())
-            || authority.split(':').next().is_none_or(str::is_empty)
-            || self.model.api_key.is_empty() || self.model.api_key.len() > MAX_SECRET_BYTES
-            || self.model.api_key.chars().any(char::is_control)
-            || self.model.model.trim().is_empty() || self.model.model.len() > 128
-            || self.model.model.chars().any(char::is_control)
-        {
+        if !self.model.validate_shape() {
             return Err(ConnectionSettingsError::InvalidInput);
         }
         let mut ids = std::collections::HashSet::with_capacity(self.workers.len());
         let mut hosts = std::collections::HashSet::with_capacity(self.workers.len());
         let mut roles = std::collections::HashSet::new();
         for worker in &self.workers {
-            let host = worker.host.trim();
-            if worker.id.is_empty() || worker.id.len() > 128
-                || !worker.id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            if !worker.validate_shape()
                 || !ids.insert(worker.id.clone())
                 || !roles.insert(worker.role)
-                || host.parse::<std::net::Ipv4Addr>().is_err()
-                || !hosts.insert(host.to_owned())
-                || worker.username.trim().is_empty() || worker.username.len() > 128
-                || worker.username.chars().any(|c| c.is_control() || c.is_whitespace())
-                || worker.password.is_empty() || worker.password.len() > MAX_SECRET_BYTES
-                || worker.password.chars().any(char::is_control)
+                || !hosts.insert(worker.host.trim().to_owned())
             {
                 return Err(ConnectionSettingsError::InvalidInput);
             }

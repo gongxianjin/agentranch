@@ -14,7 +14,12 @@ mod linux {
     use std::{fs, io::{self, Read, Write}, path::{Path, PathBuf}, process::{Child, Command, Stdio}, thread::JoinHandle, time::{Duration, Instant}};
     use std::os::unix::{fs::OpenOptionsExt, process::{CommandExt, ExitStatusExt}};
     use crate::core::{live_output::capture_with_live, owner_producer::{CleanupFacts, LaunchFacts, OwnedProcessPort, OwnerLaunchPlan, StreamReadOutcome, TerminalFacts}, worker_owner::{OwnerProcessIdentity, derive_owner_handle}, native_worker::CgroupRootMode};
-    const PREFIX: usize = 4096;
+    // The retained stdout/stderr prefix must hold a full successful
+    // `native-project/1` report: a 32-file manifest (~5.2 KiB) was truncated
+    // at the old 4096 and re-read as a parse failure (T9). 16 KiB keeps a 3x
+    // margin for long paths while staying under the 64 KiB wire frame and the
+    // 16 KiB record bound. Must match owner_producer and worker_owner.
+    const PREFIX: usize = 16384;
     const CGROUP2_MAGIC: libc::c_long = 0x63677270;
 
     pub struct LinuxOwnedProcessPort {

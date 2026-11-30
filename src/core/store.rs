@@ -35,6 +35,72 @@ pub struct ExitProof {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodeReadiness {pub id:String,pub address:String,pub used:u32,pub slots:u32,pub admitted:bool,pub healthy:bool,pub draining:bool,pub verified:bool,pub observed_at:u64}
 
+/// The result of a successful replay: the run's post-admission status and whether
+/// its slot is now released.
+#[derive(Clone, Debug)]
+pub struct ReplayOutcome { pub status:String, pub released:bool }
+
+/// What a worker read-back reported for one `(run, attempt)`. The store never
+/// invents these; a `TakeoverQuery` is built from a real worker answer. `Terminal`
+/// carries the recovered frames to replay.
+#[derive(Clone, Debug)]
+pub struct TakeoverQuery {
+    pub outcome: TakeoverOutcome,
+    pub session: Option<String>,
+    pub query_message_id: String,
+    pub query_started_at: u64,
+}
+impl TakeoverQuery {
+    pub fn outcome_kind(&self)->&'static str {
+        match self.outcome {
+            TakeoverOutcome::Terminal{..}=>"Terminal",
+            TakeoverOutcome::Running=>"Running",
+            TakeoverOutcome::WaitingApproval=>"WaitingApproval",
+            TakeoverOutcome::CancelPending=>"CancelPending",
+            TakeoverOutcome::FinishedNoTerminal=>"FinishedNoTerminal",
+            TakeoverOutcome::UnknownOnWorker=>"UnknownOnWorker",
+            TakeoverOutcome::NotFound=>"NotFound",
+            TakeoverOutcome::EpochMismatch=>"EpochMismatch",
+            TakeoverOutcome::Unsupported=>"Unsupported",
+            TakeoverOutcome::Unreachable=>"Unreachable",
+            TakeoverOutcome::Invalid=>"Invalid",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum TakeoverOutcome {
+    Terminal { frames: Vec<Envelope> },
+    Running,
+    WaitingApproval,
+    CancelPending,
+    FinishedNoTerminal,
+    UnknownOnWorker,
+    NotFound,
+    EpochMismatch,
+    Unsupported,
+    Unreachable,
+    Invalid,
+}
+
+/// Map the internal replay error text back to a stable, named code the caller
+/// (and the audit row) reports. Everything else is `replay_terminal_rejected`
+/// per §4.5's atomicity rule.
+fn replay_error_code(error:&anyhow::Error)->&'static str {
+    let text=error.to_string();
+    for code in ["replay_mac","replay_time","replay_identity","replay_kind","replay_payload",
+                 "replay_wire_mismatch","replay_frame_too_large","replay_launch_not_admitted",
+                 "replay_launch_rejected","message_id_collision","replay_no_frames","replay_no_terminal"] {
+        if text.contains(code) { return match code {
+            "replay_mac"=>"replay_mac","replay_time"=>"replay_time","replay_identity"=>"replay_identity",
+            "replay_launch_not_admitted"=>"replay_launch_not_admitted","replay_launch_rejected"=>"replay_launch_rejected",
+            "message_id_collision"=>"message_id_collision",
+            _=>"replay_terminal_rejected",
+        }; }
+    }
+    "replay_terminal_rejected"
+}
+
 #[derive(Debug)]
 pub(crate) struct ObsoleteReady;
 impl std::fmt::Display for ObsoleteReady {
@@ -219,7 +285,12 @@ fn admit_owner_terminal_tx(
     // Same bound as worker_owner::owner_report_sha256 (run bc1cf37d raise):
     // the enriched project report carries the artifact package as content_hex.
     ensure!(canonical(report)?.len() <= 73_728, "owner report exceeds 73728 canonical bytes");
-    ensure!(owner_evidence.bundle_json.len() <= 36_864, "owner bundle exceeds 36864 bytes");
+    // Same bound the worker itself enforces in `owner_bundle_sha256`; T9 raised
+    // the retained prefixes to 16 KiB so a legitimate big run (e.g. 16 KiB on
+    // both stdout and stderr, hex-encoded) can reach ~64 KiB and must still be
+    // admitted. The old flat 36864 rejected what the worker had produced.
+    ensure!(owner_evidence.bundle_json.len() <= worker_owner::MAX_BUNDLE_BYTES,
+        "owner bundle exceeds the worker's canonical bound");
 
     let expected = read_owner_binding(tx, &run.id, run.attempt)?
         .context("independently registered local owner binding required")?;
@@ -261,7 +332,261 @@ fn admit_owner_terminal_tx(
     Ok(true)
 }
 
+/// Write one `reattach.takeover_rejected` audit row, commit, then return the
+/// named error. A helper (not `ensure!`) so the row is never rolled back.
+fn reject_takeover(tx:rusqlite::Transaction<'_>, actor:&Actor, run:&Run, query:&TakeoverQuery, now:u64, error:&str)->Result<Run>{
+    Store::audit_tx(&tx,json!({"at":now,"actor":actor,"action":"reattach.takeover_rejected",
+        "run_id":run.id,"attempt":run.attempt,"outcome":query.outcome_kind(),
+        "query_message_id":query.query_message_id,"error":error}))?;
+    tx.commit()?;
+    anyhow::bail!(error.to_string())
+}
+
+/// Write one `reattach.takeover` audit row for an adopted/annotated run.
+fn audit_takeover(tx:&Connection, actor:&Actor, run:&Run, query:&TakeoverQuery, now:u64, generation:u64, previous_status:&str)->Result<()>{
+    Store::audit_tx(tx,json!({"at":now,"actor":actor,"action":"reattach.takeover",
+        "run_id":run.id,"attempt":run.attempt,"epoch":run.epoch,"outcome":query.outcome_kind(),
+        "query_message_id":query.query_message_id,"generation":generation,
+        "previous_status":previous_status,"new_status":run.status}))
+}
+
+fn replay_tx(tx:&rusqlite::Transaction<'_>, deployment:&str, nodes:&[NodeSpec], frames:&[Envelope], query_started_at:u64, now:u64)->Result<ReplayOutcome>{
+        ensure!(!frames.is_empty(),"replay_no_frames");
+        let run_id=&frames[0].run_id;
+        let mut run=read_run(tx,run_id)?;
+        let assignment=read_assignment(tx,run_id,frames[0].attempt)?.context("replay_identity")?;
+        let node=nodes.iter().find(|n|n.id==assignment.node_id&&n.address==assignment.address).context("replay_identity")?;
+        let key=hex::decode(&node.key_hex)?;
+        let assigned_at=run.detail.get("assigned_at").and_then(Value::as_u64).context("replay_time")?;
+        // Order is launch (if any) then terminal, as the worker wrote them.
+        let has_binding=read_owner_binding(tx,run_id,run.attempt)?.is_some();
+        let mut launch_seen=false;
+        let mut terminal_seen=false;
+        let mut audit_frame_kind="";
+        for frame in frames {
+            ensure!(frame.run_id==run.id && frame.attempt==run.attempt && frame.epoch==run.epoch,"replay_identity");
+            ensure!(frame.from==assignment.node_id,"replay_identity");
+            frame.verify_replay(&key,deployment,"A",assigned_at,query_started_at)?;
+            let body=serde_json::to_string(frame)?;
+            let prior:Option<String>=tx.query_row("SELECT body FROM inbox WHERE id=?1",[&frame.message_id],|r|r.get(0)).optional()?;
+            if let Some(prior)=prior {
+                // Already received: the same body in the inbox means this frame
+                // was admitted before, so a repeated takeover is an idempotent
+                // no-op rather than a rejection. A different body under the same
+                // id is a collision.
+                ensure!(prior==body,"message_id_collision");
+                if matches!(owner_terminal_payload(&frame.payload)?,Some(OwnerReportPayload::Terminal{..})) {
+                    terminal_seen=true;audit_frame_kind="terminal";
+                }
+                continue;
+            }
+            let payload=owner_terminal_payload(&frame.payload)?.context("replay_payload")?;
+            match payload {
+                OwnerReportPayload::Launch{..}=>{
+                    ensure!(!has_binding && !launch_seen,"replay_launch_rejected");
+                    admit_owner_launch_tx(tx,deployment,frame,now)?;
+                    launch_seen=true;audit_frame_kind="launch";
+                }
+                OwnerReportPayload::Terminal{..}=>{
+                    if !has_binding && !launch_seen { anyhow::bail!("replay_launch_not_admitted"); }
+                    admit_owner_terminal_tx(tx,deployment,frame,now)?;
+                    terminal_seen=true;audit_frame_kind="terminal";
+                }
+            }
+            run=read_run(tx,run_id)?;
+        }
+        ensure!(terminal_seen,"replay_no_terminal");
+        Store::audit_tx(tx,json!({"at":now,"action":"reattach.replay","result":"admitted",
+            "run_id":run.id,"attempt":run.attempt,"message_id":frames.last().map(|f|f.message_id.clone()),
+            "frame_kind":audit_frame_kind}))?;
+        Ok(ReplayOutcome{status:run.status,released:read_assignment(tx,run_id,run.attempt)?.is_some_and(|a|a.released)})
+    }
+
 impl Store {
+    /// Append one audit row inside a caller-owned transaction. The audit row and
+    /// the state write it records commit or roll back together. Rejected
+    /// actions call this before committing and then return the error — never
+    /// via `ensure!`, whose early return would drop the uncommitted row.
+    pub(crate) fn audit_tx(tx:&Connection,body:Value)->Result<()>{
+        tx.execute("INSERT INTO audit(body) VALUES(?1)",params![serde_json::to_string(&body)?])?;Ok(())
+    }
+
+    /// The last worker state this store observed for a run, as reattach reports
+    /// it. Used by `abandon` to decide `worker_still_running` and to record
+    /// `worker_state_unproven`. Derived from the persisted run, never live.
+    fn observed_worker_state(run:&Run)->&'static str {
+        match run.status.as_str() {
+            "running" => "Running",
+            "waiting_approval" => "WaitingApproval",
+            "cancel_pending" => "CancelPending",
+            _ => "UnknownOnWorker",
+        }
+    }
+
+    /// The human decision not to recover a run. It is *not* an exit proof: it
+    /// releases the slot without `retry_safe`, without `exit_proof`, and records
+    /// that the worker state is unproven. One `Immediate` transaction; a rejected
+    /// attempt writes exactly one `run.abandon_rejected` audit row and leaves the
+    /// run untouched.
+    pub fn abandon(&mut self, actor:&Actor, id:&str, reason:&str, force:bool, query_message_id:Option<&str>, now:u64)->Result<Run>{
+        use rusqlite::Transaction;
+        let reason=reason.trim();
+        let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let run0=owned(&tx,actor,id)?;
+        // Write the rejection audit row, commit it, then return the error. This
+        // is deliberately not `ensure!`: that would drop the uncommitted row.
+        fn reject(tx:Transaction<'_>, actor:&Actor, run:&Run, now:u64, error:&str)->Result<Run>{
+            Store::audit_tx(&tx,json!({"at":now,"actor":actor,"action":"run.abandon_rejected",
+                "run_id":run.id,"attempt":run.attempt,"error":error}))?;
+            tx.commit()?;
+            anyhow::bail!(error.to_string())
+        }
+        if reason.is_empty() || reason.len()>512 { return reject(tx,actor,&run0,now,"invalid abandon reason"); }
+
+        // Preconditions. `unknown` and `cancel_pending` are always abandonable;
+        // a `failed`/`cancelled` run is abandonable only when it lacks retry_safe
+        // and its slot is still held (the documented exception).
+        let retry_safe=run0.detail.get("retry_safe")==Some(&json!(true));
+        let assignable=matches!(run0.status.as_str(),"unknown"|"cancel_pending")
+            || (matches!(run0.status.as_str(),"failed"|"cancelled") && !retry_safe);
+        if !assignable { return reject(tx,actor,&run0,now,"execution_not_abandonable"); }
+        let assignment=read_assignment(&tx,&run0.id,run0.attempt)?;
+        if assignment.as_ref().is_none_or(|a|a.released) { return reject(tx,actor,&run0,now,"already_released"); }
+        let worker_state=Store::observed_worker_state(&run0);
+        let still_running=matches!(worker_state,"Running"|"WaitingApproval"|"CancelPending");
+        if still_running && !force { return reject(tx,actor,&run0,now,"worker_still_running"); }
+
+        // Move the run and its assignment; `tx` must stay a Transaction here so
+        // save_run/audit_tx/commit all act on it.
+        let mut run=run0;
+        let previous_status=run.status.clone();
+        run.status="abandoned".into();
+        run.detail["abandon"]=json!({"reason":reason,"actor":actor,
+            "query_message_id":query_message_id,
+            "worker_state_unproven":true,"forced":force&&still_running,"released_at":now});
+        save_run(&tx,&run)?;
+        let changed=tx.execute("UPDATE assignments SET released=1 WHERE run=?1 AND attempt=?2 AND released=0",params![run.id,run.attempt])?;
+        anyhow::ensure!(changed==1,"assignment release raced or already released");
+        Store::audit_tx(&tx,json!({"at":now,"actor":actor,"action":"run.abandon",
+            "run_id":run.id,"attempt":run.attempt,"epoch":run.epoch,"reason":reason,
+            "query_message_id":query_message_id,"worker_state_unproven":true,
+            "forced":force&&still_running,"previous_status":previous_status}))?;
+        tx.commit()?;Ok(run)
+    }
+
+    /// Recover a worker frame that already expired, without the live `receive`
+    /// path's freshness check. Every step `receive` performs around the frame is
+    /// reproduced here (design §4.5). The whole thing runs in ONE transaction:
+    /// a rejected terminal rolls back any launch replayed in the same call.
+    pub fn replay(&mut self, frames:&[Envelope], query_started_at:u64, now:u64)->Result<ReplayOutcome>{
+        let deployment=self.deployment.clone();
+        let nodes=self.nodes.clone();
+        let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result=replay_tx(&tx,&deployment,&nodes,frames,query_started_at,now);
+        match result {
+            Ok(outcome)=>{tx.commit()?;Ok(outcome)}
+            Err(error)=>{
+                // Roll back the partial replay (launch may already be written),
+                // then record the rejection in a fresh audit-only transaction.
+                drop(tx);
+                let reason=replay_error_code(&error);
+                let run_id=frames.first().map(|f|f.run_id.clone()).unwrap_or_default();
+                let message_id=frames.last().map(|f|f.message_id.clone()).unwrap_or_default();
+                let frame_kind=if frames.len()>1{"replay".to_string()}else{frames.first().map(|f|f.kind.clone()).unwrap_or_default()};
+                let audit=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                Store::audit_tx(&audit,json!({"at":now,"action":"reattach.replay","result":"rejected",
+                    "run_id":run_id,"message_id":message_id,"error":reason,"frame_kind":frame_kind,
+                    "error_detail":error.to_string().chars().take(512).collect::<String>()}))?;
+                audit.commit()?;
+                anyhow::bail!(reason.to_string())
+            }
+        }
+    }
+
+    /// Adopt what the worker already proved, without re-executing anything.
+    /// It never sends `start`; it either replays a recovered terminal (through
+    /// `replay`, the same admission as the live path) or adopts the worker's
+    /// running state and extends the lease (bounded by `generation`). A rejected
+    /// call writes one `reattach.takeover_rejected` audit row and changes nothing.
+    pub fn takeover(&mut self, actor:&Actor, id:&str, query:&TakeoverQuery, now:u64)->Result<Run>{
+        let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let run0=owned(&tx,actor,id)?;
+        let generation=run0.detail.pointer("/reattach/generation").and_then(Value::as_u64).unwrap_or(0);
+
+        // Precondition table (§5.1). `unknown` may take any outcome; a
+        // `cancel_pending` run or a generation>=1 running run may take only a
+        // Terminal (replay); everything else is not reattachable.
+        let status_allows=match run0.status.as_str() {
+            "unknown"|"cancel_pending"=>true,
+            "running"|"waiting_approval" => generation>=1,
+            _=>false,
+        };
+        if !status_allows {
+            return reject_takeover(tx,actor,&run0,query,now,"run_not_reattachable");
+        }
+        let only_terminal = run0.status.as_str()=="cancel_pending"||generation>=1;
+        let prev_status=run0.status.clone();
+
+        // Adopt running state (only for a plain `unknown` run; a generation>=1 or
+        // cancel_pending run may take only Terminal).
+        if !only_terminal && matches!(query.outcome,TakeoverOutcome::Running|TakeoverOutcome::WaitingApproval|TakeoverOutcome::CancelPending) {
+            let Some(adoptable_session)=query.session.clone() else {
+                return reject_takeover(tx,actor,&run0,query,now,"reattach_adopted_without_session");
+            };
+            let mut run=run0;
+            if matches!(query.outcome,TakeoverOutcome::CancelPending) {
+                // Adopt the dead end without extending the lease; the way out is abandon.
+                run.status="cancel_pending".into();
+                run.session=Some(adoptable_session);
+                run.detail["reattach"]=json!({"generation":generation.max(1),"at":now});
+                save_run(&tx,&run)?;
+                audit_takeover(&tx,actor,&run,query,now,generation.max(1),&prev_status)?;
+                tx.commit()?;return Ok(run);
+            }
+            // Running/WaitingApproval: adopt, and if the lease already lapsed,
+            // extend it once and bump the generation (capped at 3).
+            if now>=run.deadline && generation>=3 {
+                return reject_takeover(tx,actor,&run,query,now,"reattach_generation_exhausted");
+            }
+            run.status=if matches!(query.outcome,TakeoverOutcome::Running){"running"}else{"waiting_approval"}.into();
+            run.session=Some(adoptable_session);
+            let next_generation=if now>=run.deadline { generation+1 } else { generation.max(1) };
+            if now>=run.deadline { run.deadline=now.saturating_add(300); }
+            run.detail["reattach"]=json!({"generation":next_generation,"at":now});
+            save_run(&tx,&run)?;
+            audit_takeover(&tx,actor,&run,query,now,next_generation,&prev_status)?;
+            tx.commit()?;return Ok(run);
+        }
+
+        match &query.outcome {
+            TakeoverOutcome::Terminal{frames}=>{
+                // replay runs its own transaction; drop ours first so we do not
+                // hold a second Immediate lock. replay audits its own outcome.
+                drop(tx);
+                self.replay(frames,query.query_started_at,now)?;
+                self.run(id)
+            }
+            TakeoverOutcome::FinishedNoTerminal=>{
+                if only_terminal { return reject_takeover(tx,actor,&run0,query,now,"already_reattached"); }
+                let mut run=run0;
+                run.detail["reattach"]=json!({"generation":generation.max(1),"at":now,"note":"finished_without_terminal"});
+                save_run(&tx,&run)?;
+                audit_takeover(&tx,actor,&run,query,now,generation.max(1),&prev_status)?;
+                tx.commit()?;Ok(run)
+            }
+            TakeoverOutcome::UnknownOnWorker=> reject_takeover(tx,actor,&run0,query,now,"worker_state_unknown"),
+            TakeoverOutcome::NotFound=> reject_takeover(tx,actor,&run0,query,now,"worker_ledger_absent"),
+            TakeoverOutcome::EpochMismatch=> reject_takeover(tx,actor,&run0,query,now,"reattach_epoch_mismatch"),
+            TakeoverOutcome::Unsupported=> reject_takeover(tx,actor,&run0,query,now,"reattach_unsupported"),
+            TakeoverOutcome::Unreachable=> reject_takeover(tx,actor,&run0,query,now,"reattach_unreachable"),
+            TakeoverOutcome::Invalid=> reject_takeover(tx,actor,&run0,query,now,"reattach_invalid"),
+            TakeoverOutcome::Running|TakeoverOutcome::WaitingApproval|TakeoverOutcome::CancelPending=>{
+                let code=if only_terminal&&generation>=1 {"already_reattached"}else{"run_not_reattachable"};
+                reject_takeover(tx,actor,&run0,query,now,code)
+            }
+        }
+    }
+
     pub fn open(path:&Path,deployment:&str,nodes:&[NodeSpec])->Result<Self>{
         ensure!(crate::config::valid_id(deployment),"invalid deployment");
         let(mut ids,mut addresses,mut keys)=(BTreeSet::new(),BTreeSet::new(),BTreeSet::new());
@@ -346,6 +671,14 @@ impl Store {
 
     pub fn receive(&mut self, message:&Envelope, now:u64)->Result<bool>{
         if message.kind=="ready"{return self.receive_ready(message,now)}
+        // The run-reattach exchange kinds never belong on the live controller
+        // path: `query`/`fetch` are controller->worker and `query-result`/
+        // `fetch-result` are worker->controller, but all four are produced and
+        // consumed by the dedicated query entry, never by `receive`. A distinct
+        // text (not the `:invalid controller event kind` fallback) makes it
+        // possible to prove the gate, not the fallback, rejected the frame.
+        ensure!(!matches!(message.kind.as_str(),"query"|"fetch"|"query-result"|"fetch-result"),
+            "unsupported controller event kind");
         let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut run=read_run(&tx,&message.run_id)?;
         let a=read_assignment(&tx,&run.id,message.attempt)?.context("message has no assignment")?;
@@ -355,7 +688,19 @@ impl Store {
         let prior:Option<String>=tx.query_row("SELECT body FROM inbox WHERE id=?1",[&message.message_id],|r|r.get(0)).optional()?;
         let body=serde_json::to_string(message)?;
         if let Some(prior)=prior {ensure!(prior==body,"message id collision");return Ok(false)}
-        if message.kind == "report" && message.payload.get("phase").is_some() {
+        // A run that reattach put back into a running state (generation >= 1) no
+        // longer takes live `status`/`approval`/`error` or a non-owner `report`:
+        // accepting them could flip a settled state back to running or into the
+        // cancel_pending dead end. Owner reports (launch/terminal) still admit
+        // through the branch below — its exit proof is the only terminal that may
+        // move such a run, via `admit_owner_*` / replay.
+        let generation=run.detail.pointer("/reattach/generation").and_then(Value::as_u64).unwrap_or(0);
+        let owner_report=message.kind=="report" && message.payload.get("phase").is_some();
+        if generation>=1 && !owner_report
+            && matches!(message.kind.as_str(),"status"|"approval"|"error"|"report") {
+            anyhow::bail!("stale runner status after reattach");
+        }
+        if owner_report {
             if message.payload["phase"] == "launch" {
                 admit_owner_launch_tx(&tx, &self.deployment, message, now)?;
             } else {
@@ -491,8 +836,19 @@ impl Store {
     pub fn list_runs(&self,limit:usize)->Result<Vec<Run>>{let mut stmt=self.db.prepare("SELECT body FROM runs ORDER BY seq DESC LIMIT ?1")?;let rows=stmt.query_map([limit.min(200) as i64],|r|r.get::<_,String>(0))?;rows.map(|r|Ok(serde_json::from_str(&r?)?)).collect()}
     pub fn expire(&mut self,now:u64)->Result<usize>{
         let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let ids:Vec<String>={let mut stmt=tx.prepare("SELECT id FROM runs WHERE status NOT IN ('done','failed','cancelled')")?;stmt.query_map([],|r|r.get(0))?.collect::<std::result::Result<_,_>>()?};
-        let mut count=0;for id in ids {let mut r=read_run(&tx,&id)?;if now<r.deadline{continue}count+=1;r.detail["failure"]=json!("deadline expired");
+        let ids:Vec<String>={let mut stmt=tx.prepare("SELECT id FROM runs WHERE status NOT IN ('done','failed','cancelled','abandoned')")?;stmt.query_map([],|r|r.get(0))?.collect::<std::result::Result<_,_>>()?};
+        let mut count=0;for id in ids {let mut r=read_run(&tx,&id)?;if now<r.deadline{continue}count+=1;
+            // A run this design put back into a running state and then saw expire
+            // returns to `unknown` and stays there: it must never be pushed into
+            // the `cancel_pending` dead end (H9), and matching `unknown` too keeps
+            // the fallback idempotent across the 100 ms controller tick.
+            let reattached = r.detail.pointer("/reattach/generation").and_then(Value::as_u64).is_some_and(|g|g>=1);
+            if reattached && matches!(r.status.as_str(),"running"|"waiting_approval"|"unknown") {
+                r.status="unknown".into();
+                save_run(&tx,&r)?;
+                continue;
+            }
+            r.detail["failure"]=json!("deadline expired");
             if read_assignment(&tx,&id,r.attempt)?.is_none()&&!r.spawn_intent&&r.session.is_none(){r.status="failed".into();r.detail["retry_safe"]=json!(true);r.detail["not_started"]=json!(true);}
             else if r.status!="cancel_pending" {r.status="cancel_pending".into();if let Some(a)=read_assignment(&tx,&id,r.attempt)?{let n=self.nodes.iter().find(|n|n.id==a.node_id).context("node missing")?;enqueue(&tx,&self.deployment,n,&r,"cancel",json!({"reason":"deadline expired"}),now)?;}}
             save_run(&tx,&r)?;
@@ -506,15 +862,23 @@ impl Store {
         tx.execute("INSERT INTO runs(id,body,status,attempt) VALUES(?1,?2,?3,?4)",params![r.id,serde_json::to_string(&r)?,r.status,r.attempt])?;tx.commit()?;Ok(r)
     }
     pub fn dispatch_project(&mut self,actor:&Actor,work:&super::project_work::ProjectWork,now:u64)->Result<Run>{
-        self.dispatch_project_pinned(actor,work,now,None)
+        self.dispatch_project_with_skills(actor,work,&[],now)
+    }
+    /// Queue project work together with the enabled skill instructions. The
+    /// skills ride the same signed start payload the worker already reads
+    /// (work.json), so no second transport exists and the frame limit still
+    /// fails closed before anything is queued.
+    pub fn dispatch_project_with_skills(&mut self,actor:&Actor,work:&super::project_work::ProjectWork,skills:&[super::skill_prompt::SkillPromptEntry],now:u64)->Result<Run>{
+        self.dispatch_project_pinned(actor,work,skills,now,None)
     }
     /// Queue project work, optionally recording the node it must run on. The pin
     /// only restricts *which* node may take the run; the normal readiness probe
     /// still gates assignment, so a role-bound node that is not ready stays
     /// queued instead of being forced into an unverified dispatch.
-    pub fn dispatch_project_pinned(&mut self,actor:&Actor,work:&super::project_work::ProjectWork,now:u64,pinned_node:Option<&str>)->Result<Run>{
-        work.validate()?;let actor_id=match actor{Actor::Local(s)|Actor::AoSession(s)=>s};ensure!(crate::config::valid_id(actor_id),"invalid trusted actor");
+    pub fn dispatch_project_pinned(&mut self,actor:&Actor,work:&super::project_work::ProjectWork,skills:&[super::skill_prompt::SkillPromptEntry],now:u64,pinned_node:Option<&str>)->Result<Run>{
+        work.validate()?;super::skill_prompt::validate(skills)?;let actor_id=match actor{Actor::Local(s)|Actor::AoSession(s)=>s};ensure!(crate::config::valid_id(actor_id),"invalid trusted actor");
         let mut detail=json!({"created_at":now,"progress_at":now,"project_work":work});
+        if !skills.is_empty(){detail["skills"]=json!(skills);}
         if let Some(node)=pinned_node {
             ensure!(self.nodes.iter().any(|n|n.id==node),"pinned node is not configured");
             detail["pinned_node"]=json!(node);
@@ -522,7 +886,12 @@ impl Store {
         let run=Run{id:Uuid::new_v4().to_string(),owner:actor.clone(),template:"project-work-v1".into(),status:"queued".into(),attempt:1,epoch:Uuid::new_v4().to_string(),session:None,spawn_intent:false,deadline:now.checked_add(900).context("deadline overflow")?,detail};
         // Check the actual signed JSON frame for every trusted possible route before queue insertion.
         let capable:Vec<_>=self.nodes.iter().filter(|n|n.templates.iter().any(|t|t=="project-work-v1")).collect();ensure!(!capable.is_empty(),"no project-work capable node configured");
-        for node in capable{let mut m=Envelope{schema:PROTOCOL.into(),message_id:Uuid::new_v4().to_string(),deployment:self.deployment.clone(),from:"A".into(),to:node.id.clone(),run_id:run.id.clone(),attempt:run.attempt,epoch:run.epoch.clone(),kind:"start".into(),sent_at:now,expires_at:now.saturating_add(300),payload:json!({"template":run.template,"deadline":run.deadline,"project_work":work}),mac:String::new()};m.sign(&hex::decode(&node.key_hex)?)?;m.verify(&hex::decode(&node.key_hex)?,&self.deployment,&node.id,now).context("document execution exceeds native signed frame limit; import is retained but no task is queued")?;}
+        // The pre-check must bound the frame assignment will actually build:
+        // assign adds `worker_id` and, for the native worker, a 64-hex
+        // `worker_artifact_sha256`. A placeholder of the same shape keeps the
+        // estimate on the conservative side instead of leaving a ~110-byte gap
+        // in which a run is queued and then can never be framed.
+        for node in capable{let mut payload=json!({"template":run.template,"deadline":run.deadline,"worker_id":node.id,"worker_artifact_sha256":"0".repeat(64),"project_work":work});if !skills.is_empty(){payload["skills"]=json!(skills);}let mut m=Envelope{schema:PROTOCOL.into(),message_id:Uuid::new_v4().to_string(),deployment:self.deployment.clone(),from:"A".into(),to:node.id.clone(),run_id:run.id.clone(),attempt:run.attempt,epoch:run.epoch.clone(),kind:"start".into(),sent_at:now,expires_at:now.saturating_add(300),payload,mac:String::new()};m.sign(&hex::decode(&node.key_hex)?)?;m.verify(&hex::decode(&node.key_hex)?,&self.deployment,&node.id,now).context("document execution exceeds native signed frame limit; import is retained but no task is queued")?;}
         let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;tx.execute("INSERT INTO runs(id,body,status,attempt) VALUES(?1,?2,?3,?4)",params![run.id,serde_json::to_string(&run)?,run.status,run.attempt])?;tx.commit()?;Ok(run)
     }
     /// Remove a freshly queued run that could not be assigned. No assignment or
@@ -576,6 +945,9 @@ impl Store {
         let mut payload=json!({"template":run.template,"deadline":run.deadline,"worker_id":node.id});
         if let Some(value)=run.detail.get("worker_artifact_sha256"){payload["worker_artifact_sha256"]=value.clone();}
         if let Some(work)=run.detail.get("project_work"){payload["project_work"]=work.clone();}
+        // Skill instructions were bound at dispatch time; the frame is built
+        // here, so they must travel now or not at all.
+        if let Some(skills)=run.detail.get("skills"){payload["skills"]=skills.clone();}
         enqueue(&tx,&self.deployment,node,&run,"start",payload,now)?;
         let a=read_assignment(&tx,&run.id,run.attempt)?;tx.commit()?;Ok(a)
     }
@@ -622,7 +994,9 @@ impl Store {
     }
     pub fn cancel_at(&mut self,actor:&Actor,id:&str,now:u64)->Result<Run>{
         let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;let mut r=owned(&tx,actor,id)?;
-        if matches!(r.status.as_str(),"cancelled"|"failed"|"done"|"cancel_pending"){return Ok(r)}
+        // `abandoned` is a terminal this design introduces: a cancel on it must
+        // change nothing, not even enqueue a cancel frame.
+        if matches!(r.status.as_str(),"cancelled"|"failed"|"done"|"cancel_pending"|"abandoned"){return Ok(r)}
         r.detail["cancel_requested"]=json!(true);
         if read_assignment(&tx,id,r.attempt)?.is_none()&&!r.spawn_intent&&r.session.is_none(){r.status="cancelled".into();r.detail["retry_safe"]=json!(true);r.detail["not_started"]=json!(true);}
         else {
@@ -645,5 +1019,49 @@ impl Store {
         tx.execute("INSERT INTO attempts VALUES(?1,?2,?3)",params![id,attempt,serde_json::to_string(&r)?])?;
         r.attempt=r.attempt.checked_add(1).context("attempt overflow")?;r.epoch=Uuid::new_v4().to_string();r.status="queued".into();r.session=None;r.spawn_intent=false;
         let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();r.deadline=now+900;r.detail=json!({"created_at":now,"progress_at":now});save_run(&tx,&r)?;tx.commit()?;Ok(r)
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use crate::config::NodeSpec;
+
+    fn nodes() -> Vec<NodeSpec> {
+        vec![NodeSpec {
+            id: "B".into(),
+            address: "owned-B/runner".into(),
+            key_hex: "07".repeat(32),
+            slots: 1,
+            admitted: true,
+            healthy: true,
+            draining: false,
+            templates: vec!["sum-native-v1".into()],
+        }]
+    }
+
+    fn audit_count(db: &Connection) -> i64 {
+        db.query_row("SELECT count(*) FROM audit", [], |r| r.get(0)).unwrap()
+    }
+
+    /// The audit row is bound to the caller's transaction: a rollback removes it,
+    /// a commit keeps it. Rejected actions depend on both halves.
+    #[test]
+    fn audit_tx_commits_and_rolls_back_with_the_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("c.sqlite"), "audit-fixture", &nodes()).unwrap();
+        assert_eq!(audit_count(&store.db), 0);
+
+        let tx = store.db.unchecked_transaction().unwrap();
+        Store::audit_tx(&tx, json!({"action": "reattach.takeover", "generation": 1})).unwrap();
+        tx.rollback().unwrap();
+        assert_eq!(audit_count(&store.db), 0, "a rolled-back audit row leaves nothing");
+
+        let tx = store.db.unchecked_transaction().unwrap();
+        Store::audit_tx(&tx, json!({"action": "run.abandon", "run_id": "r"})).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(audit_count(&store.db), 1);
+        let body: String = store.db.query_row("SELECT body FROM audit", [], |r| r.get(0)).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["action"], "run.abandon");
     }
 }

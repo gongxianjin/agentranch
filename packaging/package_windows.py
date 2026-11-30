@@ -97,6 +97,11 @@ FORBIDDEN_RUNTIME_NAMES = frozenset({
 PROVISIONING_SCHEMA = 'worker-provision-prerequisites/1'
 PROVISIONING_ASSET_SCHEMA = 'worker-provision-assets/1'
 PROVISIONING_REQUIRED_FILES = ('provisioning-prerequisites.json', 'known_hosts', 'model.pem')
+# M3: the shipping package carries both Windows entrypoints plus the isolated
+# backend daemon. The daemon is built with `--features daemon`; the other two
+# with the default features. Keep this single set as the source of truth for the
+# build identity, the on-disk PE checks, and the package record.
+PACKAGED_EXECUTABLES = ('agentranch.exe', 'aw-cli.exe', 'agentranchd.exe')
 
 
 def _provisioning_relative(relative, label):
@@ -390,7 +395,7 @@ def main():
     require(files['Cargo.toml']['sha256'] == context['cargo_toml_sha256'], 'Cargo.toml context mismatch')
     require(files['rust-toolchain.toml']['sha256'] == context['rust_toolchain_sha256'], 'rust-toolchain context mismatch')
     require(identity.get('profile') == args.profile, 'Build identity profile mismatch')
-    expected_executables = ('agentranch.exe', 'aw-cli.exe')
+    expected_executables = PACKAGED_EXECUTABLES
     identity_executables = identity.get('executables') or {}
     require(set(identity_executables) == set(expected_executables), 'Build identity executable set mismatch')
     for binary in expected_executables:
@@ -416,7 +421,7 @@ def main():
         key = (package['name'], package['version'], package.get('source'))
         require(key in locked_ids, 'Cargo metadata package mismatch: ' + package['id'])
     require(all(package.get('license') or package.get('license_file') for package in packages), 'Dependency license metadata absent')
-    for binary in ('agentranch.exe', 'aw-cli.exe'):
+    for binary in PACKAGED_EXECUTABLES:
         path = args.binary_dir / binary
         require(path.is_file() and path.read_bytes()[:2] == b'MZ', 'Release PE missing: ' + binary)
     output.mkdir(parents=True, exist_ok=False)
@@ -429,13 +434,13 @@ def main():
         'signing': 'UNSIGNED', 'native_runtime_verification': 'NOT_RUN', 'linux_native_verification': 'NOT_RUN_BY_PACKAGER',
         'live_ao_reason_model_verification': 'NOT_AUTHORIZED_NOT_RUN', 'executables': {
             binary: {'sha256': digest(args.binary_dir / binary), 'bytes': (args.binary_dir / binary).stat().st_size}
-            for binary in ('agentranch.exe', 'aw-cli.exe')},
+            for binary in PACKAGED_EXECUTABLES},
         'imports': {}, 'runtime_dlls': [], 'dependencies': [], 'python_runtime': python_runtime,
         'provisioning': provisioning}
     try:
-        for binary in ('agentranch.exe', 'aw-cli.exe'):
+        for binary in PACKAGED_EXECUTABLES:
             shutil.copyfile(args.binary_dir / binary, output / binary)
-        queue = [output / binary for binary in ('agentranch.exe', 'aw-cli.exe')]
+        queue = [output / binary for binary in PACKAGED_EXECUTABLES]
         inspected = set()
         while queue:
             binary = queue.pop(0)
@@ -547,7 +552,10 @@ def main():
             shutil.copyfile(path, destination)
         (output / 'PACKAGE-NOTES.txt').write_text(
             f'agentranch {version} - Windows x86_64 GNU\n'
-            'Double-click agentranch.exe. Keep aw-cli.exe beside it.\n'
+            'Two entrypoints: double-click agentranch.exe (GUI client); or run\n'
+            '  agentranchd.exe --state-dir DIR --real   (isolated backend; writes DIR/api-endpoint.json)\n'
+            'The GUI attaches to a running daemon via --api URL or the state dir endpoint; otherwise it runs in-process.\n'
+            'Keep aw-cli.exe beside both; aw-cli.exe --api URL drives a running daemon from the console.\n'
             'Local experience is a Rust controlled fixture, NOT real AO/Reason/model execution.\n'
             + ('Bundled Python runtime is included at runtime/python/ with hash-bound ABI/version/license inventory; use runtime/python/python.exe for the explicitly configured Paramiko gateway.\n'
                + f"Python runtime version: {python_runtime['python_version']}; Paramiko version: {python_runtime['paramiko_version']}; ABI: {python_runtime['abi']}.\n"

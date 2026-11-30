@@ -114,3 +114,35 @@ fn real_page_scale_report_and_materialize_roundtrip() {
     assert_eq!(names.len(), 4);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// T9 fix: a 32-file manifest report now fits the stdout-prefix capture bound,
+/// so the manager reads the whole successful report instead of a truncated
+/// prefix (which used to parse-fail and force `unknown`). Over the old 4096
+/// bound (fix is load-bearing), under the new 16384 prefix (capture retains it
+/// whole), and under the wire/report bounds.
+#[test]
+fn t9_many_file_report_fits_the_raised_stdout_prefix_capture_bound() {
+    let work = work();
+    let manifest: Vec<serde_json::Value> = (0..32).map(|i| {
+        json!({
+            "path": format!("assets/section-{i:02}/very-long-component-name/leaf-{i:02}.html"),
+            "size": 2048,
+            "sha256": "ab".repeat(32),
+        })
+    }).collect();
+    let evidence = json!({"model":"m","request_sha256":"0".repeat(64),"response_sha256":"0".repeat(64),
+        "elapsed_ms":1,"status":200});
+    let report = owner_project::project_report("native-s1", &work, &evidence, &manifest).unwrap();
+    let bytes = serde_json::to_vec(&report).unwrap();
+
+    // Load-bearing: this report would have been truncated at the old 4096.
+    assert!(bytes.len() > 4096,
+        "the 32-file report ({} bytes) must exceed the old 4096 bound for this test to prove the fix",
+        bytes.len());
+    // And the raised capture bound now retains it whole.
+    assert!(bytes.len() <= 16384,
+        "the 32-file report ({} bytes) must fit the raised 16384 stdout-prefix bound",
+        bytes.len());
+    assert!(bytes.len() <= 65536, "report must fit a wire envelope: {} bytes", bytes.len());
+    assert!(bytes.len() <= 73_728, "report must fit the owner report bound: {} bytes", bytes.len());
+}

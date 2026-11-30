@@ -50,6 +50,14 @@ fn help_lists_controller_entrypoint_with_once_option() {
     );
     assert!(help.contains("aw-cli ssh-gateway --config FILE --request FILE --evidence-dir DIR"), "missing SSH Gateway CLI: {help}");
     assert!(
+        help.contains("aw-cli recover-run --config GATEWAY --run-id ID"),
+        "help should list the T5/T6 read-only run recovery entrypoint, got:\n{help}"
+    );
+    assert!(
+        help.contains("aw-cli --api URL|STATE-DIR send KIND ARGS_JSON"),
+        "help should list the M2 HTTP client mode, got:\n{help}"
+    );
+    assert!(
         help.contains("aw-cli owner-exec --config FILE"),
         "help should document the native owner execution entrypoint, got:\n{help}"
     );

@@ -81,7 +81,9 @@ pub fn read_chat_stream(input: impl Read, emit: &mut dyn FnMut(LiveOutput)) -> R
             }
         }
         if let Some(reason) = choice["finish_reason"].as_str() {
-            if reason != "stop" { bail!("model SSE did not finish normally"); }
+            // The reason is evidence, not noise: run 02 (d6f25077) could not
+            // tell a length-truncated stream from an unparseable artifact.
+            if reason != "stop" { bail!("model SSE did not finish normally (finish_reason={reason})"); }
             stopped = true;
         }
     }

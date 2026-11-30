@@ -27,6 +27,7 @@ import http.client
 import json
 import os
 import re
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -114,6 +115,39 @@ def fresh_case_root() -> Path:
     root = Path(tempfile.mkdtemp(prefix="case-", dir=SANDBOX))
     assert_isolated_root(root)
     return root
+
+
+# How many per-run sandboxes to keep. The suite creates one `case-*` root per
+# daemon start and the Rust `rust_api_skills` target leaves `api-skills-*` roots
+# behind; without a bound these accumulate without limit (6,252 dirs / 553 MB
+# after two days). Evidence lives in `dist/`, never here, so pruning is safe.
+SANDBOX_KEEP = 40
+
+
+def prune_sandbox(sandbox: Path, keep: int = SANDBOX_KEEP) -> list[Path]:
+    """Delete all but the ``keep`` newest ``case-*`` roots under ``sandbox``.
+
+    Only directories whose name starts with ``case-`` that sit directly inside
+    ``sandbox`` are touched — never a file, never a directory outside it, never
+    anything under ``dist/``. Returns the removed paths, newest-first order
+    preserved, for a caller that wants to log them.
+    """
+    sandbox = sandbox.resolve()
+    target_root = (REPO / "target").resolve()
+    if sandbox != target_root and target_root not in sandbox.parents:
+        raise AssertionError(f"refusing to prune {sandbox}: outside {target_root}")
+    if not sandbox.is_dir():
+        return []
+    cases = [
+        entry for entry in sandbox.iterdir()
+        if entry.is_dir() and not entry.is_symlink() and entry.name.startswith("case-")
+    ]
+    cases.sort(key=lambda entry: entry.stat().st_mtime, reverse=True)
+    removed: list[Path] = []
+    for stale in cases[keep:]:
+        shutil.rmtree(stale, ignore_errors=True)
+        removed.append(stale)
+    return removed
 
 
 # ---------------------------------------------------------------------------
@@ -333,7 +367,14 @@ class Daemon:
                 stderr=stderr,
                 creationflags=CREATE_NEW_PROCESS_GROUP,
             )
-        self.endpoint = self._wait_endpoint()
+        try:
+            self.endpoint = self._wait_endpoint()
+        except BaseException:
+            # The fixture only learns of an instance after ``__init__``
+            # returns, so a startup failure here would leave the child
+            # running with nobody left to stop it. Reclaim it first.
+            self.teardown()
+            raise
 
     # -- discovery ---------------------------------------------------------
     def _wait_endpoint(self) -> dict:
@@ -341,7 +382,17 @@ class Daemon:
         end = time.monotonic() + STARTUP_DEADLINE
         while time.monotonic() < end:
             if path.is_file():
-                metadata = json.loads(path.read_text(encoding="utf-8"))
+                try:
+                    text = path.read_text(encoding="utf-8")
+                except OSError:
+                    # The daemon publishes the file by an atomic replace, so a
+                    # visible file is never partial; on Windows its handle can
+                    # still be settling when the name first appears, and the
+                    # open is refused for a moment. That is "not ready yet",
+                    # not a failure: keep polling inside the same deadline.
+                    time.sleep(0.02)
+                    continue
+                metadata = json.loads(text)
                 if metadata.get("pid") != self.proc.pid:
                     raise AssertionError(
                         f"discovery pid {metadata.get('pid')!r} is not the started process {self.proc.pid}"
@@ -515,6 +566,12 @@ class Daemon:
 def daemon():
     instances: list[Daemon] = []
 
+    # One bounded sweep per session: keep the newest SANDBOX_KEEP `case-*` roots
+    # from earlier sessions, delete the rest, so repeated runs cannot grow the
+    # sandbox without limit. This session's own roots are created afterwards and
+    # are never pruned mid-run.
+    prune_sandbox(SANDBOX)
+
     def start(mode: str = "real") -> Daemon:
         instance = Daemon(mode)
         instances.append(instance)
@@ -592,6 +649,39 @@ def test_sse_parser_treats_heartbeat_comments_as_non_events():
         SseStream._parse(["uptime: 5"])
 
 
+def test_prune_sandbox_keeps_newest_cases_and_touches_nothing_else():
+    """The sandbox sweep is bounded and narrow: newest `keep` cases survive, a
+    file and a non-`case-` directory are never removed, and a sandbox outside
+    `target/` is refused outright."""
+    with tempfile.TemporaryDirectory(dir=SANDBOX) as raw:
+        sandbox = Path(raw)
+        # Five cases with increasing mtimes, so "newest" is deterministic.
+        cases = []
+        for index in range(5):
+            case = sandbox / f"case-{index}"
+            case.mkdir()
+            os.utime(case, (1_700_000_000 + index, 1_700_000_000 + index))
+            cases.append(case)
+        # A stray file and a non-case directory that must be left alone.
+        (sandbox / "case-not-a-dir.txt").write_text("keep", encoding="utf-8")
+        bystander = sandbox / "api-skills-bystander"
+        bystander.mkdir()
+
+        removed = prune_sandbox(sandbox, keep=2)
+
+        assert {path.name for path in removed} == {"case-0", "case-1", "case-2"}
+        assert {path.name for path in sandbox.iterdir() if path.is_dir() and path.name.startswith("case-")} == {
+            "case-3", "case-4"
+        }
+        assert (sandbox / "case-not-a-dir.txt").read_text(encoding="utf-8") == "keep"
+        assert bystander.is_dir(), "a non-case directory must survive"
+
+    # A sandbox outside the checkout target is refused before any deletion.
+    with tempfile.TemporaryDirectory() as outside:
+        with pytest.raises(AssertionError):
+            prune_sandbox(Path(outside), keep=0)
+
+
 def test_discovery_health_initial_snapshot_and_loopback_only(daemon):
     child = daemon("real")
 
@@ -624,7 +714,9 @@ def test_discovery_health_initial_snapshot_and_loopback_only(daemon):
     status, headers, snapshot = child.snapshot()
     assert status == 200
     assert headers.get("x-agentranch-instance") == endpoint["instance_id"]
-    assert headers.get("x-agentranch-seq", "").isdigit()
+    # The published endpoint already had its first frame: a client that
+    # checkpoints on discovery never sees head 0 advance to 1 unasked.
+    assert int(headers["x-agentranch-seq"]) >= 1
     assert snapshot["mode"] == "real"
     assert snapshot["readiness"] == "not_ready"
     assert snapshot["running"] is True
@@ -649,9 +741,9 @@ def test_sse_checkpoint_then_project_create_is_read_back(daemon):
     child = daemon("real")
 
     # SSE first: a subscriber receives the published snapshot before any
-    # command is submitted. A subscriber in the first milliseconds can catch a
-    # checkpoint at sequence 0 (the bridge's first frame is still pending), so
-    # the checkpoint is only required to carry the initial snapshot.
+    # command is submitted. The endpoint is published only after the first
+    # frame exists, so the first checkpoint already carries sequence >= 1 and
+    # cannot move on its own.
     stream = child.open_sse()
     checkpoint = stream.next_frame(15.0)
     assert checkpoint.event == "snapshot"
@@ -659,7 +751,7 @@ def test_sse_checkpoint_then_project_create_is_read_back(daemon):
     assert checkpoint.instance_id == child.endpoint["instance_id"]
     assert checkpoint.data["projects"] == []
     assert checkpoint.data["mode"] == "real"
-    assert checkpoint.seq >= 0
+    assert checkpoint.seq >= 1
 
     # With the daemon idle, a checkpoint is exactly the current published head
     # and its payload is the stored snapshot (the replay cursor for later).
@@ -946,7 +1038,23 @@ def test_disabled_commands_and_fixed_error_envelopes(daemon):
         ("report", {"run_id": "r"}),
         ("retry", {"run_id": "r", "attempt": 1}),
         ("cancel", {"run_id": "r"}),
+        # Run reattach (T5): never exposed over M1 HTTP; the manager drives these
+        # in-process only (design Q7). Real mode must refuse them, not relay.
+        ("run_query", {"run_id": "r"}),
+        ("run_takeover", {"run_id": "r", "query_message_id": "q"}),
+        ("run_abandon", {"run_id": "r", "reason": "x", "force": False, "query_message_id": None}),
         ("provision_worker", {"host": "192.0.2.10", "root_user": "root", "root_password": "p", "model_base_url": "https://127.0.0.1:9", "model_token": "t", "model": "m"}),
+        # Project workflow steps beyond create/import/confirm/refresh stay closed:
+        # they require an operator-loaded real host config (AO + Reason + endpoint)
+        # and would dispatch real work to a Worker. M1 refuses them, not relays.
+        ("project_split", {"project_id": "00000000-0000-4000-8000-000000000001"}),
+        ("task_review", {"project_id": "00000000-0000-4000-8000-000000000001", "task_id": "t1", "approve": True, "reason": ""}),
+        ("task_redo", {"project_id": "00000000-0000-4000-8000-000000000001", "task_id": "t1"}),
+        ("project_start", {"project_id": "00000000-0000-4000-8000-000000000001"}),
+        ("project_test", {"project_id": "00000000-0000-4000-8000-000000000001"}),
+        ("project_repair", {"project_id": "00000000-0000-4000-8000-000000000001", "reason": "x"}),
+        ("project_accept", {"project_id": "00000000-0000-4000-8000-000000000001"}),
+        ("project_configure", {"config_path": "C:/synthetic/gateway.json"}),
     ):
         response = child.command(kind, args)
         assert response.status == 403, f"{kind} answered {response.status}"
@@ -980,6 +1088,41 @@ def test_disabled_commands_and_fixed_error_envelopes(daemon):
             text = response.body.decode("utf-8", "replace")
             assert "192.0.2.10" not in text
             assert "sum-native-v1" not in text
+            # A disabled project_configure must not echo the operator's path.
+            assert "synthetic/gateway.json" not in text
+
+
+def test_allowed_project_commands_reach_the_core_and_refresh_round_trips(daemon):
+    """The allowed project commands are the four create/refresh side plus import.
+
+    `project_refresh` is the one allowed command not exercised by the import
+    test; it rescans the managed paths and returns the project. This pins it and
+    confirms the whole allowed set reaches the core (a real receipt), which is
+    the contract a GUI client relies on.
+    """
+    child = daemon("real")
+    stream = child.open_sse()
+    assert stream.next_frame(15.0).event == "snapshot"
+
+    created = stream.wait_receipt(child.accept("project_create", {"name": "allowed set"}))["result"]
+    project_id = created["id"]
+
+    refreshed = stream.wait_receipt(
+        child.accept("project_refresh", {"project_id": project_id})
+    )["result"]
+    assert set(refreshed) >= PROJECT_KEYS - {"can_confirm", "can_split", "can_start", "can_test", "can_repair", "can_accept"}, refreshed
+    assert refreshed["id"] == project_id
+    assert refreshed["phase"] == "needs_document"
+    # The managed paths are real directories below the isolated state root.
+    assert Path(refreshed["project_path"]).is_dir()
+    assert Path(refreshed["product_path"]).is_dir()
+    assert str(child.state) in refreshed["project_path"]
+
+    # An unknown project is a core rejection over the same stream, not a 202.
+    unknown = child.accept(
+        "project_refresh", {"project_id": str(uuid.uuid4())}
+    )
+    assert stream.wait_receipt(unknown)["error"]["code"] == "project_action_rejected"
 
 
 def test_real_start_local_refuses_without_starting_a_fixture(daemon):
@@ -1081,3 +1224,75 @@ def test_shutdown_drains_open_stream_removes_discovery_and_exits_clean(daemon):
     stderr = child.stderr_text()
     assert "startup failed" not in stderr
     assert "exceeded its budget" not in stderr
+
+
+# ---------------------------------------------------------------------------
+# M2: aw-cli --api client (same HTTP contract, driven as a real CLI process)
+# ---------------------------------------------------------------------------
+
+
+def aw_cli_executable() -> Path:
+    """The aw-cli.exe built beside the daemon exe (same cargo target dir)."""
+    daemon = daemon_executable()
+    for name in ("aw-cli.exe", "aw-cli"):
+        candidate = daemon.parent / name
+        if candidate.is_file():
+            return candidate
+    pytest.fail(f"aw-cli not found beside {daemon}")
+
+
+def run_aw_cli(*args: str) -> subprocess.CompletedProcess:
+    environment = os.environ.copy()
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+                 "http_proxy", "https_proxy", "all_proxy", "no_proxy"):
+        environment.pop(name, None)
+    return subprocess.run(
+        [str(aw_cli_executable()), *args],
+        env=environment, capture_output=True, timeout=90,
+    )
+
+
+def test_aw_cli_api_snapshot_reads_the_live_daemon(daemon):
+    """`aw-cli --api <url> snapshot` fetches GET /v1/snapshot over the same
+    contract the GUI uses; the printed JSON is the daemon's published snapshot."""
+    instance = daemon("real")
+    completed = run_aw_cli("--api", instance.endpoint["url"], "snapshot")
+    assert completed.returncode == 0, completed.stderr.decode("utf-8", "replace")
+    snapshot = json.loads(completed.stdout)
+    assert "readiness" in snapshot and "runs" in snapshot and "projects" in snapshot
+    assert snapshot["mode"] == "real"
+
+
+def test_aw_cli_api_send_command_returns_the_matching_command_result(daemon):
+    """`aw-cli --api <url> send project_create {...}` POSTs the command envelope,
+    then reads /v1/events until the matching command_result and prints it. The
+    project it created must then appear in GET /v1/snapshot."""
+    instance = daemon("real")
+    completed = run_aw_cli("--api", instance.endpoint["url"], "send",
+                           "project_create", json.dumps({"name": "api-client 项目"}))
+    assert completed.returncode == 0, completed.stderr.decode("utf-8", "replace")
+    result = json.loads(completed.stdout)
+    assert "request_id" in result
+    assert "result" in result and isinstance(result["result"], dict)
+    project_id = result["result"]["id"]
+    assert UUID_RE.fullmatch(project_id)
+
+    # The same snapshot endpoint now lists the project the CLI created.
+    snap = run_aw_cli("--api", instance.endpoint["url"], "snapshot")
+    assert snap.returncode == 0, snap.stderr.decode("utf-8", "replace")
+    ids = [p["id"] for p in json.loads(snap.stdout)["projects"]]
+    assert project_id in ids
+
+
+def test_aw_cli_api_disabled_command_is_rejected_at_submit(daemon):
+    """A command the daemon's policy blocks is refused at POST /v1/commands with
+    a coded 403 (not accepted, not queued). The CLI surfaces that as a non-zero
+    exit carrying the daemon's error envelope — never a silent success."""
+    instance = daemon("real")
+    # `dispatch` of an arbitrary template is disabled in real mode without a
+    # signed readiness probe, so the daemon rejects it before queueing.
+    completed = run_aw_cli("--api", instance.endpoint["url"], "send",
+                           "dispatch", json.dumps({"template": "sum-v1"}))
+    assert completed.returncode != 0
+    message = completed.stderr.decode("utf-8", "replace")
+    assert "403" in message and "command_disabled" in message

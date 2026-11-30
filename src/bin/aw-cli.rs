@@ -41,6 +41,42 @@ fn ssh_gateway(args:&[String])->Result<()> {
 }
 
 fn option(args:&[String],name:&str)->Result<String>{let i=args.iter().position(|s|s==name).context(format!("required {name}"))?;args.get(i+1).cloned().context("missing option value")}
+/// Read-only run reattach (T5) for an interrupted project run. It queries the
+/// worker's own ledger, fetches the recovered launch+terminal frames and replays
+/// them through the same owner admission the live path uses -- it never builds a
+/// `start`. Used by the T6 resume flow to bring an `unknown` run to `done`.
+///
+/// The ordinary-user SSH key is read from `--identity-file` (absolute path the
+/// operator supplies); it is never placed on argv. The worker node key comes
+/// from the gateway/controller config as usual. An optional `--python` selects
+/// the bundled interpreter explicitly; otherwise the default (next to the running
+/// executable) is used, which is correct for the shipped `aw-cli.exe` beside
+/// `runtime/`.
+fn recover_run(args:&[String])->Result<()> {
+    let gateway_path=PathBuf::from(option(args,"--config")?);
+    let run_id=option(args,"--run-id")?;
+    ensure!(valid_id(&run_id),"invalid run id");
+    let identity_path=PathBuf::from(option(args,"--identity-file")?);
+    ensure!(identity_path.is_absolute(),"--identity-file path must be absolute");
+    let helper=gateway_helper(args)?;
+    let mut private_key=Vec::new();
+    std::fs::File::open(&identity_path)?.take(65537).read_to_end(&mut private_key)?;
+    ensure!(!private_key.is_empty()&&private_key.len()<=65536,"identity file is empty or exceeds 64KiB");
+    let mut manager=agentranch::core::ssh_manager::SshManager::open(&gateway_path)?;
+    let mut transport=match args.iter().position(|value|value=="--python").and_then(|index|args.get(index+1)) {
+        Some(value)=>{
+            let interpreter=PathBuf::from(value);
+            ensure!(interpreter.is_absolute(),"--python path must be absolute");
+            agentranch::core::ssh_gateway::SshWorkerTransport::with_paramiko_runtime(manager.config().clone(),helper,interpreter,private_key)?
+        }
+        None=>agentranch::core::ssh_gateway::SshWorkerTransport::with_paramiko(manager.config().clone(),helper,private_key)?,
+    };
+    let now=agentranch::core::native_worker::clock();
+    let query=manager.reattach_query_with_transport(&run_id,&format!("recover-{run_id}"),&mut transport,now)?;
+    let run=manager.takeover(&run_id,&query,agentranch::core::native_worker::clock())?;
+    println!("{}",serde_json::to_string(&json!({"run_id":run.id,"status":run.status,"owner_admission":run.detail.get("owner_admission")}))?);
+    Ok(())
+}
 fn load(path:&Path)->Result<Config>{let mut raw=Vec::new();std::fs::File::open(path)?.take(65537).read_to_end(&mut raw)?;ensure!(raw.len()<=65536,"configuration exceeds 64KiB");let c:Config=serde_json::from_slice(&raw)?;c.validate()?;Ok(c)}
 fn open_control(path:&Path,cfg:&Config,actor:Actor)->Result<ControlService>{ensure!(cfg.role=="controller","controller config required");let base=path.parent().unwrap_or(Path::new("."));let nodes=cfg.load_nodes(base)?;let state=cfg.prepare_state(base)?;Ok(ControlService::new(Store::open(&state.join("controller.sqlite"),&cfg.deployment,&nodes)?,actor))}
 fn local_check(state:PathBuf)->Result<()> {
@@ -55,8 +91,104 @@ fn local_check(state:PathBuf)->Result<()> {
  handle.stop();while Instant::now()<end&&handle.snapshot().readiness!=Readiness::Stopped{std::thread::sleep(Duration::from_millis(10));}
  println!("{}",result.context("local fixture timed out; uncertain task remains in ledger")?);Ok(())
 }
+/// `aw-cli --api <url|state-dir> <op>` — thin HTTP client for a running
+/// `agentranchd` (M2). Ops:
+///   `snapshot`                GET /v1/snapshot, print the published snapshot.
+///   `send <kind> <args-json>` POST /v1/commands with `{kind,args}` (the same
+///                             envelope the server decodes), then read /v1/events
+///                             until the matching `command_result` and print it.
+///
+/// A `<url>` that is an `http://`/`https://` string is used directly; otherwise
+/// the argument is treated as a state directory and `<dir>/api-endpoint.json`
+/// names the live endpoint (written by the daemon). The client never opens the
+/// backend's SQLite or config files — it only speaks the HTTP contract.
+fn api_client(args:&[String])->Result<()> {
+    let Some(target)=args.first() else { anyhow::bail!("--api requires a URL or state directory") };
+    let op=args.get(1).map(String::as_str).context("--api requires an operation: snapshot | send")?;
+    let base=resolve_api_base(target)?;
+    let client=reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(30))
+        .build().context("build http client")?;
+    match op {
+        "snapshot"=>{
+            let body=client.get(format!("{base}/v1/snapshot")).send().context("GET /v1/snapshot")?
+                .error_for_status().context("/v1/snapshot status")?.text()?;
+            println!("{}",body.trim());
+            Ok(())
+        }
+        "send"=>{
+            let kind=args.get(2).context("send requires a command kind")?;
+            let args_json=args.get(3).map(String::as_str).unwrap_or("{}");
+            let body=serde_json::to_vec(&json!({"kind":kind,"args":serde_json::from_str::<serde_json::Value>(args_json).context("args must be JSON")?}))?;
+            let reply=client.post(format!("{base}/v1/commands"))
+                .header("content-type","application/json").body(body).send().context("POST /v1/commands")?;
+            let status=reply.status();
+            let text=reply.text()?;
+            anyhow::ensure!(status.is_success(),"command rejected ({status}): {text}");
+            let accepted:serde_json::Value=serde_json::from_str(&text).context("accepted body")?;
+            let request_id=accepted.get("request_id").and_then(|v|v.as_u64()).context("accepted reply missing request_id")?;
+            let instance=accepted.get("instance_id").and_then(|v|v.as_str()).unwrap_or("");
+            // Read the SSE stream until the command_result for request_id arrives.
+            let result=api_wait_command_result(&client,&base,instance,request_id)?;
+            println!("{}",serde_json::to_string(&result)?);
+            Ok(())
+        }
+        other=>anyhow::bail!("unknown --api operation: {other} (snapshot | send)"),
+    }
+}
+
+fn resolve_api_base(target:&str)->Result<String> {
+    if target.starts_with("http://")||target.starts_with("https://") {
+        return Ok(target.trim_end_matches('/').to_owned());
+    }
+    let dir=PathBuf::from(target);
+    let path=dir.join("api-endpoint.json");
+    let mut raw=Vec::new();
+    std::fs::File::open(&path)?.take(65537).read_to_end(&mut raw)?;
+    anyhow::ensure!(raw.len()<=65536,"api-endpoint.json exceeds 64KiB");
+    let value:serde_json::Value=serde_json::from_slice(&raw).context("decode api-endpoint.json")?;
+    anyhow::ensure!(value["schema"]=="api-endpoint/1","unexpected api-endpoint schema");
+    let url=value["url"].as_str().context("api-endpoint url missing")?;
+    anyhow::ensure!(url.starts_with("http://")||url.starts_with("https://"),"api-endpoint url is not an http origin");
+    Ok(url.trim_end_matches('/').to_owned())
+}
+
+/// Stream `/v1/events` (SSE) until a `command_result` whose `data.request_id`
+/// equals `request_id` arrives; return that `data`. Bounded by a deadline and a
+/// line cap so a missing result fails instead of hanging.
+fn api_wait_command_result(client:&reqwest::blocking::Client,base:&str,instance:&str,request_id:u64)->Result<serde_json::Value> {
+    use std::io::{BufRead,BufReader};
+    let mut request=client.get(format!("{base}/v1/events"));
+    if !instance.is_empty() { request=request.header("x-agentranch-instance",instance); }
+    let response=request.send().context("GET /v1/events")?.error_for_status().context("/v1/events status")?;
+    let reader=BufReader::new(response);
+    let deadline=std::time::Instant::now()+std::time::Duration::from_secs(60);
+    let mut event_name=String::new();
+    let mut lines=0usize;
+    for line in reader.lines() {
+        anyhow::ensure!(std::time::Instant::now()<deadline,"command_result not received before deadline");
+        lines+=1; anyhow::ensure!(lines<=100_000,"event stream exceeded line cap");
+        let line=line.context("read sse line")?;
+        if let Some(rest)=line.strip_prefix("event:") { event_name=rest.trim().to_owned(); continue; }
+        if let Some(rest)=line.strip_prefix("data:") {
+            if event_name=="command_result" {
+                if let Ok(value)=serde_json::from_str::<serde_json::Value>(rest.trim()) {
+                    // `data` is a CommandResponse: {request_id,result}|{request_id,error}.
+                    if value.get("request_id").and_then(|v|v.as_u64())==Some(request_id) {
+                        return Ok(value);
+                    }
+                }
+            }
+        }
+        if line.is_empty() { event_name.clear(); }
+    }
+    anyhow::bail!("event stream ended before command_result for request {request_id}")
+}
+
 fn execute()->Result<()> {
  let args:Vec<String>=std::env::args().skip(1).collect();
+ if args.first().map(String::as_str)==Some("--api") {
+   return api_client(&args[1..]);
+ }
  match args.first().map(String::as_str){
   Some("--identity") if args.len()==1=>{println!("{}",json!({"binary":"aw-cli","package":env!("CARGO_PKG_NAME"),"version":env!("CARGO_PKG_VERSION")}));Ok(())}
   Some("--capabilities") if args.len()==1=>{
@@ -70,6 +202,7 @@ fn execute()->Result<()> {
   Some("owner-exec")=>owner_exec(&args),
   Some("owner-child")=>owner_child(&args),
   Some("ssh-gateway")=>ssh_gateway(&args),
+  Some("recover-run")=>recover_run(&args),
   Some("fixture-worker")=>agentranch::adapters::process::fixture_worker(&args[1..]),
   Some("fixture-descendant") if args.len()==1=>loop{std::thread::sleep(Duration::from_secs(1));},
   Some("local-check")=>local_check(option(&args,"--state-dir")?.into()),
@@ -85,18 +218,43 @@ fn execute()->Result<()> {
    else{agentranch::core::runtime::runner(&path,&cfg,once)}
   },
 
-  Some("--help")|Some("help")=>{println!("aw-cli --identity\naw-cli --capabilities\naw-cli check --config FILE\naw-cli mcp --config FILE\naw-cli local-check --state-dir DIR\naw-cli runner --config FILE [--once | --stop-on-stdin]\naw-cli controller --config FILE [--once]\naw-cli owner-exec --config FILE\naw-cli owner-child sum-v1 SESSION\naw-cli ssh-gateway --config FILE --request FILE --evidence-dir DIR --helper FILE --key-stdin\n--key-stdin: read one short-lived SSH private key from stdin; no private-key file is accepted\n--stop-on-stdin: first stdin frame must be stop LF or stop CRLF; stops local supervision only\ncontroller/runner real service: not ready until explicit adapter configuration");Ok(())},
+  Some("--help")|Some("help")=>{println!("aw-cli --identity\naw-cli --capabilities\naw-cli check --config FILE\naw-cli mcp --config FILE\naw-cli local-check --state-dir DIR\naw-cli runner --config FILE [--once | --stop-on-stdin]\naw-cli controller --config FILE [--once]\naw-cli owner-exec --config FILE\naw-cli owner-child sum-v1 SESSION\naw-cli ssh-gateway --config FILE --request FILE --evidence-dir DIR --helper FILE --key-stdin\naw-cli recover-run --config GATEWAY --run-id ID --identity-file SSHKEY --helper FILE [--python PYTHON]\naw-cli --api URL|STATE-DIR snapshot\naw-cli --api URL|STATE-DIR send KIND ARGS_JSON\n--key-stdin: read one short-lived SSH private key from stdin; no private-key file is accepted\n--stop-on-stdin: first stdin frame must be stop LF or stop CRLF; stops local supervision only\ncontroller/runner real service: not ready until explicit adapter configuration");Ok(())},
   _=>anyhow::bail!("usage: aw-cli <check|mcp|local-check|controller|runner> (see --help)"),
  }
 }
 #[cfg(test)]
 mod tests {
-    use super::gateway_helper;
+    use super::{gateway_helper, recover_run};
 
     #[test]
     fn explicit_relative_helper_is_rejected_without_cwd_rewrite() {
         let args = vec!["--helper".to_owned(), "tools/paramiko_gateway.py".to_owned()];
         let error = gateway_helper(&args).expect_err("relative helper must be rejected");
+        assert!(error.to_string().contains("absolute"), "unexpected error: {error:#}");
+    }
+
+    #[test]
+    fn recover_run_rejects_an_invalid_run_id_before_any_io() {
+        // A run id that is not a valid id must be refused before opening the
+        // gateway config or the identity file (no SSH, no filesystem need).
+        let dir = std::env::temp_dir();
+        let args = vec![
+            "--config".to_owned(), dir.join("absent-gateway.json").display().to_string(),
+            "--run-id".to_owned(), "bad id with spaces".to_owned(),
+            "--identity-file".to_owned(), dir.join("absent-key").display().to_string(),
+        ];
+        let error = recover_run(&args).expect_err("invalid run id must be rejected");
+        assert!(error.to_string().contains("invalid run id"), "unexpected error: {error:#}");
+    }
+
+    #[test]
+    fn recover_run_requires_an_absolute_identity_file() {
+        let args = vec![
+            "--config".to_owned(), "gateway.json".to_owned(),
+            "--run-id".to_owned(), "11111111-1111-4111-8111-111111111111".to_owned(),
+            "--identity-file".to_owned(), "relative-key".to_owned(),
+        ];
+        let error = recover_run(&args).expect_err("relative identity path must be rejected");
         assert!(error.to_string().contains("absolute"), "unexpected error: {error:#}");
     }
 }

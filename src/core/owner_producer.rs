@@ -19,7 +19,11 @@ use crate::core::{
 
 const SCHEMA: &str = "linux-worker-owner-evidence/1";
 const MAX_REQUEST_BYTES: usize = 65_536;
-const MAX_PREFIX_BYTES: usize = 4_096;
+// Must hold a full successful report (a 32-file manifest is ~5.2 KiB); the old
+// 4096 truncated it so the manager parsed a prefix and fell to `unknown` (T9).
+// Kept under the 64 KiB wire frame and the 16 KiB record bound; must match
+// owner_exec::PREFIX and worker_owner::MAX_PREFIX_BYTES.
+const MAX_PREFIX_BYTES: usize = 16_384;
 const MAX_RECORD_BYTES: usize = 16_384;
 
 /// Trusted pre-launch input. Child identity facts are only known after launch.

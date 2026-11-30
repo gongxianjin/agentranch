@@ -12,6 +12,9 @@ struct Execution {
  run_id:String,attempt:u32,epoch:String,template:String,deadline:u64,
  #[serde(default)] identity:Option<ExecutionIdentity>,
  #[serde(default)] project_work:Option<super::project_work::ProjectWork>,
+ /// Enabled skill instructions from the signed start; `None`/empty keeps the
+ /// pre-T7d execution body byte-identical (durable rows stay readable).
+ #[serde(default, skip_serializing_if="Vec::is_empty")] skills:Vec<super::skill_prompt::SkillPromptEntry>,
  state:String,claimed:bool,session:Option<String>,reason:Option<String>,
  approval:Option<Value>,decision:Option<Value>,resolve_claimed:bool,finished:bool,
 }
@@ -65,6 +68,14 @@ impl Runner {
   ensure!(e.identity.as_ref()==Some(identity),"project work identity mismatch");
   e.project_work.context("project work missing for execution")
  }
+ /// The enabled skill instructions accepted with this exact execution. Same
+ /// identity gate as the work binding: a different attempt cannot read them.
+ pub fn project_skills(&self,identity:&ExecutionIdentity)->Result<Vec<super::skill_prompt::SkillPromptEntry>> {
+  let e=read(&self.db,&identity.run_id,identity.attempt)?;
+  ensure!(e.identity.as_ref()==Some(identity),"project skill identity mismatch");
+  super::skill_prompt::validate(&e.skills)?;
+  Ok(e.skills)
+ }
  pub fn native_launch(&mut self,binding:&crate::core::worker_owner::ExpectedOwnerBinding,now:u64)->Result<()> {
   let e=read(&self.db,&binding.execution.run_id,binding.execution.attempt)?;
   ensure!(e.identity.as_ref()==Some(&binding.execution),"native launch identity mismatch");
@@ -93,6 +104,14 @@ impl Runner {
       format!("owner stdout is not a JSON report (child stderr: {trimmed})")
     })
   })?;
+  // A classified child failure (native-project-failure/1) is a typed reason,
+  // not a parse error: run 02 d6f25077 could not tell a truncated model
+  // stream from an artifact-parse failure. Parsed before the exit-code gate
+  // because a failed child always exits non-zero by design.
+  if let Some((code,detail))=crate::core::child_failure::parse_envelope(&report){
+   let code=if crate::core::child_failure::CODES.contains(&code){code}else{"internal"};
+   anyhow::bail!("native owner failed: code={code} detail={}",crate::core::child_failure::bound(detail));
+  }
   let template=read(&self.db,&execution.run_id,execution.attempt)?.template;
   let (report,verification)=match template.as_str() {
    "sum-v1"=>{
@@ -138,11 +157,11 @@ impl Runner {
    let previous:Option<(u32,String)>=tx.query_row("SELECT attempt,body FROM executions WHERE run=?1 ORDER BY attempt DESC LIMIT 1",[&m.run_id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
    if let Some((attempt,raw))=previous {let previous:Execution=serde_json::from_str(&raw)?;ensure!(m.attempt==attempt.checked_add(1).context("attempt overflow")?&&previous.finished,"previous execution not proven ended or unsupported attempt gap");}
    else{ensure!(m.attempt==1,"missing earlier Runner attempt/fence");}
-   let e=Execution{run_id:m.run_id.clone(),attempt:m.attempt,epoch:m.epoch.clone(),template:String::new(),deadline:now.saturating_add(900),identity:None,project_work:None,state:"accepted".into(),claimed:false,session:None,reason:None,approval:None,decision:None,resolve_claimed:false,finished:false};
+   let e=Execution{run_id:m.run_id.clone(),attempt:m.attempt,epoch:m.epoch.clone(),template:String::new(),deadline:now.saturating_add(900),identity:None,project_work:None,skills:Vec::new(),state:"accepted".into(),claimed:false,session:None,reason:None,approval:None,decision:None,resolve_claimed:false,finished:false};
    tx.execute("INSERT INTO executions VALUES(?1,?2,?3)",params![e.run_id,e.attempt,serde_json::to_string(&e)?])?;e
   };
   match m.kind.as_str(){
-   "start"=>{let template=m.payload["template"].as_str().context("missing fixed template")?;ensure!(self.node.templates.iter().any(|t|t==template),"unsupported node template");let deadline=m.payload["deadline"].as_u64().context("missing deadline")?;ensure!(e.template.is_empty()||(e.template==template&&e.deadline==deadline),"start execution changed");let work=if template=="project-work-v1"{let work:super::project_work::ProjectWork=serde_json::from_value(m.payload.get("project_work").context("document work missing")?.clone())?;work.validate()?;Some(work)}else{ensure!(m.payload.get("project_work").is_none(),"document work requires project template");None};let detail=m.payload.get("project_work").cloned().map(|value|json!({"project_work":value})).unwrap_or_else(||json!({}));let identity=ExecutionIdentity::from_detail(&self.deployment,&m.run_id,m.attempt,&m.epoch,None,&detail)?;ensure!(e.identity.as_ref().is_none_or(|old|old==&identity),"start execution identity changed");e.identity=Some(identity);e.template=template.into();e.deadline=deadline;e.project_work=work;},
+   "start"=>{let template=m.payload["template"].as_str().context("missing fixed template")?;ensure!(self.node.templates.iter().any(|t|t==template),"unsupported node template");let deadline=m.payload["deadline"].as_u64().context("missing deadline")?;ensure!(e.template.is_empty()||(e.template==template&&e.deadline==deadline),"start execution changed");let work=if template=="project-work-v1"{let work:super::project_work::ProjectWork=serde_json::from_value(m.payload.get("project_work").context("document work missing")?.clone())?;work.validate()?;Some(work)}else{ensure!(m.payload.get("project_work").is_none(),"document work requires project template");None};let detail=m.payload.get("project_work").cloned().map(|value|json!({"project_work":value})).unwrap_or_else(||json!({}));let identity=ExecutionIdentity::from_detail(&self.deployment,&m.run_id,m.attempt,&m.epoch,None,&detail)?;ensure!(e.identity.as_ref().is_none_or(|old|old==&identity),"start execution identity changed");let skills:Vec<super::skill_prompt::SkillPromptEntry>=match m.payload.get("skills"){Some(Value::Null)=>anyhow::bail!("skill instructions must be an array, not null"),Some(value)=>serde_json::from_value(value.clone()).context("invalid skill instructions")?,None=>Vec::new()};ensure!(skills.is_empty()||work.is_some(),"skill instructions require project work");super::skill_prompt::validate(&skills)?;e.identity=Some(identity);e.template=template.into();e.deadline=deadline;e.project_work=work;e.skills=skills;},
    "cancel"=>{if !e.finished{e.state="cancel_pending".into();e.reason=Some(m.payload.get("reason").and_then(Value::as_str).unwrap_or("cancel requested").into());}},
    "decision"=>{
     ensure!(!e.finished&&e.state=="waiting_approval"&&m.payload["session"].as_str()==e.session.as_deref(),"decision execution/session mismatch");

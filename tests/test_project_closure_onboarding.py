@@ -115,11 +115,16 @@ def test_wait_for_admission_waits_for_async_generated_gateway(tmp_path):
         session["database"].write_bytes(b"not-a-real-store")
         session["gateway"] = {"deployment": "d", "worker_id": "w", "artifact_sha256": "a"}
 
+    # T4: the artifact contract comes from this run's design document, so a
+    # session now always carries a readable document path.
+    document = tmp_path / "design.md"
+    document.write_text("# design\n成都遛娃小工具\n", encoding="utf-8")
     session = {
         "database": None,
         "gateway": None,
         "state_root": tmp_path / "state",
         "before_outputs": set(),
+        "document": str(document),
         "document_sha256": "d",
         "model_token": b"token",
         "process": type("P", (), {"pid": 1, "poll": lambda self: None})(),

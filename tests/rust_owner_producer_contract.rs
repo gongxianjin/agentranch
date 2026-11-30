@@ -371,17 +371,19 @@ fn incomplete_or_occupied_cleanup_is_not_admissible() {
 }
 
 #[test]
-fn prefix_is_capped_at_4096_and_truncation_matches_total() {
+fn prefix_is_capped_at_16384_and_truncation_matches_total() {
+    // Capture bound raised 4096 -> 16384 so a full successful project report
+    // (a 32-file manifest is ~5.2 KiB) survives intact (T9).
     let launch_plan = plan();
     let mut port = ScriptedOwnedPort::valid();
-    port.terminal_result.as_mut().unwrap().stdout = clean_stream(&vec![0x5a; 5_000], 5_000);
+    port.terminal_result.as_mut().unwrap().stdout = clean_stream(&vec![0x5a; 20_000], 20_000);
     let production = produce_owner_evidence(&mut port, &launch_plan).unwrap();
-    assert_eq!(production.bundle.record.stdout.prefix_len, 4096);
+    assert_eq!(production.bundle.record.stdout.prefix_len, 16384);
     assert!(production.bundle.record.stdout.truncated);
     assert!(validate_bundle(production.bundle_bytes(), Some(&literal_binding(&launch_plan))).is_ok());
 
     let mut port = ScriptedOwnedPort::valid();
-    port.terminal_result.as_mut().unwrap().stdout = clean_stream(&vec![0x5a; 4096], 4097);
+    port.terminal_result.as_mut().unwrap().stdout = clean_stream(&vec![0x5a; 16384], 16385);
     let production = produce_owner_evidence(&mut port, &plan()).unwrap();
     assert!(production.bundle.record.stdout.truncated);
 
@@ -447,8 +449,11 @@ fn maximal_bounded_inputs_stay_under_e11_and_revalidate_with_m0() {
     let terminal = port.terminal_result.as_mut().unwrap();
     terminal.wait_method = "child_try_wait".into();
     terminal.raw_wait_status = 255 << 8;
-    terminal.stdout = clean_stream(&vec![0x5a; 4_096], u64::MAX);
-    terminal.stderr = clean_stream(&vec![0xa5; 4_096], u64::MAX);
+    // Self-consistent at the raised 16384 capture bound: a full prefix with a
+    // total read at u64::MAX is truncated to exactly the bound. (The record
+    // does not embed the prefix bytes, so the record bound is unaffected.)
+    terminal.stdout = clean_stream(&vec![0x5a; 16_384], u64::MAX);
+    terminal.stderr = clean_stream(&vec![0xa5; 16_384], u64::MAX);
 
     let production = produce_owner_evidence(&mut port, &launch_plan).unwrap();
     let measured = production.record_json_bytes().unwrap().len();

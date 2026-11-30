@@ -37,7 +37,23 @@ class Child:
         self.forces.append("kill")
 
 
-def exercise(monkeypatch, tmp_path, child, *, owner=4242, post=1, missing=False):
+def write_status(root, **fields):
+    """Write the Manager's own close-path record where it really lives."""
+    state = root / "manager-state"
+    state.mkdir(parents=True, exist_ok=True)
+    record = {"schema": "manager-exit-status/1", "state": "OPEN", "reason": None,
+              "exit_code": None, "unfinished": 0, "pending": 0, "pid": 4242,
+              "updated_at": 1_700_000_000}
+    record.update(fields)
+    (state / "manager-exit-status.json").write_text(json.dumps(record))
+
+
+def exercise(monkeypatch, tmp_path, child, *, owner=4242, post=1, missing=False, status=None, raw_status=None):
+    if status is not None:
+        write_status(tmp_path, **status)
+    if raw_status is not None:
+        (tmp_path / "manager-state").mkdir(parents=True, exist_ok=True)
+        (tmp_path / "manager-state" / "manager-exit-status.json").write_text(raw_status)
     spec = importlib.util.spec_from_file_location("shutdown_driver", ROOT / "tools/live_project_closure.py")
     driver = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(driver)
@@ -125,3 +141,63 @@ def test_nonzero_exit_remains_failure_without_force(monkeypatch, tmp_path):
     assert child.forces == []
     assert record["exit_code"] == 7
     assert record["windows_manager_wait_completed"] is True
+    assert record["manager_exit_status"] == "UNRECORDED", "no record must not be invented"
+    assert record["close_observability"] == "UNRECORDED"
+
+
+def test_a_visible_confirmation_dialog_is_recorded_as_close_confirm_pending(monkeypatch, tmp_path):
+    child = Child(timeout=True)
+    record, error, _ = exercise(monkeypatch, tmp_path, child,
+                                status={"state": "CLOSE_CONFIRM_PENDING", "pending": 1})
+    assert child.forces == []
+    assert str(error) == "manager_close_confirmation_pending", \
+        "a waiting confirmation dialog is not a blanket shutdown timeout"
+    assert record["close_observability"] == "CLOSE_CONFIRM_PENDING"
+    assert record["manager_exit_status"]["state"] == "CLOSE_CONFIRM_PENDING"
+    assert record["manager_exit_status"]["pending"] == 1
+    assert record["exit_code"] is None, "a live process has no exit code to report"
+    assert record["process_disposition"] == "LEFT_OWNED_PROCESS_UNTERMINATED"
+
+
+def test_a_shutdown_that_hangs_still_reports_a_timeout(monkeypatch, tmp_path):
+    # Closing was confirmed and started, but the process did not exit: this is
+    # a real shutdown hang, not an unanswered confirmation.
+    child = Child(timeout=True)
+    record, error, _ = exercise(monkeypatch, tmp_path, child,
+                                status={"state": "CLOSING", "reason": "NORMAL"})
+    assert str(error) == "manager_shutdown_timeout"
+    assert record["close_observability"] == "CLOSING"
+
+
+def test_stale_or_unreadable_records_are_unrecorded(monkeypatch, tmp_path):
+    stale = tmp_path / "stale"
+    stale.mkdir()
+    record, error, _ = exercise(monkeypatch, stale, Child(timeout=True),
+                                status={"state": "CLOSE_CONFIRM_PENDING", "pid": 999})
+    assert str(error) == "manager_shutdown_timeout", "another pid's record is not this window's evidence"
+    assert record["manager_exit_status"] == "UNRECORDED"
+    assert record["close_observability"] == "UNRECORDED"
+
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    record, error, _ = exercise(monkeypatch, broken, Child(timeout=True), raw_status="not json")
+    assert str(error) == "manager_shutdown_timeout"
+    assert record["manager_exit_status"] == "UNRECORDED"
+
+
+def test_a_normal_close_reads_back_the_managers_own_record(monkeypatch, tmp_path):
+    record, error, _ = exercise(monkeypatch, tmp_path, Child(),
+                                status={"state": "CLOSED", "reason": "NORMAL", "exit_code": 0})
+    assert error is None
+    assert record["exit_code"] == 0
+    assert record["close_observability"] == "CLOSED"
+    assert record["manager_exit_status"]["reason"] == "NORMAL"
+
+
+def test_a_record_contradicting_the_observed_zero_exit_is_refused(monkeypatch, tmp_path):
+    record, error, _ = exercise(monkeypatch, tmp_path, Child(),
+                                status={"state": "CLOSED", "exit_code": 3})
+    assert str(error) == "manager_exit_status_mismatch", \
+        "the OS wait is authoritative; a disagreeing record is a defect"
+    assert record["exit_code"] == 0
+    assert record["manager_exit_status"]["exit_code"] == 3

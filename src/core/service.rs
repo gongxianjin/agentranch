@@ -82,8 +82,20 @@ pub enum UiCommand {
  StartLocal,Dispatch{template:String},Status{run_id:String},Approvals{run_id:String},
  Decide{run_id:String,attempt:u32,session:String,request_id:String,generation:u64,scope_hash:String,decision_id:String},
  Report{run_id:String},Retry{run_id:String,attempt:u32},Cancel{run_id:String},
+ // Run reattach (T5). `RunQuery` is read-only and never writes `runs`; it backs
+ // the GUI's "query worker" and the takeover preview. `RunTakeover`/`RunAbandon`
+ // are the two explicit human actions; both carry the `query_message_id` that
+ // makes takeover idempotent, and `RunAbandon` carries the human's reason.
+ RunQuery{run_id:String},RunTakeover{run_id:String,query_message_id:String},RunAbandon{run_id:String,reason:String,force:bool,query_message_id:Option<String>},
  ProjectCreate{name:String},ProjectImport{project_id:String,path:PathBuf},ProjectConfirm{project_id:String,version:u32,sha256:String},ProjectSplit{project_id:String},TaskReview{project_id:String,task_id:String,approve:bool,reason:String},TaskRedo{project_id:String,task_id:String},ProjectStart{project_id:String},ProjectTest{project_id:String},ProjectRepair{project_id:String,reason:String},ProjectAccept{project_id:String},ProjectRefresh{project_id:String},ProjectConfigure{config_path:PathBuf},
+ // Manager-local only: skill input is an upload-only HTTP surface and these
+ // never cross the daemon bridge (see `api::contract::encode_command`).
+ SkillsList,SkillDetail{id:String},SkillImport{path:PathBuf},SkillDelete{id:String},ProjectSkills{project_id:String},ProjectSkillsBind{project_id:String,skills:Vec<(String,bool)>},
 }
+/// True for the manager-local skill commands. They read a local ZIP path or
+/// the local project store, so they must not be reachable from the HTTP
+/// command channel.
+pub fn is_skill_command(command:&UiCommand)->bool{matches!(command,UiCommand::SkillsList|UiCommand::SkillDetail{..}|UiCommand::SkillImport{..}|UiCommand::SkillDelete{..}|UiCommand::ProjectSkills{..}|UiCommand::ProjectSkillsBind{..})}
 #[derive(Clone, Debug, PartialEq, Eq)] pub enum SubmitError{Busy,Stopped}
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)] pub struct ServiceError{pub code:String,pub message:String,pub next_step:String}
 #[derive(Clone, Debug)] pub struct CommandResult{pub request_id:u64,pub result:Result<serde_json::Value,ServiceError>}
@@ -121,13 +133,34 @@ impl LiveMailbox {
 }
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)] #[serde(rename_all = "snake_case")] pub enum Readiness{NotStarted,Starting,Ready,NotReady,Stopped}
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)] pub struct DependencyView{pub id:String,pub state:String,pub detail:String,pub source:String,pub observed_at:u64}
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)] pub struct RunView{pub run:Run,pub read_only:bool,pub can_status:bool,pub can_approvals:bool,pub can_decide:bool,pub can_report:bool,pub can_retry:bool,pub can_cancel:bool,pub disabled_reason:Option<String>}
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)] pub struct RunView{pub run:Run,pub read_only:bool,pub can_status:bool,pub can_approvals:bool,pub can_decide:bool,pub can_report:bool,pub can_retry:bool,pub can_cancel:bool,
+ /// Run reattach: a query is allowed whenever the run is not terminal and was
+ /// dispatched; takeover/abandon are the two explicit human actions that a query
+ /// makes available. Both are false until a query has been made, so a client
+ /// cannot act without first reading the worker's own ledger.
+ #[serde(default)] pub can_query:bool,
+ #[serde(default)] pub can_takeover:bool,
+ #[serde(default)] pub can_abandon:bool,
+ pub disabled_reason:Option<String>}
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)] pub struct NodeView{pub id:String,pub address:String,pub used:u32,pub slots:u32,pub admitted:bool,pub healthy:bool,pub draining:bool,pub source:String,pub observed_at:u64}
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)] pub enum DecisionKind{AllowOnce,RejectOnce}
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)] pub struct OfferedDecision{pub id:String,pub kind:DecisionKind,pub label:String}
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)] pub struct ApprovalView{pub run_id:String,pub attempt:u32,pub session:String,pub request_id:String,pub generation:u64,pub scope_hash:String,pub expires_at:u64,pub offered:Vec<OfferedDecision>,pub summary:String,pub simulated:bool,pub can_decide:bool}
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)] pub struct GatewayView { pub worker_id:String,pub host:String,pub remote_verified:bool,pub preflight_passed:bool,pub credentials_available:bool,pub used_slots:u32,pub artifact_sha256:String }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)] pub struct AppSnapshot{pub mode:Mode,pub role:String,pub readiness:Readiness,pub actor:Option<Actor>,pub observed_at:u64,pub running:bool,pub dependencies:Vec<DependencyView>,pub runs:Vec<RunView>,pub nodes:Vec<NodeView>,pub approvals:Vec<ApprovalView>,pub errors:Vec<ServiceError>,pub unfinished:usize,pub projects:Vec<ProjectSnapshot>,pub gateway:Option<GatewayView>,pub provision_ledger:Option<ProvisionLedger>}
+/// Snapshot/SSE boundary. Skill instruction bodies are needed only to build
+/// the worker's signed frame, which the store reads directly; what leaves this
+/// process is the identity of each injected skill, never the private text of
+/// the bundle. The store row keeps the full entry so assignment can still
+/// frame it.
+fn redacted_run(mut run: Run) -> Run {
+ if let Some(value)=run.detail.get_mut("skills") {
+  if let Some(entries)=value.as_array() {
+   *value=Value::Array(entries.iter().filter_map(|entry|Some(json!({"name":entry.get("name")?.clone(),"sha256":entry.get("sha256")?.clone()}))).collect());
+  }
+ }
+ run
+}
 use std::{sync::{Condvar,Mutex,atomic::{AtomicBool,AtomicUsize,Ordering},mpsc::{self,SyncSender,Receiver,TrySendError}},time::{Duration,SystemTime,UNIX_EPOCH},io::{Read,Write},path::Path};
 use anyhow::{Result,Context,ensure};
 use serde_json::{Value,json};
@@ -295,7 +328,7 @@ impl LocalRuntime {
  fn open(options:&ServiceOptions)->Result<Self>{
   ensure!(options.mode==Mode::Local,"explicit local mode required");
   ensure!(options.worker_exe.is_file(),"bundled Rust fixture missing");
-  let config=Config{schema:"ao-reason-config/1".into(),mode:Mode::Local,role:"controller".into(),deployment:"native-local".into(),state_dir:options.state_dir.clone(),nodes:vec![],ao:None,reason_endpoint:None,endpoint:None,runner_node:None,controller_address:None,workspace_root:None};
+  let config=Config{schema:"ao-reason-config/1".into(),mode:Mode::Local,role:"controller".into(),deployment:"native-local".into(),state_dir:options.state_dir.clone(),nodes:vec![],ao:None,reason_endpoint:None,endpoint:None,runner_node:None,controller_address:None,workspace_root:None,auto_handoff:false};
   let state=config.prepare_state(Path::new("."))?;
   let controller=ServiceLock::acquire(&state,"controller")?;let runner=ServiceLock::acquire(&state,"runner")?;
   let _identity=ServiceLock::acquire(&state,"identity")?;
@@ -323,6 +356,7 @@ impl LocalRuntime {
    UiCommand::Report{run_id}=>("report",json!({"run_id":run_id})),
    UiCommand::Retry{run_id,attempt}=>("retry",json!({"run_id":run_id,"attempt":attempt})),
    UiCommand::Cancel{run_id}=>("cancel",json!({"run_id":run_id})),
+   UiCommand::RunQuery{..}|UiCommand::RunTakeover{..}|UiCommand::RunAbandon{..}=>anyhow::bail!("run reattach requires a real SSH worker; local fixture has no worker ledger to query"),
    UiCommand::Decide{run_id,attempt,session,request_id,generation,scope_hash,decision_id}=>{
     let actor=self.control.actor().clone();
     let decision=super::controller::Decision{run_id,request_id,generation,scope_hash,decision_id};
@@ -344,7 +378,17 @@ impl LocalRuntime {
     approvals.push(ApprovalView{run_id:run.id.clone(),attempt:run.attempt,session:run.session.clone().context("approval session missing")?,request_id:p["request_id"].as_str().context("request missing")?.into(),generation:p["generation"].as_u64().context("generation missing")?,scope_hash:p["scope_hash"].as_str().context("scope missing")?.into(),expires_at:p["expires_at"].as_u64().context("expiry missing")?,offered,summary:p["summary"].as_str().unwrap_or("模拟审批").chars().take(1024).collect(),simulated:true,can_decide:owned&&now<run.deadline});
    }
    let reason=if !owned{Some("任务属于其他可信入口，只读".into())}else if terminal{Some("已终止；重试仍需精确退出证据".into())}else if run.status=="unknown"{Some("执行结果未知；保留名额，不能自动重跑".into())}else{None};
-   runs.push(RunView{read_only:!owned,can_status:owned,can_approvals:owned&&can_decide,can_decide:owned&&can_decide&&now<run.deadline,can_report:owned&&(terminal||run.detail.get("report").is_some()||run.detail.get("failure").is_some()),can_retry,can_cancel:owned&&!terminal&&run.status!="cancel_pending",disabled_reason:reason,run});
+   // Per design §5.1/§5.2: a query is allowed for any not-yet-terminal run that
+   // was actually dispatched; takeover is offered for `unknown`/`cancel_pending`
+   // (and, with a prior generation, an adopted running state); abandon for
+   // `unknown`/`cancel_pending` and the two no-proof terminal exception states.
+   let retry_safe=run.detail.get("retry_safe")==Some(&json!(true));
+   let can_query=owned&&!terminal&&run.status!="abandoned"&&!matches!(run.status.as_str(),"queued"|"accepted");
+   let can_takeover=owned&&matches!(run.status.as_str(),"unknown"|"cancel_pending");
+   let can_abandon=owned&&(matches!(run.status.as_str(),"unknown"|"cancel_pending")
+       ||(matches!(run.status.as_str(),"failed"|"cancelled")&&!retry_safe));
+   runs.push(RunView{read_only:!owned,can_status:owned,can_approvals:owned&&can_decide,can_decide:owned&&can_decide&&now<run.deadline,can_report:owned&&(terminal||run.detail.get("report").is_some()||run.detail.get("failure").is_some()),can_retry,can_cancel:owned&&!terminal&&run.status!="cancel_pending",
+    can_query,can_takeover,can_abandon,disabled_reason:reason,run:redacted_run(run)});
   }
   let nodes=store.nodes.iter().map(|n|{let used:i64=store.db.query_row("SELECT count(*) FROM assignments WHERE node=?1 AND released=0",[&n.id],|r|r.get(0))?;Ok(NodeView{id:n.id.clone(),address:n.address.clone(),used:u32::try_from(used)?,slots:n.slots,admitted:n.admitted,healthy:n.healthy,draining:n.draining,source:"explicit local fixture configuration; not real readiness".into(),observed_at:self.observed_at})}).collect::<Result<Vec<_>>>()?;
   let unfinished:i64=store.db.query_row("SELECT count(*) FROM runs WHERE status NOT IN ('done','failed','cancelled') OR EXISTS(SELECT 1 FROM assignments a WHERE a.run=runs.id AND a.released=0)",[],|r|r.get(0))?;
@@ -386,7 +430,7 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
    if let Ok(mut gate)=shared.gate.lock(){gate.closed=true;}
    for request in rx.try_iter(){let _=tx.try_send(CommandResult{request_id:request.id,result:Err(stopped())});}
    if let Ok(mut credentials)=shared.credentials.lock(){credentials.clear();}drop(gateway.take());drop(runtime.take());snapshot.running=false;snapshot.readiness=Readiness::Stopped;
-   for r in &mut snapshot.runs {r.can_status=false;r.can_approvals=false;r.can_decide=false;r.can_report=false;r.can_retry=false;r.can_cancel=false;r.disabled_reason=Some("服务已停止；关闭不等于任务已取消".into());}
+   for r in &mut snapshot.runs {r.can_status=false;r.can_approvals=false;r.can_decide=false;r.can_report=false;r.can_retry=false;r.can_cancel=false;r.can_query=false;r.can_takeover=false;r.can_abandon=false;r.disabled_reason=Some("服务已停止；关闭不等于任务已取消".into());}
    for a in &mut snapshot.approvals{a.can_decide=false;}
    publish(&shared,&snapshot,&repaint,&mut last);repaint_safely(&repaint);return
   }
@@ -483,7 +527,13 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
       }
       }
      }
-    }else if matches!(&request.command,UiCommand::GatewayConfigure{..}|UiCommand::GatewayDispatch{..}|UiCommand::GatewayDispatchProject{..}) {
+    }else if is_skill_command(&request.command) {
+     // Manager-local skill commands: they read a local ZIP or the local store,
+     // so the HTTP command channel refuses to encode them and the manager
+     // submits them in-process only.
+     let action=(||->Result<Value>{skill_command(&options.state_dir,&mut projects,request.command,clock())})();
+     action.map_err(|e|error("skill_action_rejected",&format!("{e:#}"),"核对所选 ZIP 内容、技能标识与项目绑定；被拒绝的操作没有写入技能库或绑定"))
+    }else if matches!(&request.command,UiCommand::GatewayConfigure{..}|UiCommand::GatewayDispatch{..}|UiCommand::GatewayDispatchProject{..}|UiCommand::RunQuery{..}|UiCommand::RunTakeover{..}) {
      if let Ok(mut credentials)=shared.credentials.lock(){credentials.clear_if_expired(clock());}
      let configured=gateway_command(&mut options,&shared,&mut gateway,&mut snapshot,request.command,&*factory);
      // A configure success must be visible in the snapshot before its receipt
@@ -493,6 +543,17 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
       if let Some(manager)=gateway.as_ref(){if let Err(e)=project_gateway(manager,&mut snapshot,preflight_passed,shared.credentials.lock().map(|credentials| credentials.is_available()).unwrap_or(false)){push_error(&mut snapshot,error("gateway_snapshot_failed",&e.to_string(),"保留账本并检查实际执行证据"));}}
      }
      configured.map_err(|e|error("ssh_gateway_rejected",&format!("{e:#}"),"核对显式Worker配置及保留名额；UNKNOWN不自动重跑，配置成功不表示远端验证"))
+    }else if matches!(&request.command,UiCommand::RunAbandon{..}) {
+     // A purely local decision: record the human's abandonment, release the slot
+     // without exit proof, keep every piece of evidence. No transport.
+     let action=(||->Result<Value>{
+      let manager=gateway.as_mut().context("explicit SSH worker configuration required")?;
+      let UiCommand::RunAbandon{run_id,reason,force,query_message_id}=request.command else {unreachable!()};
+      let run=manager.abandon(&run_id,&reason,force,query_message_id.as_deref(),clock())?;
+      let _=append_diag(&options.state_dir,"run_abandon",&format!("run_id={} status={}",run_id,run.status));
+      Ok(serde_json::to_value(&run)?)
+     })();
+     action.map_err(|e|error("run_abandon_rejected",&format!("{e:#}"),"只有结果未知或取消未决、或无可证明的重试安全的终态任务可以放弃；执行中任务需先取消"))
     }else if matches!(&request.command,UiCommand::ProjectWorkSubmit{..}) {
      if let Ok(mut credentials)=shared.credentials.lock(){credentials.clear_if_expired(clock());}
      let action=(||->Result<Value>{
@@ -600,6 +661,64 @@ pub fn append_diag(state_dir:&Path,event:&str,detail:&str)->Result<()> {
  file.write_all(line.as_bytes())?;Ok(())
 }
 
+fn skill_failure(error:super::skills::SkillError)->anyhow::Error{anyhow::anyhow!("{}: {}",error.code,error.detail)}
+/// A project binding must name a project the manager already holds; the store
+/// root is the shared state dir, so an unknown id would otherwise create an
+/// orphan `<state>/projects/<id>/skills.json` injection never reads.
+fn known_project(projects:&mut Option<super::projects::Projects>,state:&Path,project_id:&str)->Result<String>{
+ let id=uuid::Uuid::parse_str(project_id).context("项目标识必须是 UUID")?.to_string();
+ if !state.join("project-workflow/controller.sqlite").is_file(){anyhow::bail!("项目不存在");}
+ if projects.is_none(){*projects=Some(super::projects::Projects::open(state)?);}
+ ensure!(projects.as_ref().is_some_and(|projects|projects.snapshots().iter().any(|project|project.id==id)),"项目不存在");
+ Ok(id)
+}
+/// The manager-local skill commands (T7e). Import parses one bounded ZIP from
+/// a local path; the store, not this function, owns every bundle rule. Detail
+/// and preview read through the verified reader, so a tampered file is refused
+/// instead of displayed. Deletion is refused while a project binds the version.
+fn skill_command(state:&Path,projects:&mut Option<super::projects::Projects>,command:UiCommand,now:u64)->Result<Value>{
+ use super::skills;
+ let root=state;
+ match command {
+  UiCommand::SkillsList=>Ok(json!({"skills":skills::list(root).map_err(skill_failure)?.iter().map(skills::SkillRecord::view).collect::<Vec<_>>()})),
+  UiCommand::SkillDetail{id}=>{
+   let record=skills::get(root,&id).map_err(skill_failure)?.with_context(||format!("{id} 不在技能库中"))?;
+   let mut view=record.view();
+   view["skill_md"]=Value::String(skills::preview_text(skills::skill_md(root,&record).map_err(skill_failure)?.as_bytes()));
+   Ok(json!({"skill":view}))
+  }
+  UiCommand::SkillImport{path}=>{
+   let mut raw=Vec::new();
+   std::fs::File::open(&path)?.take(skills::SKILL_UPLOAD_LIMIT as u64+1).read_to_end(&mut raw)?;
+   ensure!(!raw.is_empty(),"ZIP 为空");
+   ensure!(raw.len()<=skills::SKILL_UPLOAD_LIMIT,"ZIP 超过 8 MiB");
+   let bundle=super::skill_package::parse_zip(&raw).map_err(skill_failure)?;
+   let source=path.file_name().and_then(|name|name.to_str()).unwrap_or("zip-upload").to_owned();
+   let record=skills::import(root,&bundle,&source,now).map_err(skill_failure)?;
+   Ok(json!({"skill":record.view()}))
+  }
+  UiCommand::SkillDelete{id}=>{
+   // The in-use check lives inside `skills::delete`, so no bind can slip between
+   // a separate check here and the removal.
+   let deleted=skills::delete(root,&id).map_err(skill_failure)?;
+   ensure!(deleted,"{id} 不在技能库中");
+   Ok(json!({"deleted":true}))
+  }
+  UiCommand::ProjectSkills{project_id}=>{
+   let id=known_project(projects,root,&project_id)?;
+   let binding=skills::load_binding(&root.join("projects").join(&id).join("skills.json")).map_err(skill_failure)?;
+   Ok(json!({"skills":binding}))
+  }
+  UiCommand::ProjectSkillsBind{project_id,skills:requested}=>{
+   let id=known_project(projects,root,&project_id)?;
+   let requested:Vec<skills::ProjectSkillRef>=requested.into_iter().map(|(id,confirm_private)|skills::ProjectSkillRef{id,confirm_private}).collect();
+   let bound=skills::bind_project(root,&root.join("projects").join(&id).join("skills.json"),&requested).map_err(skill_failure)?;
+   Ok(json!({"skills":bound}))
+  }
+  _=>anyhow::bail!("not a skill command"),
+ }
+}
+
 fn gateway_command(options:&mut ServiceOptions,shared:&Shared,gateway:&mut Option<super::ssh_manager::SshManager>,snapshot:&mut AppSnapshot,command:UiCommand,factory:&dyn GatewayTransportFactory)->Result<Value> {
  ensure!(options.mode==Mode::Real,"direct SSH requires explicit real mode");
  match command {
@@ -625,6 +744,32 @@ fn gateway_command(options:&mut ServiceOptions,shared:&Shared,gateway:&mut Optio
    let _=append_diag(&options.state_dir,"dispatch_result",&format!("run_id={} status={}",result.run_id,result.status));
    Ok(serde_json::to_value(result)?)
   }
+  UiCommand::RunQuery{run_id}=>{
+   // Read-only: never writes the run or enqueues anything. Uses the same worker
+   // credential the dispatch used; a query is a short new exchange.
+   let manager=gateway.as_mut().context("explicit SSH worker configuration required")?;
+   let lease=shared.credentials.lock().map_err(|_|anyhow::anyhow!("session credentials unavailable"))?.take_for_dispatch().context("gateway credential unavailable; launch with --gateway-key-stdin")?;
+   let mut transport=factory.sum_transport(manager.config().clone(),lease,shared.stop.clone())?;
+   let outcome=manager.query_run_with_transport(&run_id,&mut transport,clock())?;
+   let _=append_diag(&options.state_dir,"run_query",&format!("run_id={} outcome={:?}",run_id,outcome.outcome));
+   Ok(json!({"run_id":run_id,"query":{"outcome":format!("{:?}",outcome.outcome),
+      "session":outcome.session,"epoch":outcome.epoch,"artifact_sha256":outcome.artifact_sha256,
+      "outbox":outcome.outbox,"truncated":outcome.truncated}}))
+  }
+  UiCommand::RunTakeover{run_id,query_message_id}=>{
+   // Query, then -- when the worker's ledger is terminal but its frames are
+   // still its own words -- fetch those frames and replay them through the same
+   // admission the live path uses. A running state is adopted with a bounded
+   // lease. Never constructs a `start`.
+   let manager=gateway.as_mut().context("explicit SSH worker configuration required")?;
+   let lease=shared.credentials.lock().map_err(|_|anyhow::anyhow!("session credentials unavailable"))?.take_for_dispatch().context("gateway credential unavailable; launch with --gateway-key-stdin")?;
+   let mut transport=factory.sum_transport(manager.config().clone(),lease,shared.stop.clone())?;
+   let query=manager.reattach_query_with_transport(&run_id,&query_message_id,&mut transport,clock())?;
+   let run=manager.takeover(&run_id,&query,clock())?;
+   let _=append_diag(&options.state_dir,"run_takeover",&format!("run_id={} status={}",run_id,run.status));
+   Ok(serde_json::to_value(&run)?)
+  }
+  UiCommand::RunAbandon{..}=>anyhow::bail!("run_abandon is not a gateway transport command"),
   UiCommand::GatewayDispatchProject{worker_id,doc_path}=>{
    let manager=gateway.as_mut().context("explicit SSH worker configuration required")?;
    ensure!(manager.config().worker_id==worker_id,"selected worker differs from pinned config");
@@ -725,7 +870,16 @@ fn submit_confirmed_project_work(
 fn project_gateway(manager:&super::ssh_manager::SshManager,snapshot:&mut AppSnapshot,preflight_passed:bool,credentials_available:bool)->Result<()> { let config=manager.config();let used=manager.used_slots()?;
  snapshot.gateway=Some(GatewayView{worker_id:config.worker_id.clone(),host:config.host.clone(),remote_verified:false,preflight_passed: preflight_passed && credentials_available,credentials_available,used_slots:used,artifact_sha256:config.artifact_sha256.clone()});
  snapshot.role="direct SSH Manager; config-only, remote not verified".into();
- snapshot.runs=manager.runs()?.into_iter().map(|run|RunView{run,read_only:true,can_status:false,can_approvals:false,can_decide:false,can_report:false,can_retry:false,can_cancel:false,disabled_reason:Some("SSH执行证据来自同一账本；未确认终态保留名额，不自动重跑".into())}).collect();
+ snapshot.runs=manager.runs()?.into_iter().map(|run|{
+   let terminal=matches!(run.status.as_str(),"done"|"failed"|"cancelled"|"abandoned");
+   let retry_safe=run.detail.get("retry_safe")==Some(&json!(true));
+   let can_query=!terminal&&!matches!(run.status.as_str(),"queued"|"accepted");
+   let can_takeover=matches!(run.status.as_str(),"unknown"|"cancel_pending");
+   let can_abandon=matches!(run.status.as_str(),"unknown"|"cancel_pending")||(matches!(run.status.as_str(),"failed"|"cancelled")&&!retry_safe);
+   RunView{run:redacted_run(run),read_only:true,can_status:false,can_approvals:false,can_decide:false,can_report:false,can_retry:false,can_cancel:false,
+     can_query,can_takeover,can_abandon,
+     disabled_reason:Some("SSH执行证据来自同一账本；未确认终态保留名额，不自动重跑".into())}
+ }).collect();
  snapshot.unfinished=snapshot.runs.iter().filter(|view|!matches!(view.run.status.as_str(),"done"|"failed"|"cancelled")).count().max(used as usize);
  Ok(())
 }

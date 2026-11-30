@@ -16,6 +16,7 @@ daemon = ["dep:bytes", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep
 anyhow = "1"
 bytes = { version = "=1.12.1", optional = true }
 eframe = { version = "=0.37.0", optional = true, default-features = false, features = ["clipboard", "default_fonts", "system_fonts", "glow", "x11", "wayland"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 hex = "0.4"
 hmac = "0.12"
 http-body-util = { version = "=0.1.5", optional = true }
@@ -60,3 +61,8 @@ required-features = ["daemon"]
 [profile.release]
 lto = "thin"
 strip = "debuginfo"
+# Pinned, not defaulted: the owner-child's panic path relies on catch_unwind
+# (native_worker.rs) to turn a panic into a native-project-failure/1 envelope.
+# Under panic = "abort" the catch silently disappears and the failure becomes
+# an empty stdout again (run 02 d6f25077).
+panic = "unwind"

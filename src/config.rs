@@ -41,6 +41,12 @@ pub struct Config {
     #[serde(default)] pub runner_node: Option<String>,
     #[serde(default)] pub controller_address: Option<String>,
     #[serde(default)] pub workspace_root: Option<std::path::PathBuf>,
+    /// Opt-in automatic four-role handoff (split → develop → test). Default off:
+    /// the workflow stays human-gated (task review, manual start, manual test,
+    /// final acceptance) unless this is explicitly enabled. Only the non-gated
+    /// transitions (ready→develop, developed→test) are auto-issued; review and
+    /// acceptance stay manual.
+    #[serde(default)] pub auto_handoff: bool,
 }
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]

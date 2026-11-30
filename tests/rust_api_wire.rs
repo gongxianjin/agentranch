@@ -22,6 +22,9 @@ fn command_samples() -> Vec<Value> {
         json!({"kind":"report","args":{"run_id":"run-1"}}),
         json!({"kind":"retry","args":{"run_id":"run-1","attempt":1}}),
         json!({"kind":"cancel","args":{"run_id":"run-1"}}),
+        json!({"kind":"run_query","args":{"run_id":"run-1"}}),
+        json!({"kind":"run_takeover","args":{"run_id":"run-1","query_message_id":"q-1"}}),
+        json!({"kind":"run_abandon","args":{"run_id":"run-1","reason":"give up","force":false,"query_message_id":null}}),
         json!({"kind":"project_create","args":{"name":"demo"}}),
         json!({"kind":"project_import","args":{"project_id":"00000000-0000-4000-8000-000000000001","path":"design.md"}}),
         json!({"kind":"project_confirm","args":{"project_id":"00000000-0000-4000-8000-000000000001","version":1,"sha256":"abc"}}),
@@ -40,7 +43,7 @@ fn command_samples() -> Vec<Value> {
 #[test]
 fn all_v1_commands_round_trip_with_canonical_args() {
     let samples = command_samples();
-    assert_eq!(samples.len(), 25);
+    assert_eq!(samples.len(), 28);
     let mut kinds = std::collections::BTreeSet::new();
     for sample in samples {
         let command = decode_command(&serde_json::to_vec(&sample).unwrap()).unwrap();
@@ -48,7 +51,7 @@ fn all_v1_commands_round_trip_with_canonical_args() {
         kinds.insert(sample["kind"].as_str().unwrap().to_owned());
         assert_eq!(encoded, sample, "wire round-trip changed {}", sample["kind"]);
     }
-    assert_eq!(kinds.len(), 25);
+    assert_eq!(kinds.len(), 28);
 }
 
 #[test]
@@ -126,6 +129,9 @@ fn non_empty_snapshot_views_round_trip_without_field_loss() {
             "can_report": true,
             "can_retry": true,
             "can_cancel": true,
+            "can_query": false,
+            "can_takeover": false,
+            "can_abandon": false,
             "disabled_reason": null
         }],
         "nodes": [{"id": "worker-a", "address": "192.0.2.10:22", "used": 1, "slots": 2, "admitted": true, "healthy": true, "draining": false, "source": "fixture", "observed_at": 42}],

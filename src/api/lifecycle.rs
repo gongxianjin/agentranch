@@ -141,6 +141,20 @@ pub fn create_isolated_state_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Startup gate for the published endpoint (spec §5: a failed start must not
+/// advertise a usable endpoint).
+///
+/// The discovery file promises a client a head it may checkpoint. Until the
+/// core's first publication is in the hub that promise is false: a client can
+/// read `head = 0` and then watch it become `1` with no command submitted.
+/// So the endpoint is published only after the first publication was observed,
+/// and a core that does not publish within the bound is a startup failure —
+/// fixed category, nonzero exit, no discovery file.
+pub fn require_initial_publication(observed: bool) -> Result<()> {
+    ensure!(observed, "initial_publication_missing");
+    Ok(())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct EndpointMetadata {
     schema: String,

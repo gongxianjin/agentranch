@@ -1,5 +1,6 @@
 pub mod backend;
 pub mod bridge;
+pub mod client;
 pub mod contract;
 pub mod events;
 #[cfg(feature = "daemon")]

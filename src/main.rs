@@ -108,7 +108,7 @@ fn main() -> eframe::Result {
                 }
                 None => (None, None),
             };
-            desktop::Workbench::new(ServiceOptions { mode: l.mode, state_dir: l.state_dir, worker_exe: l.worker_exe, gateway_key, gateway_model_token }, &cc.egui_ctx)
+            desktop::Workbench::new_with_backend(ServiceOptions { mode: l.mode, state_dir: l.state_dir, worker_exe: l.worker_exe, gateway_key, gateway_model_token }, l.api, &cc.egui_ctx)
         });
         Ok(Box::new(NativeApp { app: result.map_err(|e| e.to_string()) }))
     }))

@@ -61,6 +61,18 @@ def wait_for_owned_foreground_robust(ui, hwnd, pid, timeout=15, poll_interval=0.
 
 ONBOARDING_MAGIC = b"AW-WORKER-ONBOARDING/1\n"
 SECRET_FIELD_MAX = 16 * 1024
+# type-text drives page input, never a credential field; keep it short and
+# refuse any text that contains a live secret from this run.
+TYPE_TEXT_MAX = 4096
+SCROLL_DELTA_MAX = 10
+COMMAND_FILE = re.compile(r"command-(\d{4})\.json")
+# Ledger states that record a selected gateway (provision_ledger.rs validates
+# `gateway_path`/`output_dir` for every state outside `pending`/`failed`).
+ACTIVE_LEDGER_STATES = ("preflight", "connected", "executing", "admitted")
+# Actions the driver can send to the owned Manager window. `dispatch` is
+# valid only in the first phase (before a run is recorded).
+GUI_ACTIONS = ("click", "click-at", "type-field", "provision", "type-document",
+               "type-text", "scroll", "capture", "dispatch", "abort", "finish")
 
 
 def discover_generated_gateway(state_root, before_outputs=()):
@@ -111,8 +123,69 @@ def _read_onboarding_field(field, session):
     return value
 
 
-def prepare_onboarding(args, secrets, evidence):
-    """Validate non-secret run inputs without requiring a Gateway path."""
+def _require_matching_preflight(evidence, args, document_facts):
+    """A resumed run must be the same run: same host, model, package inputs,
+    and the same design document bytes the interrupted attempt pinned."""
+    path = Path(evidence) / "onboarding-preflight.json"
+    if path.is_symlink() or not path.is_file():
+        raise ClosureCheckError("resume_preflight_missing")
+    try:
+        record = bounded_json(path)
+    except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+        raise ClosureCheckError("resume_preflight_invalid") from exc
+    if not isinstance(record, dict) or record.get("schema") != "worker-onboarding-preflight/1":
+        raise ClosureCheckError("resume_preflight_invalid")
+    if (record.get("host") != args.host.strip()
+            or record.get("root_user") != args.root_user.strip()
+            or record.get("model_base_url") != args.model_base_url
+            or record.get("model") != args.model
+            or record.get("document") != document_facts):
+        raise ClosureCheckError("resume_preflight_mismatch")
+
+
+def _bind_recorded_gateway(session, state_root):
+    """Reuse the gateway this run's own provisioning ledger recorded.
+
+    The ledger lives in this evidence directory's state root, so it can only
+    describe this run. A ledger that exists but cannot be read is not treated
+    as "not provisioned": guessing would make the resumed inspection read a
+    different gateway's store.
+    """
+    state_root = Path(state_root).resolve()
+    ledger_path = state_root / "provisioning-ledger.json"
+    if ledger_path.is_symlink() or not ledger_path.is_file():
+        return False
+    try:
+        ledger = bounded_json(ledger_path)
+    except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+        raise ClosureCheckError("resume_preflight_invalid") from exc
+    if not isinstance(ledger, dict) or ledger.get("schema") != "worker-provision-ledger/1":
+        raise ClosureCheckError("resume_preflight_invalid")
+    if ledger.get("state") not in ACTIVE_LEDGER_STATES:
+        # `pending` has selected nothing yet and `failed` records no gateway
+        # (provision_ledger.rs:267): nothing to bind.
+        return False
+    try:
+        output = Path(ledger["output_dir"]).resolve()
+        gateway_path = Path(ledger["gateway_path"]).resolve()
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        raise ClosureCheckError("resume_preflight_invalid") from exc
+    if (gateway_path.name != "gateway.json" or gateway_path.parent != output
+            or output.parent != state_root / "provisioning"):
+        raise ClosureCheckError("resume_preflight_invalid")
+    if gateway_path.is_symlink() or not gateway_path.is_file():
+        raise ClosureCheckError("resume_gateway_missing")
+    _bind_gateway(session, gateway_path)
+    return True
+
+
+def prepare_onboarding(args, secrets, evidence, resume=False):
+    """Validate non-secret run inputs without requiring a Gateway path.
+
+    With resume=True the run's recorded preflight is reused rather than
+    rewritten, and the gateway its provisioning ledger recorded is bound so
+    the resumed stages read the same store the interrupted attempt created.
+    """
     root_password, model_token = secrets
     require(0 < len(root_password) <= SECRET_FIELD_MAX, "root_password_bound")
     require(0 < len(model_token) <= SECRET_FIELD_MAX, "model_token_bound")
@@ -131,21 +204,24 @@ def prepare_onboarding(args, secrets, evidence):
     document = Path(args.document).expanduser().resolve()
     require(document.is_file(), "design_document_missing")
     document_facts = file_identity(document)
-    write_json_new(evidence / "onboarding-preflight.json", {
-        "schema": "worker-onboarding-preflight/1",
-        "host": args.host.strip(),
-        "root_user": args.root_user.strip(),
-        "model_base_url": args.model_base_url,
-        "model": args.model,
-        "document": document_facts,
-        "secret_fields": {"root_password": "memory_only", "model_token": "memory_only"},
-    })
     state_root = evidence / "manager-state"
+    if resume:
+        _require_matching_preflight(evidence, args, document_facts)
+    else:
+        write_json_new(evidence / "onboarding-preflight.json", {
+            "schema": "worker-onboarding-preflight/1",
+            "host": args.host.strip(),
+            "root_user": args.root_user.strip(),
+            "model_base_url": args.model_base_url,
+            "model": args.model,
+            "document": document_facts,
+            "secret_fields": {"root_password": "memory_only", "model_token": "memory_only"},
+        })
     before = set()
     provisioning = state_root / "provisioning"
     if provisioning.is_dir():
         before = {path.resolve() for path in provisioning.iterdir() if path.is_dir()}
-    return {
+    prepared = {
         "mode": "onboarding",
         "host": args.host.strip(),
         "root_user": args.root_user.strip(),
@@ -161,6 +237,9 @@ def prepare_onboarding(args, secrets, evidence):
         "gateway": None,
         "database": None,
     }
+    if resume:
+        _bind_recorded_gateway(prepared, state_root)
+    return prepared
 
 
 @contextlib.contextmanager
@@ -224,13 +303,11 @@ def file_identity(path):
                 "sha256": hashlib.file_digest(stream, "sha256").hexdigest()}
 
 
-def _refresh_generated_gateway(session):
-    """Bind dispatch inspection to the sole gateway made in this run."""
-    if session.get("database") is not None:
-        return True
-    path = discover_generated_gateway(session["state_root"], session["before_outputs"])
+def _bind_gateway(session, path):
+    """Bind dispatch inspection to one gateway's own controller state."""
+    path = Path(path).resolve()
     gateway = bounded_json(path)
-    output_root = path.parent.resolve()
+    output_root = path.parent
     controller_path = Path(gateway["controller_config"]).resolve()
     require(controller_path.parent == output_root, "generated_controller_path_escape")
     controller = bounded_json(controller_path)
@@ -238,7 +315,35 @@ def _refresh_generated_gateway(session):
     require(state.parent == output_root and state.name == "controller-state",
             "generated_state_path_escape")
     session.update(gateway_path=path, gateway=gateway, database=state / "controller.sqlite")
+
+
+def _refresh_generated_gateway(session):
+    """Bind dispatch inspection to the sole gateway made in this run."""
+    if session.get("database") is not None:
+        return True
+    path = discover_generated_gateway(session["state_root"], session["before_outputs"])
+    _bind_gateway(session, path)
     return True
+
+
+def write_evidence(evidence, name, value):
+    """Evidence is append-only: a resumed run never replaces an earlier file.
+
+    The first write keeps the plain name; a later write of the same evidence
+    lands beside it as `<stem>-resume-<N><suffix>` so the interrupted run's
+    record stays readable.
+    """
+    path = Path(evidence) / name
+    if path.exists():
+        index = 1
+        while True:
+            candidate = path.with_name(f"{path.stem}-resume-{index}{path.suffix}")
+            if not candidate.exists():
+                path = candidate
+                break
+            index += 1
+    write_json_new(path, value)
+    return path
 
 
 def require_current_preflight_admission(session):
@@ -269,8 +374,38 @@ def require_current_preflight_admission(session):
     return ledger
 
 
-def close_manager_owned(ui, process, hwnd, evidence, timeout=15):
-    """Request owned WM_CLOSE, then observe a direct wait; never force exit."""
+def read_manager_exit_status(state_root, pid):
+    """Read the Manager's own close-path record from its `--state-dir`.
+
+    Returns None for anything that is missing, unparsable, or not attributable
+    to the process this run launched: a stale record from another pid is not
+    evidence about this window's disappearance.
+    """
+    if state_root is None:
+        return None
+    path = Path(state_root) / "manager-exit-status.json"
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        record = bounded_json(path)
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        return None
+    if not isinstance(record, dict) or record.get("schema") != "manager-exit-status/1":
+        return None
+    if record.get("pid") != pid:
+        return None
+    if record.get("state") not in ("OPEN", "CLOSE_CONFIRM_PENDING", "CLOSING", "CLOSED"):
+        return None
+    return record
+
+
+def close_manager_owned(ui, process, hwnd, evidence, state_root=None, timeout=15):
+    """Request owned WM_CLOSE, then observe a direct wait; never force exit.
+
+    The Manager records its close-path state in `--state-dir`, so a timeout can
+    name "the confirmation dialog was still waiting for an answer" instead of a
+    blanket shutdown timeout. A missing or unattributable record is reported as
+    UNRECORDED; the driver never guesses why the window is gone."""
     close_request = "ALREADY_EXITED"
     if process.poll() is None:
         close_request = "NO_OWNED_WINDOW"
@@ -285,22 +420,48 @@ def close_manager_owned(ui, process, hwnd, evidence, timeout=15):
         completed = True
     except subprocess.TimeoutExpired:
         pass
-    write_json_new(evidence / "manager-exit.json", {
+    status = read_manager_exit_status(state_root, process.pid)
+    write_evidence(evidence, "manager-exit.json", {
         "pid": process.pid,
         "exit_code": code,
         "close_request": close_request,
         "forced_owned_child_terminate": False,
         "windows_manager_wait_completed": completed,
+        "manager_exit_status": status if status is not None else "UNRECORDED",
+        "close_observability": status["state"] if status is not None else "UNRECORDED",
         "process_disposition": "EXIT_CONFIRMED" if completed else "LEFT_OWNED_PROCESS_UNTERMINATED",
         "linux_owner_wait": "NOT_INFERRED_FROM_WINDOWS_PROCESS_EXIT",
     })
+    if not completed and status is not None and status["state"] == "CLOSE_CONFIRM_PENDING":
+        raise ClosureCheckError("manager_close_confirmation_pending")
     require(completed, "manager_shutdown_timeout")
+    recorded = status.get("exit_code") if status is not None else None
+    if recorded is not None and recorded != code:
+        raise ClosureCheckError("manager_exit_status_mismatch")
     require(code == 0, "manager_shutdown_failed")
 
 
+def _evidence_path(evidence, name):
+    """The path write_evidence would use for `name`, without writing it: for
+    streams and images that are created exclusively ("xb") by their writer."""
+    path = Path(evidence) / name
+    if not path.exists():
+        return path
+    index = 1
+    while True:
+        candidate = path.with_name(f"{path.stem}-resume-{index}{path.suffix}")
+        if not candidate.exists():
+            return candidate
+        index += 1
+
+
 @contextlib.contextmanager
-def manager_session(secrets, prepared, evidence):
-    """Open the owned Manager with no credential-bearing argv/env/stdin."""
+def manager_session(secrets, prepared, evidence, resume=False):
+    """Open the owned Manager with no credential-bearing argv/env/stdin.
+
+    A resumed run appends: its logs and first screenshot land beside the
+    interrupted attempt's instead of replacing them.
+    """
     require(os.name == "nt", "windows_manager_required")
     root_password, model_token = secrets
     ui_path = Path(__file__).resolve().parents[1] / ".test-scripts/native-manager/config_only_direct_capture.py"
@@ -311,79 +472,213 @@ def manager_session(secrets, prepared, evidence):
     env = {"SystemRoot": system_root, "PATH": str(package)}
     process, hwnd = None, None
     state_root = evidence / "manager-state"
-    with (evidence / "manager.stdout.log").open("xb") as output, (evidence / "manager.stderr.log").open("xb") as error:
+    # The Manager never creates its state directory as a side effect (real mode
+    # must stay able to fail without leaving local state); the harness owns
+    # this evidence directory and creates it before launch so the Manager can
+    # record its close-path state there.
+    state_root.mkdir(exist_ok=True)
+    stdout_path = _evidence_path(evidence, "manager.stdout.log") if resume else evidence / "manager.stdout.log"
+    stderr_path = _evidence_path(evidence, "manager.stderr.log") if resume else evidence / "manager.stderr.log"
+    with stdout_path.open("xb") as output, stderr_path.open("xb") as error:
         try:
             process = subprocess.Popen([str(package / "agentranch.exe"), "--real",
                 "--state-dir", str(state_root)],
                 cwd=str(package), env=env, stdin=subprocess.DEVNULL, stdout=output, stderr=error)
             hwnd = find_manager_window(ui, process.pid)
-            initial = ui.capture(hwnd, process.pid, evidence / "window-initial.png")
-            write_json_new(evidence / "manager-window.json", {
+            initial_path = (_evidence_path(evidence, "window-initial.png") if resume
+                            else evidence / "window-initial.png")
+            initial = ui.capture(hwnd, process.pid, initial_path)
+            write_evidence(evidence, "manager-window.json", {
                 "pid": process.pid, "hwnd": hwnd, "initial": initial,
                 "visual_review": "REQUIRED_BEFORE_COORDINATE_ACTIONS",
                 "document_path": str(prepared["document"]),
                 "control": "Type six fields from memory, inspect screenshots, provision once, then dispatch once.",
+                "resumed": bool(resume),
             })
-            (evidence / "controls").mkdir(exist_ok=False)
+            # A resumed run keeps the queue it was interrupted with.
+            (evidence / "controls").mkdir(parents=True, exist_ok=True)
             yield {**prepared, "process": process, "hwnd": hwnd, "ui": ui,
                    "root_password": root_password, "model_token": model_token,
-                   "state_root": state_root, "gateway": None, "database": None}
+                   "state_root": state_root, "gateway": prepared.get("gateway"),
+                   "database": prepared.get("database")}
         finally:
             if process is not None:
-                close_manager_owned(ui, process, hwnd, evidence)
+                close_manager_owned(ui, process, hwnd, evidence, state_root)
+
+
+def _store_run_count(session):
+    database = session.get("database")
+    if database is None or not Path(database).is_file():
+        return 0
+    with contextlib.closing(sqlite3.connect(Path(database).as_uri() + "?mode=ro", uri=True)) as db:
+        return db.execute("SELECT count(*) FROM runs").fetchone()[0]
+
+
+def _page_coordinates(ui, hwnd, command):
+    """Window-relative coordinates must be integers inside the owned window."""
+    x, y = command["x"], command["y"]
+    rect = ui.RECT()
+    require(ui.user.GetWindowRect(hwnd, ui.ctypes.byref(rect)), "window_rect_unavailable")
+    require(type(x) is int and type(y) is int and 0 <= x < rect.right - rect.left
+            and 0 <= y < rect.bottom - rect.top, "click_outside_owned_window")
+    return x, y
+
+
+def _apply_command(session, path, command):
+    """Send one queued command to the owned Manager window.
+
+    The result file is the durable "this command was applied" record: it is
+    written only after the input was sent, and a later driver pass never
+    sends a command that already has one.
+    """
+    evidence, ui = session["evidence"], session["ui"]
+    process, hwnd = session["process"], session["hwnd"]
+    action = command["action"]
+    require(action in GUI_ACTIONS, "unsupported_gui_action")
+    require(action != "abort", "operator_aborted")
+    if action == "finish":
+        # End of the queue: sends no input. Its result file is the durable
+        # "this queue is complete" marker the page phase returns on.
+        write_json_new(_command_result(path), {"action": "finish"})
+        return
+    foreground = lambda: wait_for_owned_foreground_robust(ui, hwnd, process.pid)
+    if action in ("click", "click-at", "dispatch", "provision"):
+        x, y = _page_coordinates(ui, hwnd, command)
+        if action == "dispatch":
+            _refresh_generated_gateway(session)
+            require_current_preflight_admission(session)
+            require(session["database"].is_file(), "provision_worker_before_dispatch")
+            require(_store_run_count(session) == 0, "fresh_store_required_before_dispatch")
+        foreground()
+        ui.click(hwnd, process.pid, x, y)
+    elif action == "scroll":
+        x, y = _page_coordinates(ui, hwnd, command)
+        delta = command.get("delta")
+        require(type(delta) is int and 0 < abs(delta) <= SCROLL_DELTA_MAX, "scroll_delta_bound")
+        foreground()
+        ui.scroll(hwnd, process.pid, x, y, delta)
+    elif action == "type-field":
+        field = command.get("field")
+        require(field in ONBOARDING_FIELDS, "unsupported_onboarding_field")
+        foreground()
+        ui.hotkey_ctrl_a(hwnd, process.pid)
+        ui.unicode_type(hwnd, process.pid, _read_onboarding_field(field, session))
+    elif action == "type-text":
+        text = command.get("text")
+        require(isinstance(text, str), "type_text_bound")
+        encoded = text.encode("utf-8")
+        require(0 < len(encoded) <= TYPE_TEXT_MAX, "type_text_bound")
+        # Page input never carries a credential: refuse before anything is typed.
+        for secret in (session.get("root_password"), session.get("model_token")):
+            if secret and secret in encoded:
+                raise ClosureCheckError("type_text_secret_forbidden")
+        foreground()
+        ui.hotkey_ctrl_a(hwnd, process.pid)
+        ui.unicode_type(hwnd, process.pid, text)
+    elif action == "type-document":
+        foreground()
+        ui.hotkey_ctrl_a(hwnd, process.pid)
+        ui.unicode_type(hwnd, process.pid, str(session["document"]))
+    image = ui.capture(hwnd, process.pid, _command_result(path).with_suffix(".png"))
+    write_json_new(_command_result(path), {"action": action, "screenshot": image})
+
+
+def _command_result(path):
+    """The durable "this command was applied" record, beside the queue in the
+    evidence root. Written only after the input was sent; one source for both
+    the skip check and the write, so the two can never disagree."""
+    return Path(path).resolve().parent.parent / (Path(path).stem + "-result.json")
+
+
+def _next_command(evidence):
+    """The one command to apply next, or None when there is nothing to apply.
+
+    Commands apply in strict sequence order. The next one is always
+    (highest applied number + 1) and its command file must exist; a missing
+    file at that number is an `action` call that may still be writing, so the
+    driver waits rather than running past it and sending input out of order.
+    """
+    controls = Path(evidence) / "controls"
+    applied = sorted(int(match.group(1)) for match in
+                     (COMMAND_FILE.fullmatch(path.name) for path in controls.glob("command-*.json"))
+                     if match and _command_result(controls / match.group(0)).exists())
+    if applied and applied != list(range(1, applied[-1] + 1)):
+        # An earlier command has no result while a later one does: the queue
+        # is not a prefix, so its order can no longer be trusted.
+        raise ClosureCheckError("gui_queue_out_of_order")
+    following = controls / f"command-{(applied[-1] if applied else 0) + 1:04d}.json"
+    return following if COMMAND_FILE.fullmatch(following.name) and following.is_file() else None
 
 
 def drive_manager(session, control_timeout=900):
-    """Sequential queue: fill onboarding, provision, then dispatch once."""
-    evidence, ui = session["evidence"], session["ui"]
-    process, hwnd = session["process"], session["hwnd"]
+    """Phase one of the queue: fill onboarding, provision, then dispatch once.
+
+    A resumed run never repeats GUI input. The driver cannot tell a click
+    that never landed from one that did, and a second dispatch of the same
+    run is unrecoverable, so resume continues only when the store itself
+    records the run the interrupted attempt dispatched.
+    """
+    process = session["process"]
+    if session.get("resume"):
+        require(_store_run_count(session) > 0, "resume_dispatch_not_recorded")
+        session["dispatch_state"] = "ALREADY_RECORDED"
+        return
     deadline = time.monotonic() + control_timeout
-    handled = set()
-    while time.monotonic() < deadline:
+    while True:
         require(process.poll() is None, "manager_exited_before_dispatch")
-        for path in sorted((evidence / "controls").glob("command-*.json")):
-            if path.name in handled:
-                continue
+        path = _next_command(session["evidence"])
+        if path is not None:
             command = bounded_json(path)
-            action = command["action"]
-            require(action in ("click", "type-field", "provision", "type-document", "capture", "dispatch", "abort"),
-                    "unsupported_gui_action")
-            require(action != "abort", "operator_aborted")
-            if action in ("click", "dispatch", "provision"):
-                x, y = command["x"], command["y"]
-                rect = ui.RECT()
-                require(ui.user.GetWindowRect(hwnd, ui.ctypes.byref(rect)), "window_rect_unavailable")
-                require(type(x) is int and type(y) is int and 0 <= x < rect.right - rect.left
-                        and 0 <= y < rect.bottom - rect.top, "click_outside_owned_window")
-                if action == "dispatch":
-                    _refresh_generated_gateway(session)
-                    require_current_preflight_admission(session)
-                    require(session["database"].is_file(), "provision_worker_before_dispatch")
-                    with contextlib.closing(sqlite3.connect(session["database"].as_uri() + "?mode=ro", uri=True)) as db:
-                        require(db.execute("SELECT count(*) FROM runs").fetchone()[0] == 0,
-                                "fresh_store_required_before_dispatch")
-                wait_for_owned_foreground_robust(ui, hwnd, process.pid)
-                ui.click(hwnd, process.pid, x, y)
-            elif action == "provision":
-                wait_for_owned_foreground_robust(ui, hwnd, process.pid)
-                ui.click(hwnd, process.pid, x, y)
-            elif action == "type-field":
-                field = command.get("field")
-                require(field in ONBOARDING_FIELDS, "unsupported_onboarding_field")
-                wait_for_owned_foreground_robust(ui, hwnd, process.pid)
-                ui.hotkey_ctrl_a(hwnd, process.pid)
-                ui.unicode_type(hwnd, process.pid, _read_onboarding_field(field, session))
-            elif action == "type-document":
-                wait_for_owned_foreground_robust(ui, hwnd, process.pid)
-                ui.hotkey_ctrl_a(hwnd, process.pid)
-                ui.unicode_type(hwnd, process.pid, str(session["document"]))
-            image = ui.capture(hwnd, process.pid, evidence / (path.stem + ".png"))
-            write_json_new(evidence / (path.stem + "-result.json"), {"action": action, "screenshot": image})
-            handled.add(path.name)
-            if action == "dispatch":
+            _apply_command(session, path, command)
+            if command["action"] == "dispatch":
                 return
+            continue
+        if time.monotonic() >= deadline:
+            break
         time.sleep(0.2)
     raise ClosureCheckError("gui_control_deadline_exceeded")
+
+
+def _queue_is_finished(evidence):
+    """True once the queue's `finish` marker has been applied.
+
+    The marker only ends the queue when it is the last applied command: a
+    command queued after it would otherwise be skipped silently.
+    """
+    controls = Path(evidence) / "controls"
+    for path in sorted(controls.glob("command-*.json"), reverse=True):
+        match = COMMAND_FILE.fullmatch(path.name)
+        if match and _command_result(controls / match.group(0)).exists():
+            try:
+                return bounded_json(controls / match.group(0)).get("action") == "finish"
+            except ClosureCheckError:
+                return False
+    return False
+
+
+def drive_after_dispatch(session, control_timeout=900):
+    """Phase two: the page interactions that follow a recorded dispatch
+    (type a keyword, scroll, click a result). Same queue, same ownership
+    checks; the dispatch itself is never sent again."""
+    evidence, process = session["evidence"], session["process"]
+    require(_store_run_count(session) > 0, "dispatch_not_recorded")
+    deadline = time.monotonic() + control_timeout
+    while True:
+        require(process.poll() is None, "manager_exited_before_dispatch")
+        path = _next_command(evidence)
+        if path is not None:
+            command = bounded_json(path)
+            require(command["action"] != "dispatch", "dispatch_already_recorded")
+            _apply_command(session, path, command)
+            if command["action"] == "finish":
+                return "FINISHED"
+            continue
+        if _queue_is_finished(evidence):
+            # A finished queue stays finished: a resumed pass does not wait.
+            return "FINISHED"
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.2)
 
 
 def inspect_manager_diag(state_root, run_id):
@@ -441,7 +736,57 @@ def scan_state_for_token(root, token):
     return hits
 
 
-def inspect_project_store(database, deployment, worker_id, artifact_sha256, document_sha256, state_root, token):
+SELECTOR_DECLARATION = re.compile(r"\[(data-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)\]")
+HTML_REFERENCE = re.compile(r"""(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+
+
+def declared_selectors(document_text):
+    """Stable selectors are whatever the design document declares as a
+    bracketed attribute selector ("[data-results-list]"). A value predicate
+    such as "[data-id=1]" constrains an attribute and declares nothing, and
+    no selector name is hard-coded here (T4: the checker follows the
+    document, not one particular document's wording)."""
+    selectors = []
+    for name in SELECTOR_DECLARATION.findall(document_text or ""):
+        if name not in selectors:
+            selectors.append(name)
+    return selectors
+
+
+def selector_in_artifact(selector, html, js_text):
+    """A declared selector is satisfied by static html or by a referenced
+    script, either as an HTML string literal or through the DOM dataset API
+    (data-card -> dataset.card, camelCase)."""
+    if selector in html or selector in js_text:
+        return True
+    parts = selector.split("-")[1:]
+    dom_api = "dataset." + parts[0] + "".join(part.capitalize() for part in parts[1:])
+    return dom_api in js_text
+
+
+def require_generic_static_page(seen, html):
+    """A document that declares no selectors still has to yield a real,
+    self-contained static page: index.html (already required), every
+    href/src resolving to a packaged file, at least one stylesheet and one
+    script, and no external URL."""
+    references = [double or single for double, single in HTML_REFERENCE.findall(html)]
+    external = [reference for reference in references if reference.startswith(("http://", "https://", "//"))]
+    if external:
+        raise ClosureCheckError("external_dependency:" + external[0])
+    local = []
+    for reference in references:
+        reference = reference.split("#", 1)[0].split("?", 1)[0]
+        if reference.startswith("./"):
+            reference = reference[2:]
+        if not reference or reference.startswith(("mailto:", "tel:", "javascript:", "data:")):
+            continue
+        require(reference in seen, f"static_reference_missing:{reference}")
+        local.append(reference.lower())
+    require(any(name.endswith(".css") for name in local), "static_stylesheet_missing")
+    require(any(name.endswith(".js") for name in local), "static_script_missing")
+
+
+def inspect_project_store(database, deployment, worker_id, artifact_sha256, document_sha256, state_root, token, document_text):
     """Check the project-work-v1 evidence chain and the artifact materialization."""
     database = Path(database).resolve()
     if not database.is_file():
@@ -505,28 +850,21 @@ def inspect_project_store(database, deployment, worker_id, artifact_sha256, docu
                     "artifact_content_hex_mismatch")
         require("index.html" in seen, "artifact_index_missing")
         html = (artifact_dir / "index.html").read_text(encoding="utf-8", errors="strict")
-        # design.md defines the card selectors as runtime contract entries
-        # ("结果：[data-results-list]、[data-card][data-id=...]"): data-card
-        # is created by the renderer at runtime (article.dataset.card in the
-        # referenced js), not present in the static index.html text. Mount
-        # markers must sit in index.html itself; renderer markers may be
-        # satisfied by any js file the page references. Static-text check
-        # only (run ea3aed16, session -41): no browser is dragged into the
-        # acceptance harness.
+        # Static-text check only (run ea3aed16, session -41): no browser is
+        # dragged into the acceptance harness. What is required comes from the
+        # design document, never from selector names baked into this script.
         js_text = "\n".join((artifact_dir / n).read_text(encoding="utf-8", errors="strict")
                             for n in seen if n.endswith(".js"))
-        static_markers = ("data-search-input", "data-category-list", "data-results-list")
-        renderer_markers = ("data-card",)
-        for marker in static_markers:
-            require(marker in html, f"stable_selector_missing:{marker}")
-        for marker in renderer_markers:
-            # The renderer may write the attribute either as an HTML string
-            # ("data-card") or via the DOM API (dataset.card, camelCase) —
-            # both produce the queryable [data-card] at runtime.
-            parts = marker.split("-")[1:]
-            dom_api = "dataset." + parts[0] + "".join(p.capitalize() for p in parts[1:])
-            require(marker in html or marker in js_text or dom_api in js_text,
-                    f"stable_selector_missing:{marker}")
+        selectors = declared_selectors(document_text)
+        facts["declared_selectors"] = selectors
+        if selectors:
+            for selector in selectors:
+                require(selector_in_artifact(selector, html, js_text),
+                        f"stable_selector_missing:{selector}")
+            facts["artifact_contract"] = "declared_selectors"
+        else:
+            require_generic_static_page(seen, html)
+            facts["artifact_contract"] = "generic_static_page"
         facts["artifact_dir"] = str(artifact_dir)
         facts["artifact_files"] = sorted(seen)
         # Token secrecy: no token bytes anywhere in the persisted manager state.
@@ -544,35 +882,119 @@ def inspect_project_store(database, deployment, worker_id, artifact_sha256, docu
     return facts
 
 
+def _recover_unknown_run(session):
+    """T6 resume-time auto-takeover: if the interrupted run is stuck `unknown`,
+    ask the local `aw-cli recover-run` to drive the T5 query->fetch->replay chain
+    so the run can reach `done`.
+
+    Returns the run status after the attempt, or None when nothing was attempted
+    (not unknown, no database, or no local aw-cli). The recover command needs the
+    ordinary-user SSH key that the Worker's provisioning produced; that key is
+    only available when the operator re-authenticated (the precondition the user
+    accepted for T6). When it is missing, this leaves the run `unknown` and the
+    normal admission poll reports the gap instead of inventing success.
+    """
+    database = session.get("database")
+    if database is None or not Path(database).is_file():
+        return None
+    try:
+        with contextlib.closing(sqlite3.connect(Path(database).as_uri() + "?mode=ro", uri=True)) as db:
+            rows = db.execute(
+                "SELECT id,status FROM runs WHERE json_extract(body,'$.template')='project-work-v1'"
+            ).fetchall()
+    except sqlite3.Error:
+        return None
+    if len(rows) != 1 or rows[0][1] != "unknown":
+        return None
+    run_id = rows[0][0]
+    package = Path(session["package"])
+    worker_cli = package / ("aw-cli.exe" if os.name == "nt" else "aw-cli")
+    helper = package / "tools" / "paramiko_gateway.py"
+    interpreter = package / "runtime" / "python" / "python.exe"
+    gateway_path = Path(session["gateway_path"]).resolve()
+    identity = json.loads(gateway_path.read_text(encoding="utf-8")).get("identity_file")
+    if not (worker_cli.is_file() and helper.is_file() and identity and Path(identity).is_file()):
+        # Precondition missing (no persisted SSH key). Do not fabricate success.
+        return None
+    require(worker_cli.is_file(), "recover_cli_missing")
+    recovery = [str(worker_cli), "recover-run", "--config", str(gateway_path),
+                "--run-id", run_id, "--identity-file", str(identity), "--helper", str(helper.resolve())]
+    if interpreter.is_file():
+        recovery += ["--python", str(interpreter)]
+    completed = subprocess.run(recovery, cwd=str(package), env=environment, capture_output=True, timeout=200)
+    if completed.returncode != 0:
+        raise ClosureCheckError("recover_run_failed")
+    try:
+        status = json.loads(completed.stdout.decode("utf-8").strip().splitlines()[-1]).get("status")
+    except (ValueError, IndexError):
+        raise ClosureCheckError("recover_run_bad_output")
+    return status
+
+
+def append_recovery_note(evidence, status):
+    """Best-effort record that resume attempted an auto-takeover and what the
+    recover-run reported. Never authoritative on its own; the store admission is.
+    """
+    try:
+        path = Path(evidence) / "recover-run.json"
+        record = {"schema": "t6-recover-run/1", "status": status, "at": int(time.time())}
+        write_json_new(path, record)
+    except (OSError, ClosureCheckError):
+        pass
+
+
 def wait_for_admission(session, timeout=480):
     deadline = time.monotonic() + timeout
     facts = {"status": "NOT_ADMITTED", "reason": "controller_database_missing"}
-    while time.monotonic() < deadline:
+    # The artifact contract is whatever this run's design document declares;
+    # read it once instead of once per poll.
+    try:
+        document_text = Path(session["document"]).read_text(encoding="utf-8", errors="strict")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ClosureCheckError("design_document_unreadable") from exc
+    recovered_once = False
+    # Poll at least once even when the timeout has already elapsed: a timeout
+    # bounds the waiting, it does not excuse skipping the only cheap attempt.
+    while True:
         if session.get("database") is None:
             try:
                 _refresh_generated_gateway(session)
             except ClosureCheckError as exc:
                 if str(exc) != "generated_gateway_missing":
                     raise
+        # T6 resume: an interrupted run may be stuck `unknown`; once, try the
+        # local recover-run (T5 replay) to bring it to `done` before judging.
+        if session.get("resume") and not recovered_once and session.get("database") is not None:
+            recovered_once = True
+            status = _recover_unknown_run(session)
+            if status is not None:
+                append_recovery_note(session["evidence"], status)
         if session.get("database") is not None and session["database"].is_file():
             gateway = session["gateway"]
             facts = inspect_project_store(session["database"], gateway["deployment"], gateway["worker_id"],
                                           gateway["artifact_sha256"], session["document_sha256"],
-                                          session["evidence"] / "manager-state", session["model_token"])
+                                          session["evidence"] / "manager-state", session["model_token"],
+                                          document_text)
             if facts["status"] == "PASS_PROJECT_STORE_ADMISSION":
                 break
         require(session["process"].poll() is None, "manager_exited_before_admission")
+        if time.monotonic() >= deadline:
+            break
         time.sleep(1.0)
     session["ui"].capture(session["hwnd"], session["process"].pid, session["evidence"] / "window-terminal.png")
-    write_json_new(session["evidence"] / "store-acceptance.json", facts)
+    write_evidence(session["evidence"], "store-acceptance.json", facts)
     return facts
 
 
-def run_project_closure(evidence, secrets, prepare, manager, dispatch, verify):
+def run_project_closure(evidence, secrets, prepare, manager, dispatch, verify, page=None, resume=False):
     evidence = Path(evidence)
-    evidence.mkdir(parents=True, exist_ok=False)
+    if resume:
+        require(evidence.is_dir(), "resume_evidence_missing")
+    else:
+        evidence.mkdir(parents=True, exist_ok=False)
     result = {"schema": "manager-project-closure/1", "status": "BLOCKED_OR_FAILED",
-              "dispatch": "NOT_RUN", "store": "NOT_RUN", "credential_cleanup": "NOT_CONFIRMED"}
+              "dispatch": "NOT_RUN", "store": "NOT_RUN", "page": "NOT_RUN",
+              "credential_cleanup": "NOT_CONFIRMED"}
     stage = "credential_acquire"
     try:
         with secrets() as (key, token):
@@ -580,9 +1002,10 @@ def run_project_closure(evidence, secrets, prepare, manager, dispatch, verify):
             prepared = prepare((key, token), evidence) if prepare.__code__.co_argcount == 2 else prepare(args_ref[0], (key, token), evidence)
             stage = "manager_open"
             with manager((key, token), prepared, evidence) as session:
+                session["resume"] = resume
                 stage = "manager_dispatch"
                 dispatch(session)
-                result["dispatch"] = "GUI_INPUT_SENT"
+                result["dispatch"] = session.get("dispatch_state", "GUI_INPUT_SENT")
                 stage = "store_acceptance"
                 result["store"] = verify(session)
                 facts = result["store"]
@@ -596,6 +1019,13 @@ def run_project_closure(evidence, secrets, prepare, manager, dispatch, verify):
                     session["evidence"] / "manager-state", facts["run_id"])
                 require(result["manager_diag"]["status"] == "PASS_MANAGER_DIAG_SURVIVAL",
                         "manager_diag_survival_missing")
+                if page is not None:
+                    # The page interactions act on the run's produced page, so
+                    # they follow the recorded admission. The same driver
+                    # entry is safe to call again: applied commands are skipped.
+                    stage = "manager_page"
+                    page(session)
+                    result["page"] = "DONE"
                 stage = "manager_close"
         result["credential_cleanup"] = "PASS"
         result["status"] = "PASS_MANAGER_PROJECT_CLOSURE"
@@ -605,7 +1035,7 @@ def run_project_closure(evidence, secrets, prepare, manager, dispatch, verify):
         if isinstance(exc, ClosureCheckError):
             result["failure_reason"] = str(exc)
     finally:
-        write_json_new(evidence / "result.json", result)
+        write_evidence(evidence, "result.json", result)
     return result
 
 
@@ -625,30 +1055,48 @@ def main(argv=None):
     run.add_argument("--package-manifest", required=True)
     run.add_argument("--document", required=True)
     run.add_argument("--secrets-stdin", action="store_true", required=True)
+    run.add_argument("--resume", action="store_true",
+                     help="Continue an interrupted run: no GUI input is repeated")
     action = commands.add_parser("action", help="Control the owned Manager window after visual review")
     action.add_argument("--evidence-dir", required=True)
-    action.add_argument("--action", required=True, choices=("click", "type-field", "provision", "type-document", "capture", "dispatch", "abort"))
+    action.add_argument("--action", required=True, choices=("click", "click-at", "type-field", "provision",
+                                                            "type-document", "type-text", "scroll", "capture",
+                                                            "dispatch", "abort", "finish"))
     action.add_argument("--field", choices=("host", "root-user", "root-password", "model-base-url", "model-token", "model"))
     action.add_argument("--x", type=int)
     action.add_argument("--y", type=int)
+    action.add_argument("--text", help="Text for type-text (never a credential)")
+    action.add_argument("--delta", type=int, help="Wheel notches for scroll (negative = down)")
     args = parser.parse_args(argv)
     try:
         if args.command == "action":
             control = Path(args.evidence_dir).resolve() / "controls"
             require(control.is_dir(), "live_manager_controls_missing")
-            index = len(list(control.glob("command-*.json"))) + 1
+            used = [int(match.group(1)) for match in
+                    (COMMAND_FILE.fullmatch(path.name) for path in control.iterdir()) if match]
+            index = max(used, default=0) + 1
             require(args.action != "type-field" or args.field is not None, "onboarding_field_required")
-            write_json_new(control / f"command-{index:04d}.json", {"action": args.action, "field": args.field, "x": args.x, "y": args.y})
+            require(args.action != "type-text" or (args.text is not None and args.text.strip()),
+                    "type_text_required")
+            require(args.action != "scroll" or (args.x is not None and args.y is not None
+                                                and args.delta is not None
+                                                and 0 < abs(args.delta) <= SCROLL_DELTA_MAX),
+                    "scroll_coordinates_required")
+            write_json_new(control / f"command-{index:04d}.json", {"action": args.action, "field": args.field,
+                                                                   "x": args.x, "y": args.y,
+                                                                   "text": args.text, "delta": args.delta})
             print(json.dumps({"status": "GUI_COMMAND_QUEUED", "sequence": index}))
             return 0
         args_ref.append(args)
         evidence = Path(args.evidence_dir).resolve()
         result = run_project_closure(evidence,
             lambda: stdin_secrets_lease(sys.stdin.buffer),
-            lambda secrets, ev: prepare_onboarding(args_ref[0], secrets, ev),
-            manager_session,
-            drive_manager,
-            wait_for_admission)
+            lambda secrets, ev: prepare_onboarding(args_ref[0], secrets, ev, resume=bool(args.resume)),
+        lambda secrets, prepared, ev: manager_session(secrets, prepared, ev, resume=bool(args.resume)),
+        drive_manager,
+            wait_for_admission,
+            page=drive_after_dispatch,
+            resume=bool(args.resume))
         print(json.dumps(result, ensure_ascii=True))
         return 0 if result["status"] == "PASS_MANAGER_PROJECT_CLOSURE" else 2
     except Exception as exc:

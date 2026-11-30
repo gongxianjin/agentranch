@@ -416,10 +416,23 @@ fn root_commands(output: &egui::FullOutput) -> &[egui::ViewportCommand] {
     output.viewport_output.get(&egui::ViewportId::ROOT).map_or(&[], |viewport| viewport.commands.as_slice())
 }
 
+/// T3: the manager leaves one record in its `--state-dir` so a harness that
+/// only sees a timeout can read why, instead of guessing.
+fn exit_status(state: &Path) -> serde_json::Value {
+    let path = state.join("manager-exit-status.json");
+    let raw = std::fs::read(&path).unwrap_or_else(|error| panic!("{} missing: {error}", path.display()));
+    serde_json::from_slice(&raw).unwrap()
+}
+
 #[test]
 fn normal_close_stops_and_drains_service_before_emitting_close() {
     let t = tempfile::tempdir().unwrap();
     let (mut app, ctx) = app(t.path(), Mode::Real);
+    let open = exit_status(t.path());
+    assert_eq!(open["schema"], "manager-exit-status/1");
+    assert_eq!(open["state"], "OPEN", "a started manager records that it is open");
+    assert_eq!(open["pid"], std::process::id());
+    assert!(open["exit_code"].is_null(), "no exit code before a close is requested");
 
     let first = close_frame(&mut app, &ctx);
     assert!(!root_commands(&first).contains(&egui::ViewportCommand::Close), "close must wait for stopped snapshot");
@@ -439,6 +452,53 @@ fn normal_close_stops_and_drains_service_before_emitting_close() {
     assert_eq!(app.snapshot().readiness, Readiness::Stopped);
     assert!(!app.snapshot().running);
     assert_eq!(app.pending_count(), 0);
+    let closed = exit_status(t.path());
+    assert_eq!(closed["state"], "CLOSED");
+    assert_eq!(closed["reason"], "NORMAL", "a close with nothing unfinished is a normal close");
+    assert_eq!(closed["exit_code"], 0, "the record states the code the manager exits with");
+}
+
+#[test]
+fn a_close_waiting_on_confirmation_is_recorded_as_close_confirm_pending() {
+    use agentranch::core::projects::Projects;
+    let t = tempfile::tempdir().unwrap();
+    let mut projects = Projects::open(t.path()).unwrap();
+    projects.command(UiCommand::ProjectCreate { name: "已有项目".into() }).unwrap();
+    drop(projects);
+    let (mut app, ctx) = app(t.path(), Mode::Real);
+    wait(&mut app, |s| s.projects.len() == 1);
+
+    // Keep one receipt in flight so a close must ask for confirmation.
+    let db = rusqlite::Connection::open(t.path().join("project-workflow/controller.sqlite")).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    app.send("create-pending".into(), UiCommand::ProjectCreate { name: "待回执项目".into() });
+    close_frame(&mut app, &ctx);
+    let pending = exit_status(t.path());
+    assert_eq!(pending["state"], "CLOSE_CONFIRM_PENDING", "the confirmation modal is visible, not a plain timeout");
+    assert_eq!(pending["pending"], 1);
+    assert!(pending["exit_code"].is_null(), "a live process must not claim an exit code");
+
+    click_close_dialog(&mut app, &ctx, "继续查看");
+    assert_eq!(exit_status(t.path())["state"], "OPEN", "dismissing the modal withdraws the pending record");
+
+    close_frame(&mut app, &ctx);
+    click_close_dialog(&mut app, &ctx, "仍然关闭");
+    let closing = exit_status(t.path());
+    assert_eq!(closing["state"], "CLOSING");
+    assert_eq!(closing["reason"], "CONFIRMED", "only an explicit confirmation closes with unfinished work");
+
+    db.execute_batch("ROLLBACK").unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let output = render(&mut app, &ctx);
+        if root_commands(&output).contains(&egui::ViewportCommand::Close) { break; }
+        assert!(Instant::now() < until, "confirmed close did not converge");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let closed = exit_status(t.path());
+    assert_eq!(closed["state"], "CLOSED");
+    assert_eq!(closed["reason"], "CONFIRMED");
+    assert_eq!(closed["exit_code"], 0);
 }
 
 fn click_close_dialog(app: &mut desktop::Workbench, ctx: &egui::Context, label: &str) -> egui::FullOutput {
@@ -513,4 +573,36 @@ fn normal_close_pending_confirmation_can_cancel_then_waits_for_accepted_receipt(
     assert_eq!(app.receipt_count(), 1);
     assert_eq!(app.snapshot().readiness, Readiness::Stopped);
     assert!(!app.snapshot().running);
+}
+
+#[test]
+fn new_with_backend_falls_back_to_inproc_when_no_daemon_or_api() {
+    // No --api and no api-endpoint.json under the state dir: the workbench must
+    // construct an in-process engine rather than fail, so a double-click works.
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("real");
+    let ctx = egui::Context::default();
+    let mut app = desktop::Workbench::new_with_backend_for_test(
+        ServiceOptions { mode: Mode::Real, state_dir: state, worker_exe: env!("CARGO_BIN_EXE_aw-cli").into(), gateway_key: None, gateway_model_token: None },
+        None, false, &ctx,
+    ).unwrap();
+    let snapshot = app.snapshot();
+    assert_eq!(snapshot.mode, Mode::Real);
+}
+
+#[test]
+fn agentranch_backend_inproc_forces_inproc_even_with_a_stale_endpoint_file() {
+    // A stale api-endpoint.json pointing at a dead port would make discovery
+    // fail; AGENTRANCH_BACKEND=inproc must bypass discovery entirely.
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("real");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(state.join("api-endpoint.json"),
+        br#"{"schema":"api-endpoint/1","url":"http://127.0.0.1:1","pid":1,"started_at":0,"instance_id":"00000000-0000-0000-0000-000000000000"}"#).unwrap();
+    let ctx = egui::Context::default();
+    let mut app = desktop::Workbench::new_with_backend_for_test(
+        ServiceOptions { mode: Mode::Real, state_dir: state, worker_exe: env!("CARGO_BIN_EXE_aw-cli").into(), gateway_key: None, gateway_model_token: None },
+        None, true, &ctx,
+    ).unwrap();
+    assert_eq!(app.snapshot().mode, Mode::Real);
 }

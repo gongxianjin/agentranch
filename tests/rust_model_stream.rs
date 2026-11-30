@@ -48,6 +48,25 @@ fn incomplete_error_and_nonstop_streams_fail_without_model_finished() {
 // reasoning frames before any content. The raw SSE byte bound must not kill
 // the stream, and reasoning deltas must surface as live output while the
 // final content stays content-only.
+/// Run 02 d6f25077 ended UNKNOWN without saying whether the model was
+/// truncated (finish_reason=length) or the artifact was unparseable. The
+/// reason must ride in the error text, and that error must classify as T1's
+/// `model_stream` code so the manager's UNKNOWN reason names the stage.
+#[test]
+fn nonstop_finish_reason_is_named_in_the_error_and_classified_as_model_stream() {
+    use agentranch::core::child_failure::{classify, stage};
+    for reason in ["length", "content_filter", "tool_calls"] {
+        let raw = format!("data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"{reason}\"}}]}}\n\ndata: [DONE]\n\n");
+        let Err(error) = read_chat_stream(raw.as_bytes(), &mut |_| {}) else {
+            panic!("a non-stop finish reason must fail");
+        };
+        let text = format!("{error:#}");
+        assert!(text.contains(&format!("finish_reason={reason}")), "finish reason must be named: {text}");
+        let typed = stage("model_stream", Err::<(), _>(anyhow::anyhow!("{error:#}"))).unwrap_err();
+        assert_eq!(classify(&typed).0, "model_stream");
+    }
+}
+
 #[test]
 fn reasoning_deltas_are_forwarded_as_live_output_but_never_join_content() {
     let raw = concat!(

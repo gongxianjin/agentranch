@@ -1589,7 +1589,7 @@ fn activated_direct_submit_captures_stored_identity_and_materializes_admitted_fi
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let artifact_dir = result["artifact_dir"].as_str().expect("admitted fixture must materialize artifact");
     assert_eq!(std::fs::read(Path::new(artifact_dir).join("index.html")).unwrap(), b"fixture artifact");
-    let snapshot = service.snapshot();
+    let snapshot = wait_for_snapshot_run(&mut service, result["run_id"].as_str().expect("run id"));
     let run = snapshot.runs.iter().find(|run| run.run.id == result["run_id"]).unwrap();
     assert_eq!(run.run.status, "done");
     assert_eq!(run.run.detail["owner_admission"], "admitted");
@@ -1699,7 +1699,7 @@ fn project_work_submit_with_no_available_slot_does_not_leave_queued_orphan_run()
     assert_eq!(second_result.code, "project_work_blocked");
     assert!(second_result.message.contains("no available slot"), "slot exhaustion must be explicit: {second_result:?}");
 
-    let snapshot = service.snapshot();
+    let snapshot = wait_for_snapshot_run(&mut service, first_result["run_id"].as_str().expect("run id"));
     assert_eq!(snapshot.runs.len(), 1, "rejected submission must not leave a queued Store run");
     assert_eq!(snapshot.runs[0].run.status, "unknown");
     assert_eq!(snapshot.runs[0].run.detail["project_work"]["project_id"], first);

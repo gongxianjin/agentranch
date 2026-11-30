@@ -93,6 +93,116 @@ fn owner_child_project_mode_accepts_absolute_work_directory() {
         || error.contains("binding requires the Linux worker environment"), "{error}");
 }
 
+/// A child that dies before printing its report must still say why, on
+/// stdout, in a typed envelope. Run 02 (d6f25077) ended UNKNOWN with
+/// "owner stdout is not a JSON report … EOF at column 0": the child's real
+/// error sat past the retained 4096-byte stderr prefix and was lost. This
+/// test pins the envelope shape on the host too (non-Linux refusal is still
+/// a classified failure, not an empty stdout).
+#[test]
+fn owner_child_failure_prints_typed_envelope_on_stdout() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let root = tempfile::tempdir().unwrap();
+    let work_dir = root.path().join("work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_aw-cli"))
+        .args(["owner-child", "project-work-v1", work_dir.to_str().unwrap()])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(b"G").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success(), "a failed child must exit non-zero");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let envelope: serde_json::Value = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|error| panic!("stdout must carry the failure envelope, got {stdout:?}: {error}"));
+    assert_eq!(envelope["schema"], "native-project-failure/1");
+    assert_eq!(envelope["template"], "project-work-v1");
+    let code = envelope["code"].as_str().expect("code is a string");
+    assert!(["environment", "binding"].contains(&code), "unexpected failure code {code}");
+    let detail = envelope["detail"].as_str().expect("detail is a string");
+    assert!(!detail.is_empty() && detail.len() <= 512, "detail must be bounded: {detail:?}");
+    assert!(!stdout.to_lowercase().contains("bearer"), "no credential in the envelope: {stdout}");
+}
+
+/// The envelope carries only classified, bounded detail: an accidental secret
+/// in an error message is redacted before it can reach the manager's
+/// persisted UNKNOWN reason.
+#[test]
+fn child_failure_detail_is_redacted_and_bounded() {
+    use agentranch::core::child_failure::{bound, redact};
+    let secret = "sk-live-0123456789abcdef";
+    assert_eq!(redact(secret, &format!("call failed for {secret} (401)")), "call failed for [redacted] (401)");
+    // A short value is scrubbed as a whole token but never inside a word.
+    assert_eq!(redact("ab", "value=ab;"), "value=[redacted];");
+    assert_eq!(redact("ab", "crab"), "crab", "short values never rewrite ordinary words");
+    assert_eq!(redact("", "untouched"), "untouched");
+    let long = "x".repeat(4096);
+    assert_eq!(bound(&long).len(), 512);
+    // Truncation must not split a multi-byte character.
+    let cjk = "失".repeat(600);
+    let bounded = bound(&cjk);
+    assert!(bounded.len() <= 512 && bounded.chars().all(|ch| ch == '失'));
+}
+
+/// The typed failure must keep the whole cause chain and scrub the token from
+/// it. `to_string()` would keep only the outermost context — exactly the
+/// observability gap run 02 exposed — so `stage` formats with `{:#}`; and a
+/// transport error that echoes the Authorization header must never carry the
+/// live token into the persisted UNKNOWN reason.
+#[test]
+fn stage_keeps_cause_chain_and_redacts_secret() {
+    use agentranch::core::child_failure::{classify, stage, stage_secret};
+    let secret = "sk-live-0123456789abcdef";
+
+    let root_cause = std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timed out");
+    let error = anyhow::Error::new(root_cause).context("model call");
+    let staged = stage("model_http", Err::<(), _>(error)).unwrap_err();
+    let (code, detail) = classify(&staged);
+    assert_eq!(code, "model_http");
+    assert!(detail.contains("model call"), "outer context kept: {detail}");
+    assert!(detail.contains("connect timed out"), "root cause kept: {detail}");
+
+    // A later `.context()` layer must not hide the classification.
+    let layered = staged.context("owner child failed");
+    assert_eq!(classify(&layered).0, "model_http");
+
+    let leaky = anyhow::anyhow!("request Authorization: Bearer {secret} rejected");
+    let scrubbed = stage_secret("model_http", Err::<(), _>(leaky), secret).unwrap_err();
+    let (code, detail) = classify(&scrubbed);
+    assert_eq!(code, "model_http");
+    assert!(!detail.contains(secret), "token must be redacted: {detail}");
+    assert!(detail.contains("[redacted]"), "redaction is visible: {detail}");
+
+    // stage_secret keeps the cause chain too, and a later context layer does
+    // not hide either the cause or the classification.
+    let chained = anyhow::Error::new(std::io::Error::other("stream reset")).context("model stream");
+    let scrubbed = stage_secret("model_stream", Err::<(), _>(chained), secret).unwrap_err();
+    let layered = scrubbed.context("owner child failed");
+    let (code, detail) = classify(&layered);
+    assert_eq!(code, "model_stream");
+    assert!(detail.contains("model stream") && detail.contains("stream reset"), "{detail}");
+}
+
+/// The manager-side contract: a missing `detail` still classifies by code,
+/// unknown codes collapse to `internal`, details stay bounded, and panic
+/// payloads become `internal` rather than an empty stdout.
+#[test]
+fn envelope_contract_tolerates_missing_detail_and_classifies_panics() {
+    use agentranch::core::child_failure::{FAILURE_SCHEMA, envelope, panic_detail, parse_envelope};
+    let value = json!({"schema": FAILURE_SCHEMA, "template": "project-work-v1", "code": "io"});
+    assert_eq!(parse_envelope(&value), Some(("io", "")));
+    assert_eq!(parse_envelope(&json!({"schema": "native-project/1"})), None, "a success report is never an envelope");
+    let value = envelope("surprise", &"x".repeat(4096), "project-work-v1");
+    assert_eq!(value["code"], "internal", "unknown codes collapse to internal");
+    assert_eq!(value["detail"].as_str().unwrap().len(), 512);
+    let text: Box<dyn std::any::Any + Send> = Box::new("boom");
+    assert_eq!(panic_detail(&*text), "boom");
+    let owned: Box<dyn std::any::Any + Send> = Box::new(String::from("owned boom"));
+    assert_eq!(panic_detail(&*owned), "owned boom");
+    let opaque: Box<dyn std::any::Any + Send> = Box::new(42_u8);
+    assert_eq!(panic_detail(&*opaque), "panic");
+}
+
 /// File-manifest validation is pure logic shared by the child: model output
 /// is untrusted input and every file entry must pass the managed-path rules
 /// and size budget before anything is written.

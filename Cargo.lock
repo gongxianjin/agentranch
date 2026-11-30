@@ -24,6 +24,7 @@ dependencies = [
  "anyhow",
  "bytes",
  "eframe",
+ "flate2",
  "hex",
  "hmac",
  "http-body-util",

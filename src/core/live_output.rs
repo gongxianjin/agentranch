@@ -103,6 +103,13 @@ fn write_line(output: &mut impl Write, event: &LiveOutput) -> Result<()> {
 
 /// Tee, not filter: final evidence retains the exact original stderr prefix.
 /// Shared by the Linux adapter and platform-independent pipe tests.
+///
+/// The retained prefix must equal what evidence validation accepts: it has to
+/// match `worker_owner::MAX_PREFIX_BYTES` / `owner_producer::MAX_PREFIX_BYTES` /
+/// `owner_exec::PREFIX` (all 16384 since T9). Capping here at the old 4096 made a
+/// stderr stream > 4 KiB fail its own `stream read count/prefix mismatch` check.
+pub const LIVE_PREFIX_BYTES: usize = 16_384;
+
 pub fn capture_with_live(mut input: impl Read, forward: &mut dyn FnMut(&[u8])) -> StreamReadOutcome {
     let mut result = StreamReadOutcome { prefix: vec![], total_read_bytes: 0, eof: false, error: None };
     let mut lines = LiveLines::default();
@@ -113,7 +120,7 @@ pub fn capture_with_live(mut input: impl Read, forward: &mut dyn FnMut(&[u8])) -
             Ok(0) => { result.eof = true; break; }
             Ok(count) => {
                 result.total_read_bytes += count as u64;
-                let keep = (4096 - result.prefix.len()).min(count);
+                let keep = (LIVE_PREFIX_BYTES - result.prefix.len()).min(count);
                 result.prefix.extend_from_slice(&buffer[..keep]);
                 if live_ok {
                     let mut emit = |event| { let mut wire = vec![]; if write_live(&mut wire, &event).is_ok() { forward(&wire); } };

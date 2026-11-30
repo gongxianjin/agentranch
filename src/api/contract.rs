@@ -66,6 +66,16 @@ struct RetryArgs { run_id: String, attempt: u32 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct TakeoverArgs { run_id: String, query_message_id: String }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AbandonArgs { run_id: String, reason: String, force: bool,
+    #[serde(default)]
+    query_message_id: Option<String> }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ProjectNameArgs { name: String }
 
 #[derive(Deserialize)]
@@ -142,6 +152,9 @@ pub fn decode_command(bytes: &[u8]) -> Result<UiCommand, ServiceError> {
         "report" => { let args: RunArgs = parse_args(&raw.args)?; UiCommand::Report { run_id: args.run_id } }
         "retry" => { let args: RetryArgs = parse_args(&raw.args)?; UiCommand::Retry { run_id: args.run_id, attempt: args.attempt } }
         "cancel" => { let args: RunArgs = parse_args(&raw.args)?; UiCommand::Cancel { run_id: args.run_id } }
+        "run_query" => { let args: RunArgs = parse_args(&raw.args)?; UiCommand::RunQuery { run_id: args.run_id } }
+        "run_takeover" => { let args: TakeoverArgs = parse_args(&raw.args)?; UiCommand::RunTakeover { run_id: args.run_id, query_message_id: args.query_message_id } }
+        "run_abandon" => { let args: AbandonArgs = parse_args(&raw.args)?; UiCommand::RunAbandon { run_id: args.run_id, reason: args.reason, force: args.force, query_message_id: args.query_message_id } }
         "project_create" => { let args: ProjectNameArgs = parse_args(&raw.args)?; UiCommand::ProjectCreate { name: args.name } }
         "project_import" => { let args: ProjectImportArgs = parse_args(&raw.args)?; UiCommand::ProjectImport { project_id: args.project_id, path: path(args.path) } }
         "project_confirm" => { let args: ProjectConfirmArgs = parse_args(&raw.args)?; UiCommand::ProjectConfirm { project_id: args.project_id, version: args.version, sha256: args.sha256 } }
@@ -182,6 +195,9 @@ pub fn encode_command(command: &UiCommand) -> Result<Vec<u8>, ServiceError> {
         UiCommand::Report { run_id } => envelope("report", json!({"run_id": run_id})),
         UiCommand::Retry { run_id, attempt } => envelope("retry", json!({"run_id": run_id, "attempt": attempt})),
         UiCommand::Cancel { run_id } => envelope("cancel", json!({"run_id": run_id})),
+        UiCommand::RunQuery { run_id } => envelope("run_query", json!({"run_id": run_id})),
+        UiCommand::RunTakeover { run_id, query_message_id } => envelope("run_takeover", json!({"run_id": run_id, "query_message_id": query_message_id})),
+        UiCommand::RunAbandon { run_id, reason, force, query_message_id } => envelope("run_abandon", json!({"run_id": run_id, "reason": reason, "force": force, "query_message_id": query_message_id})),
         UiCommand::ProjectCreate { name } => envelope("project_create", json!({"name": name})),
         UiCommand::ProjectImport { project_id, path } => envelope("project_import", json!({"project_id": project_id, "path": path.to_str().ok_or_else(bad_request)?})),
         UiCommand::ProjectConfirm { project_id, version, sha256 } => envelope("project_confirm", json!({"project_id": project_id, "version": version, "sha256": sha256})),
@@ -194,6 +210,16 @@ pub fn encode_command(command: &UiCommand) -> Result<Vec<u8>, ServiceError> {
         UiCommand::ProjectAccept { project_id } => envelope("project_accept", json!({"project_id": project_id})),
         UiCommand::ProjectRefresh { project_id } => envelope("project_refresh", json!({"project_id": project_id})),
         UiCommand::ProjectConfigure { config_path } => envelope("project_configure", json!({"config_path": config_path.to_str().ok_or_else(bad_request)?})),
+        // Manager-local skill commands read a local ZIP path or the local
+        // project store. The HTTP surfaces are `/v1/skills` (upload) and
+        // `/v1/projects/<id>/skills`; a remote caller must never name a local
+        // path, so these are unrepresentable on the command channel.
+        UiCommand::SkillsList
+        | UiCommand::SkillDetail { .. }
+        | UiCommand::SkillImport { .. }
+        | UiCommand::SkillDelete { .. }
+        | UiCommand::ProjectSkills { .. }
+        | UiCommand::ProjectSkillsBind { .. } => Err(bad_request()),
     }
 }
 

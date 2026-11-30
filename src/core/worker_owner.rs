@@ -17,8 +17,18 @@ use uuid::Uuid;
 use crate::core::protocol::{ExecutionIdentity, canonical};
 
 const SCHEMA: &str = "linux-worker-owner-evidence/1";
-const MAX_PREFIX_BYTES: usize = 4096;
-const MAX_RECORD_BYTES: usize = 16384;
+// Must hold a full successful report prefix (a 32-file manifest is ~5.2 KiB);
+// the old 4096 truncated it (T9). Must match owner_exec::PREFIX,
+// owner_producer::MAX_PREFIX_BYTES and live_output::LIVE_PREFIX_BYTES so
+// evidence validation accepts what capture retains.
+pub const MAX_PREFIX_BYTES: usize = 16384;
+pub const MAX_RECORD_BYTES: usize = 16384;
+/// The largest canonical bundle the worker will build and report: the record
+/// plus both stream prefixes rendered as lowercase hex (2 bytes per byte) plus a
+/// little slack. The controller must admit exactly this bound or a legitimate
+/// large run (e.g. 16 KiB on both streams) is rejected although the worker
+/// produced it.
+pub const MAX_BUNDLE_BYTES: usize = MAX_RECORD_BYTES + (MAX_PREFIX_BYTES * 4) + 512;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -296,7 +306,7 @@ pub fn owner_binding_sha256(expected: &ExpectedOwnerBinding) -> Result<String> {
 
 pub fn owner_bundle_sha256(bundle: &OwnerEvidenceBundle) -> Result<String> {
     let encoded = canonical(&serde_json::to_value(bundle)?)?;
-    ensure!(encoded.len() <= MAX_RECORD_BYTES + (MAX_PREFIX_BYTES * 4) + 512,
+    ensure!(encoded.len() <= MAX_BUNDLE_BYTES,
         "owner evidence bundle exceeds local canonical bound");
     Ok(hex::encode(Sha256::digest(encoded)))
 }

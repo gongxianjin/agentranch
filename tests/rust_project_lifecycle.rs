@@ -1258,3 +1258,268 @@ fn continuous_repair_retest_pass_requires_manual_accept_and_pins_pass_evidence()
         "accepted": true
     }));
 }
+
+// ---------------------------------------------------------------------------
+// T5: `abandoned` closes a project action, and an unadmitted report never
+// materializes an artifact (AC23e summary form, AC29).
+// ---------------------------------------------------------------------------
+
+/// An abandoned run must stop the action being busy, surface a blocker that
+/// carries the human's reason, and must not dispatch anything new. This is the
+/// project-projection consequence of the `abandoned` terminal; the phase already
+/// returned to a legal pre-action value because the abandon happens while the
+/// action was `unknown`.
+#[test]
+fn abandoned_develop_run_closes_the_action_and_blocks_without_new_dispatch() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut projects, mut host, id, develop_run, _work) = development_fixture(temp.path());
+    let run_count = |host: &Store| host.list_runs(200).unwrap().len();
+    let before = run_count(&host);
+
+    // Drive the project projection to `unknown` first, exactly as a real
+    // unfinished external execution would appear, then abandon it with a
+    // recognisable reason.
+    project_tick_with_absent_transport(&mut projects);
+    let reason = format!("fixture abandoned {}", uuid::Uuid::new_v4());
+    let mut run = host.run(&develop_run.id).unwrap();
+    run.status = "abandoned".into();
+    run.detail["abandon"] = json!({"reason": reason, "actor": "me",
+        "worker_state_unproven": true, "forced": false});
+    let raw = serde_json::to_string(&run).unwrap();
+    let ledger_writer = rusqlite::Connection::open(temp.path().join("host/controller.sqlite")).unwrap();
+    ledger_writer.execute(
+        "UPDATE runs SET status='abandoned', body=?1 WHERE id=?2",
+        rusqlite::params![raw, run.id],
+    ).unwrap();
+    drop(ledger_writer);
+
+    project_tick_with_absent_transport(&mut projects);
+    let snap = snapshot(&projects, &id);
+    let action = snap["actions"].as_array().unwrap().iter()
+        .find(|a| a["kind"] == "develop").unwrap();
+    assert_eq!(action["state"], "abandoned", "the action is no longer busy");
+    assert!(action["detail"].as_str().unwrap().contains(&reason),
+        "the human's reason is surfaced: {}", action["detail"]);
+    assert!(snap["blockers"].as_array().unwrap().iter()
+        .any(|b| b.as_str().unwrap().contains(&reason)),
+        "a blocker names the abandon reason: {}", snap["blockers"]);
+    assert_eq!(run_count(&host), before, "abandon must not dispatch anything");
+
+    // A second tick is stable: the action is a terminal, not re-derived.
+    project_tick_with_absent_transport(&mut projects);
+    let again = snapshot(&projects, &id);
+    let action2 = again["actions"].as_array().unwrap().iter()
+        .find(|a| a["kind"] == "develop").unwrap();
+    assert_eq!(action2["state"], "abandoned");
+}
+
+/// A develop report whose run is NOT `done` + owner-admitted must never write
+/// the artifact package, even though the assignment is released (H11). The
+/// control — a freshly admitted run does write it — is the existing
+/// `continuous_repair_retest_pass_requires_manual_accept_and_pins_pass_evidence`
+/// suite; here we isolate the negative half with a released-but-unadmitted run.
+#[test]
+fn unadmitted_report_never_materializes_an_artifact() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut projects, mut host, id, develop_run, develop_work) = development_fixture(temp.path());
+    let product = std::path::PathBuf::from(
+        snapshot(&projects, &id)["product_path"].as_str().unwrap(),
+    );
+    let a1_path = product.join(&develop_work.action_id).join("inventory.json");
+
+    // Report present, assignment released directly in the ledger, but the run is
+    // left `unknown` with no owner_admission — exactly the shape the guard must
+    // reject. A direct ledger write is used because the legitimate release path
+    // demands owner evidence, which is the very thing admission is missing.
+    ingest_develop_fixture(&mut host, &develop_run, develop_fixture_report(&develop_work));
+    let ledger_writer = rusqlite::Connection::open(temp.path().join("host/controller.sqlite")).unwrap();
+    let released = ledger_writer.execute(
+        "UPDATE assignments SET released=1 WHERE run=?1 AND attempt=?2",
+        rusqlite::params![develop_run.id, develop_run.attempt],
+    ).unwrap();
+    assert_eq!(released, 1, "fixture marks the assignment released without admission");
+    drop(ledger_writer);
+
+    project_tick_with_absent_transport(&mut projects);
+    assert!(!a1_path.exists(), "an unadmitted report must not materialize the artifact");
+    let snap = snapshot(&projects, &id);
+    let action = snap["actions"].as_array().unwrap().iter()
+        .find(|a| a["kind"] == "develop").unwrap();
+    assert_eq!(action["state"], "report_pending_exit",
+        "the action waits for admission, never projects success: {}", action["detail"]);
+}
+
+// ---------------------------------------------------------------------------
+// T5: replay + takeover against the real Store (no transport, no Runner).
+// The owner frames below are the same synthetic fixtures used above; they pass
+// the real `admit_owner_launch_tx`/`admit_owner_terminal_tx`, which is what
+// admission by replay must also pass.
+// ---------------------------------------------------------------------------
+
+/// Build the terminal owner frame a worker would have written, without sending
+/// it through `receive`. The owner binding must already be registered so the
+/// frame passes the same admission the live path uses.
+fn scripted_terminal_frame(host: &Store, run: &Run, session: &str) -> Envelope {
+    let current = host.run(&run.id).unwrap();
+    let report = current.detail["report"].clone();
+    let expected = scripted_owner_expected(host, &current);
+    let empty_sha = hex::encode(Sha256::digest(b""));
+    let stream = json!({"prefix_len": 0, "total_read_bytes": 0, "truncated": false,
+        "eof": true, "error": null, "prefix_sha256": empty_sha});
+    let owner_prefix = format!("owners/{}/{}", expected.owner.instance_id, expected.owner.owner_handle);
+    let record = json!({
+        "schema": "linux-worker-owner-evidence/1", "execution": expected.execution,
+        "owner": expected.owner, "request_sha256": expected.request_sha256,
+        "owner_process": {"pid": 100, "start_ticks": 1000},
+        "process": {"pid": 200, "parent_pid": 100, "start_ticks": 2000, "pgid": 200,
+            "cgroup_path": format!("workers/{}/{}", expected.owner.instance_id, expected.owner.owner_handle)},
+        "direct_wait": {"wait_completed": true, "method": "child_wait", "raw_wait_status": 0,
+            "exit_code": 0, "termination_signal": null, "numeric_exit": 0},
+        "stdout": stream, "stderr": stream,
+        "cleanup": {"proc_scan_complete": true, "process_group_scan_complete": true,
+            "cgroup_scan_complete": true, "pgid": 200,
+            "cgroup_path": format!("workers/{}/{}", expected.owner.instance_id, expected.owner.owner_handle),
+            "process_group_members": 0, "cgroup_members": 0, "error": null},
+        "evidence_refs": {"record": format!("{owner_prefix}/record.json"),
+            "stdout": format!("{owner_prefix}/stdout.bin"), "stderr": format!("{owner_prefix}/stderr.bin")}
+    });
+    let bundle_value = json!({"record": record, "record_sha256": canonical_digest(&record),
+        "stdout_prefix_hex": "", "stderr_prefix_hex": ""});
+    let bundle: worker_owner::OwnerEvidenceBundle = serde_json::from_value(bundle_value).unwrap();
+    let verification = OwnerVerification {passed: true, state: "verified".into(),
+        details: json!({"source": "scripted lifecycle contract", "native": false})};
+    let reference = OwnerEvidenceReference {
+        schema: "owner-evidence-reference/1".into(),
+        binding_sha256: worker_owner::owner_binding_sha256(&expected).unwrap(),
+        bundle_sha256: worker_owner::owner_bundle_sha256(&bundle).unwrap(),
+        record_sha256: bundle.record_sha256.clone(),
+        report_sha256: worker_owner::owner_report_sha256(&expected.execution, &report, &verification).unwrap(),
+    };
+    let exit_proof = ExitProof {run_id: current.id.clone(), attempt: current.attempt,
+        epoch: current.epoch.clone(), session: Some(session.into()), empty: true,
+        observer_alive: true, not_started: false, owner_evidence: Some(reference.clone())};
+    signed_fixture(&current, "report", json!({
+        "schema": "owner-evidence-report/1", "phase": "terminal", "session": session,
+        "report": report, "verification": verification,
+        "owner_evidence": {"reference": reference,
+            "bundle_json": serde_json::to_string(&bundle).unwrap()},
+        "exit_proof": exit_proof,
+    }))
+}
+
+/// A terminal frame recovered after its freshness lapsed is admitted by replay
+/// through the same owner admission as the live path, releasing the slot.
+#[test]
+fn replay_admits_a_recovered_terminal_and_releases() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_projects, mut host, _id, develop_run, develop_work) = development_fixture(temp.path());
+    ingest_develop_fixture(&mut host, &develop_run, develop_fixture_report(&develop_work));
+    let run = host.run(&develop_run.id).unwrap();
+    assert_ne!(run.status, "done");
+    let expected = scripted_owner_expected(&host, &run);
+    host.register_local_owner_binding(&run.id, run.attempt, &expected, now()).unwrap();
+    let frame = scripted_terminal_frame(&host, &run, "fixture-develop-session");
+
+    let outcome = host.replay(&[frame.clone()], now(), now()).unwrap();
+    assert_eq!(outcome.status, "done", "a replayed terminal admits to done");
+    assert!(outcome.released, "admission releases the slot");
+    assert_eq!(host.run(&run.id).unwrap().detail["owner_admission"], "admitted");
+
+    // Replaying the same frame again is an inbox no-op, not a second admission.
+    let again = host.replay(&[frame], now(), now()).unwrap();
+    assert_eq!(again.status, "done");
+}
+
+/// A frame tampered after signing is refused with `replay_mac`; nothing admitted.
+#[test]
+fn replay_rejects_a_tampered_frame() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_projects, mut host, _id, develop_run, develop_work) = development_fixture(temp.path());
+    ingest_develop_fixture(&mut host, &develop_run, develop_fixture_report(&develop_work));
+    let run = host.run(&develop_run.id).unwrap();
+    let expected = scripted_owner_expected(&host, &run);
+    host.register_local_owner_binding(&run.id, run.attempt, &expected, now()).unwrap();
+    let mut frame = scripted_terminal_frame(&host, &run, "fixture-develop-session");
+    frame.payload["report"]["project_result"]["project_id"] = json!("tampered");
+    let err = host.replay(&[frame], now(), now()).unwrap_err();
+    assert!(err.to_string().contains("replay_mac"), "{err}");
+    assert_ne!(host.run(&run.id).unwrap().status, "done");
+}
+
+/// A terminal whose launch was never admitted is refused with
+/// `replay_launch_not_admitted`, leaving no half-state.
+#[test]
+fn replay_without_an_admitted_launch_is_refused() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_projects, mut host, _id, develop_run, develop_work) = development_fixture(temp.path());
+    ingest_develop_fixture(&mut host, &develop_run, develop_fixture_report(&develop_work));
+    let run = host.run(&develop_run.id).unwrap();
+    // Deliberately do NOT register the owner binding.
+    let frame = scripted_terminal_frame(&host, &run, "fixture-develop-session");
+    let err = host.replay(&[frame], now(), now()).unwrap_err();
+    assert!(err.to_string().contains("replay_launch_not_admitted"), "{err}");
+    assert_ne!(host.run(&run.id).unwrap().status, "done");
+    assert!(!host.assignment(&run.id, run.attempt).unwrap().unwrap().released);
+}
+
+/// takeover of an `unknown` run with a `Running` outcome adopts the session and
+/// never enqueues a start (outbox unchanged).
+#[test]
+fn takeover_adopts_running_without_restarting() {
+    use agentranch::core::store::{TakeoverOutcome, TakeoverQuery};
+    let temp = tempfile::tempdir().unwrap();
+    let (_projects, mut host, _id, develop_run, _work) = development_fixture(temp.path());
+    host.receive(&signed_fixture(&develop_run, "status", json!({
+        "state": "unknown", "session": "fixture-develop-session"
+    })), now()).unwrap();
+    let run = host.run(&develop_run.id).unwrap();
+    let owner = run.owner.clone();
+    let before = host.outbox_count().unwrap();
+    let query = TakeoverQuery { outcome: TakeoverOutcome::Running,
+        session: Some("fixture-develop-session".into()),
+        query_message_id: "q-fixture".into(), query_started_at: now() };
+    let taken = host.takeover(&owner, &run.id, &query, now()).unwrap();
+    assert_eq!(taken.status, "running");
+    assert_eq!(taken.session.as_deref(), Some("fixture-develop-session"));
+    assert_eq!(host.outbox_count().unwrap(), before, "takeover never enqueues a start");
+}
+
+/// A takeover whose recovered terminal replays to `done` releases the slot and
+/// never sends a start.
+#[test]
+fn takeover_with_terminal_outcome_replays_to_done() {
+    use agentranch::core::store::{TakeoverOutcome, TakeoverQuery};
+    let temp = tempfile::tempdir().unwrap();
+    let (_projects, mut host, _id, develop_run, develop_work) = development_fixture(temp.path());
+    ingest_develop_fixture(&mut host, &develop_run, develop_fixture_report(&develop_work));
+    let run = host.run(&develop_run.id).unwrap();
+    let expected = scripted_owner_expected(&host, &run);
+    host.register_local_owner_binding(&run.id, run.attempt, &expected, now()).unwrap();
+    let frame = scripted_terminal_frame(&host, &run, "fixture-develop-session");
+    let owner = run.owner.clone();
+    let before = host.outbox_count().unwrap();
+    let query = TakeoverQuery { outcome: TakeoverOutcome::Terminal{ frames: vec![frame] },
+        session: None, query_message_id: "q-term".into(), query_started_at: now() };
+    let taken = host.takeover(&owner, &run.id, &query, now()).unwrap();
+    assert_eq!(taken.status, "done");
+    assert!(host.assignment(&run.id, run.attempt).unwrap().unwrap().released);
+    assert_eq!(host.outbox_count().unwrap(), before, "takeover never enqueues a start");
+}
+
+/// A takeover of a plain `running` run (generation 0) is refused; the audit row
+/// is written and nothing changes.
+#[test]
+fn takeover_of_an_ordinary_running_run_is_refused() {
+    use agentranch::core::store::{TakeoverOutcome, TakeoverQuery};
+    let temp = tempfile::tempdir().unwrap();
+    let (_projects, mut host, _id, develop_run, _work) = development_fixture(temp.path());
+    // development_fixture leaves the run running with a live session.
+    let run = host.run(&develop_run.id).unwrap();
+    assert_eq!(run.status, "running");
+    let owner = run.owner.clone();
+    let query = TakeoverQuery { outcome: TakeoverOutcome::Running,
+        session: run.session.clone(), query_message_id: "q-run".into(), query_started_at: now() };
+    let err = host.takeover(&owner, &run.id, &query, now()).unwrap_err();
+    assert!(err.to_string().contains("run_not_reattachable"), "{err}");
+    assert_eq!(host.run(&run.id).unwrap().status, "running", "no state change");
+}

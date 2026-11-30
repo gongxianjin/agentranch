@@ -20,9 +20,26 @@ fn owner_tee_preserves_raw_prefix_count_and_eof() {
     let capture = capture_with_live(wire.as_slice(), &mut |line| forwarded.extend_from_slice(line));
     assert!(capture.eof && capture.error.is_none());
     assert_eq!(capture.total_read_bytes, wire.len() as u64);
-    assert_eq!(capture.prefix, wire[..4096]);
+    assert_eq!(capture.prefix, wire[..wire.len().min(16_384)]);
     assert!(forwarded.starts_with(b"AO-LIVE "));
     assert!(!String::from_utf8(forwarded).unwrap().contains("ordinary diagnostic"));
+}
+
+/// The retained prefix must satisfy the owner evidence invariant
+/// `prefix_len == min(total_read_bytes, MAX_PREFIX_BYTES=16384)`; the old 4096
+/// cap made any stderr stream over 4 KiB fail its own validation. This pins the
+/// live-forward capture to the raised bound for both a short and an oversized
+/// stream.
+#[test]
+fn owner_tee_prefix_satisfies_the_16384_evidence_bound() {
+    for total in [0usize, 100, 4097, 16_383, 16_384, 20_000] {
+        let wire = vec![b'x'; total];
+        let capture = capture_with_live(wire.as_slice(), &mut |_| {});
+        assert!(capture.eof && capture.error.is_none());
+        assert_eq!(capture.total_read_bytes, total as u64);
+        assert_eq!(capture.prefix.len(), total.min(16_384), "retained prefix must equal min(total, 16384)");
+        assert_eq!(capture.prefix, wire[..total.min(16_384)]);
+    }
 }
 #[test]
 fn ordinary_diagnostics_stream_without_waiting_for_newline_or_using_live_line_budget() {

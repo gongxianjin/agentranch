@@ -5,8 +5,9 @@ use agentranch::{
         bridge::{BridgeOwner, BridgeWake, ServiceBridge},
         http::{serve_connection, EventHubAccess, HttpApp},
         lifecycle::{
-            console_shutdown_requested, install_console_shutdown, shutdown_with_deadline, DaemonArgs,
-            DaemonRuntime, Ingress, ShutdownOutcome, ShutdownState,
+            console_shutdown_requested, install_console_shutdown, require_initial_publication,
+            shutdown_with_deadline, DaemonArgs, DaemonRuntime, Ingress, ShutdownOutcome,
+            ShutdownState,
         },
     },
     config::Mode,
@@ -17,6 +18,13 @@ use std::{net::TcpListener, sync::Arc, time::Duration};
 
 /// Total shutdown budget from the design: over-budget exits nonzero.
 const SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
+/// Bound on waiting for the core's first republication before the endpoint may
+/// be published. Normal starts need a few milliseconds; the bound covers a cold
+/// start observed at 2.5 s. A core that never publishes in this window is a
+/// startup failure: the endpoint is not published and the process exits with a
+/// fixed category (spec §5: a failed start must not advertise a usable
+/// endpoint).
+const INITIAL_PUBLICATION_WAIT: Duration = Duration::from_secs(10);
 
 fn main() {
     if let Err(category) = run() {
@@ -59,8 +67,6 @@ fn run() -> Result<(), &'static str> {
         wake.repaint(),
     )
     .map_err(|_| "core_start_failed")?;
-    // The bridge snapshots the core synchronously, so the hub already holds
-    // the initial snapshot before any listener work starts.
     let bridge = ServiceBridge::with_wake(Box::new(service), wake);
     let client = Arc::new(bridge.client());
     let events = Arc::new(EventHubAccess::new(bridge.hub()));
@@ -74,7 +80,15 @@ fn run() -> Result<(), &'static str> {
 
     let listener = daemon.take_listener().map_err(|_| "listener_unavailable")?;
     listener.set_nonblocking(true).map_err(|_| "listener_unavailable")?;
-    // Listener bound, bridge owner draining, initial snapshot published: only
+    // The core republishes once shortly after it starts, and the bridge turns
+    // that into the first published frame. Until that frame exists the head is
+    // 0 and then becomes 1 with no command submitted, so a client that trusted
+    // the discovery file could read a checkpoint it may not treat as current.
+    // The endpoint is published only after the first publication is observed;
+    // a core that never publishes is a startup failure, not a degraded start.
+    require_initial_publication(events.wait_for_publication(INITIAL_PUBLICATION_WAIT))
+        .map_err(|_| "initial_publication_missing")?;
+    // Listener bound, bridge owner draining, first publication observed: only
     // now does the discovery file promise a usable endpoint.
     daemon.mark_ready();
     // Discovery identity must be the transport identity clients read from

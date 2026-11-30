@@ -204,3 +204,30 @@ fn explicit_host_state_path_is_preserved_without_executable_or_shell_override() 
         assert!(parse(root.path(), args).is_err());
     }
 }
+
+#[test]
+fn api_option_selects_the_http_backend_url() {
+    let root = tempfile::tempdir().unwrap();
+    install_matching_worker(root.path());
+    let opts = parse(root.path(), ["--real", "--api", "http://127.0.0.1:41234"]).unwrap();
+    assert_eq!(opts.mode, Mode::Real);
+    assert_eq!(opts.api.as_deref(), Some("http://127.0.0.1:41234"));
+}
+
+#[test]
+fn api_option_requires_an_http_origin_and_a_value() {
+    let root = tempfile::tempdir().unwrap();
+    install_matching_worker(root.path());
+    let error = parse(root.path(), ["--api", "127.0.0.1:1"]).unwrap_err();
+    assert!(error.to_string().contains("http origin"), "{error}");
+    let error = parse(root.path(), ["--api"]).unwrap_err();
+    assert!(error.to_string().contains("--api requires"), "{error}");
+}
+
+#[test]
+fn no_api_and_no_endpoint_leaves_api_none_for_inproc_default() {
+    let root = tempfile::tempdir().unwrap();
+    install_matching_worker(root.path());
+    let opts = parse(root.path(), ["--real"]).unwrap();
+    assert!(opts.api.is_none());
+}

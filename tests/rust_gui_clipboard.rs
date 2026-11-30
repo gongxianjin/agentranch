@@ -209,6 +209,37 @@ fn copy_commands(output: &egui::FullOutput) -> Vec<String> {
         .collect()
 }
 
+fn click_label(workbench: &mut desktop::Workbench, context: &egui::Context, label: &str) {
+    let output = frame(workbench, context, vec![]);
+    let rect = output
+        .shapes
+        .iter()
+        .find_map(|shape| text_shape_rect(&shape.shape, label))
+        .unwrap_or_else(|| panic!("label did not render: {label}"));
+    let position = rect.center();
+    for pressed in [true, false] {
+        frame(
+            workbench,
+            context,
+            vec![
+                egui::Event::PointerMoved(position),
+                egui::Event::PointerButton {
+                    pos: position,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+    }
+}
+
+/// The settings wizard opens on the model page; the worker's IP/账号/密码 live
+/// on their own page, so the clipboard tests must walk there first.
+fn open_worker_page(workbench: &mut desktop::Workbench, context: &egui::Context) {
+    click_label(workbench, context, "下一步");
+}
+
 fn onboarding_fields(workbench: &mut desktop::Workbench) {
     workbench.reprepare_for_test();
     workbench.set_onboarding_fields_for_test(
@@ -226,6 +257,7 @@ fn ordinary_onboarding_field_paste_replaces_selection_and_preserves_other_fields
     let context = egui::Context::default();
     let mut workbench = app(&context);
     onboarding_fields(&mut workbench);
+    open_worker_page(&mut workbench, &context);
 
     click_field(&mut workbench, &context, "IP");
     select_all_field(&mut workbench, &context, "IP");
@@ -235,24 +267,29 @@ fn ordinary_onboarding_field_paste_replaces_selection_and_preserves_other_fields
     assert!(text.contains("节点-Δ-東京"), "Unicode paste result missing: {text}");
     assert!(!text.contains("192.0.2.10"), "paste did not replace the selected host: {text}");
     assert!(text.contains("root"), "other ordinary field changed or disappeared: {text}");
-    assert!(text.contains("test-model"), "other ordinary field changed or disappeared: {text}");
-    assert!(!text.contains("synthetic-root-password"));
-    assert!(!text.contains("synthetic-api-key"));
+    // The credentials are entered in plaintext, like the host: the paste must leave them as they were.
+    assert!(text.contains("synthetic-root-password"), "worker password is shown in plaintext: {text}");
+    // The model page is a different page and must be untouched by this paste.
+    click_label(&mut workbench, &context, "上一步");
+    let model_text = rendered_text(&frame(&mut workbench, &context, vec![]));
+    assert!(model_text.contains("test-model"), "the model page changed: {model_text}");
+    assert!(model_text.contains("https://model.example"), "the model page changed: {model_text}");
 }
 
 #[test]
-fn password_paste_replaces_selection_without_rendering_the_secret() {
+fn password_paste_replaces_selection_and_shows_the_new_value_in_plaintext() {
     let context = egui::Context::default();
     let mut workbench = app(&context);
     onboarding_fields(&mut workbench);
+    open_worker_page(&mut workbench, &context);
 
     click_field(&mut workbench, &context, "密码");
     select_all_field(&mut workbench, &context, "密码");
     let output = paste(&mut workbench, &context, "新密码-秘密");
     let text = rendered_text(&output);
 
-    assert!(!text.contains("新密码-秘密"), "password paste leaked into rendered text: {text}");
-    assert!(!text.contains("synthetic-root-password"));
+    assert!(text.contains("新密码-秘密"), "password is entered in plaintext, like the IP: {text}");
+    assert!(!text.contains("synthetic-root-password"), "paste did not replace the selected password: {text}");
     assert!(text.contains("密码"), "password control disappeared: {text}");
 }
 
@@ -261,6 +298,7 @@ fn selected_ordinary_text_is_copied_but_selection_alone_does_not_copy() {
     let context = egui::Context::default();
     let mut workbench = app(&context);
     onboarding_fields(&mut workbench);
+    open_worker_page(&mut workbench, &context);
 
     click_field(&mut workbench, &context, "IP");
     let selected = select_all_field(&mut workbench, &context, "IP");
@@ -275,17 +313,17 @@ fn selected_ordinary_text_is_copied_but_selection_alone_does_not_copy() {
 }
 
 #[test]
-fn selected_password_text_is_copied_without_unmasking_the_control() {
+fn selected_password_text_is_copied_as_its_real_value() {
     let context = egui::Context::default();
     let mut workbench = app(&context);
     onboarding_fields(&mut workbench);
+    open_worker_page(&mut workbench, &context);
 
     click_field(&mut workbench, &context, "密码");
     select_all_field(&mut workbench, &context, "密码");
     let copied = copy_selected(&mut workbench, &context);
 
     assert_eq!(copy_commands(&copied), vec!["synthetic-root-password".to_owned()]);
-    assert!(!rendered_text(&copied).contains("synthetic-root-password"));
 }
 
 #[test]
@@ -298,18 +336,19 @@ fn onboarding_clipboard_guidance_is_one_concise_form_level_hint() {
     assert_eq!(text.matches("支持 Ctrl+C/Ctrl+V").count(), 1, "clipboard hint must be form-level: {text}");
 }
 
+/// Focus and selection alone never copy. The credentials are entered in plaintext, so the
+/// accessibility tree exposes the same text the screen shows; the model page is not rendered
+/// here, so its API key must not appear in this page's update.
 #[test]
-fn focus_and_selection_never_emit_plaintext_copy_or_accessibility_text() {
+fn focus_and_selection_never_emit_a_copy_and_accessibility_text_matches_the_plaintext_screen() {
     let context = egui::Context::default();
     context.enable_accesskit();
     let mut workbench = app(&context);
     onboarding_fields(&mut workbench);
+    open_worker_page(&mut workbench, &context);
 
     let focused = frame(&mut workbench, &context, vec![]);
     assert!(copy_commands(&focused).is_empty());
-    let accesskit = format!("{:?}", focused.platform_output.accesskit_update);
-    assert!(!accesskit.contains("synthetic-root-password"));
-    assert!(!accesskit.contains("synthetic-api-key"));
 
     click_field(&mut workbench, &context, "密码");
     let selected = select_all_field(&mut workbench, &context, "密码");
@@ -319,6 +358,6 @@ fn focus_and_selection_never_emit_plaintext_copy_or_accessibility_text() {
         copy_commands(&selected)
     );
     let accesskit = format!("{:?}", selected.platform_output.accesskit_update);
-    assert!(!accesskit.contains("synthetic-root-password"));
-    assert!(!accesskit.contains("synthetic-api-key"));
+    assert!(accesskit.contains("synthetic-root-password"), "accessibility text must match the plaintext screen: {accesskit}");
+    assert!(!accesskit.contains("synthetic-api-key"), "the API key belongs to the model page, which is not shown: {accesskit}");
 }

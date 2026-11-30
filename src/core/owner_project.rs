@@ -95,9 +95,27 @@ impl ModelFiles {
 /// document as data) plus the strict output contract with the size budget
 /// and file-set expectation. No credential ever appears here.
 pub fn model_prompt(work: &super::project_work::ProjectWork) -> Result<String> {
+    model_prompt_with_skills(work, &[])
+}
+
+/// Same prompt plus the enabled skills' instructions, name sorted and outside
+/// the `PROJECT_WORK_JSON` data block (the data block never repeats them).
+/// Without skills the output is byte-identical to [`model_prompt`].
+pub fn model_prompt_with_skills(
+    work: &super::project_work::ProjectWork,
+    skills: &[super::skill_prompt::SkillPromptEntry],
+) -> Result<String> {
+    // Host-owned rules first, then skill instructions, then the untrusted
+    // project data block: nothing user supplied may follow instructions that
+    // claim authority over it.
     let base = work.prompt()?;
+    // Exactly one marker: with two, the injected block would land before the
+    // first one and the host rules after it would read as project data.
+    ensure!(base.matches("\nPROJECT_WORK_JSON\n").count() == 1, "work prompt layout changed");
+    let (rules, data) = base.split_once("\nPROJECT_WORK_JSON\n").context("work prompt layout changed")?;
+    let skills = super::skill_prompt::section(skills)?;
     Ok(format!(
-        "{base}\n\nOUTPUT CONTRACT: reply with a single JSON object and nothing else, exactly {{\"files\":[{{\"path\":\"...\",\"content\":\"...\"}}]}}. Produce the static page files required by the approved task (expected file set: index.html, css/style.css, js/data.js, js/app.js). Paths are portable relative ASCII (letters, digits, dot, underscore, hyphen; forward slashes; no .. or absolute paths). Total content across all files must stay within 32768 bytes. Output raw JSON only: no markdown fences, no commentary."
+        "{rules}{skills}\nPROJECT_WORK_JSON\n{data}\n\nOUTPUT CONTRACT: reply with a single JSON object and nothing else, exactly {{\"files\":[{{\"path\":\"...\",\"content\":\"...\"}}]}}. Produce the static page files required by the approved task (expected file set: index.html, css/style.css, js/data.js, js/app.js). Paths are portable relative ASCII (letters, digits, dot, underscore, hyphen; forward slashes; no .. or absolute paths). Total content across all files must stay within 32768 bytes. Output raw JSON only: no markdown fences, no commentary."
     ))
 }
 
@@ -118,7 +136,22 @@ pub fn project_report(
     evidence: &Value,
     manifest: &[Value],
 ) -> Result<Value> {
+    project_report_with_skills(session, work, evidence, manifest, &[])
+}
+
+/// Same report plus the skill evidence: `skills: [{name, sha256}]` names every
+/// injected skill version (bundle digest) and never carries its body.
+pub fn project_report_with_skills(
+    session: &str,
+    work: &super::project_work::ProjectWork,
+    evidence: &Value,
+    manifest: &[Value],
+    skills: &[super::skill_prompt::SkillPromptEntry],
+) -> Result<Value> {
     work.validate()?;
+    // The evidence list obeys the same rules as the prompt block, so a report
+    // can never name a skill the model was not given.
+    super::skill_prompt::validate(skills)?;
     // The manifest entries must be exactly what package_workspace_files
     // cross-checks on the worker side (run bc1cf37d follow-up: the child used
     // to emit {path,bytes} and the packaging step demanded {path,size,sha256}).
@@ -141,6 +174,7 @@ pub fn project_report(
         "document_sha256": work.document.sha256,
         "files": files,
         "model": evidence,
+        "skills": super::skill_prompt::refs(skills),
     });
     let serialized = serde_json::to_string(&report)?;
     ensure!(serialized.len() <= 73728, "project report exceeds canonical bound");

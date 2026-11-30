@@ -45,6 +45,16 @@ fn open_settings(app: &mut desktop::Workbench, context: &egui::Context) {
     for _ in 0..3 { frame(app, context, vec![]); }
 }
 
+/// The settings wizard opens on the model page; the review page lists every
+/// configured section at once. Walk forward to it the way a user would.
+fn go_to_summary(app: &mut desktop::Workbench, context: &egui::Context) {
+    for _ in 0..8 {
+        if rendered(app, context).contains("确认与保存") { return; }
+        click_label(app, context, "下一步");
+    }
+    panic!("settings wizard never reached its review page");
+}
+
 /// A fresh real-mode workbench opens its settings on first launch by design.
 /// Tests that assert the workflow is *not* covered must dismiss it first.
 fn dismiss_first_launch_settings(app: &mut desktop::Workbench, context: &egui::Context) {
@@ -83,19 +93,28 @@ fn first_real_workbench_opens_settings_with_model_and_worker_sections_without_st
         gateway_key: None, gateway_model_token: None,
     }, &context, Box::new(MissingHelperProvisioner)).unwrap();
     let initial = rendered(&mut workbench, &context);
-    for label in ["模型配置", "模型服务地址", "API key", "默认模型", "Worker 配置机"] {
+    for label in ["模型配置", "模型服务地址", "API key", "默认模型"] {
         assert!(initial.contains(label), "first launch must display {label}: {initial}");
     }
+    // The model fields and the worker fields live on separate pages so their
+    // saves cannot be confused.
+    assert!(!initial.contains("Worker 配置机："), "the worker page must not share the model page: {initial}");
+    click_label(&mut workbench, &context, "下一步");
+    assert!(
+        rendered(&mut workbench, &context).contains("Worker 配置机：拆分"),
+        "the page after the model is the first worker",
+    );
     assert_eq!(workbench.pending_count(), 0);
     assert_eq!(workbench.receipt_count(), 0);
     assert!(workbench.snapshot().runs.is_empty());
     assert!(workbench.snapshot().gateway.is_none());
     click_label(&mut workbench, &context, "关闭设置");
-    assert!(!rendered(&mut workbench, &context).contains("Worker 配置机"));
+    assert!(!rendered(&mut workbench, &context).contains("连接 Linux Worker"));
     click_label(&mut workbench, &context, "连接设置");
-    assert!(rendered(&mut workbench, &context).contains("Worker 配置机"));
+    assert!(rendered(&mut workbench, &context).contains("连接 Linux Worker"));
+    assert!(rendered(&mut workbench, &context).contains("模型服务地址"), "reopening starts on the model page again");
     click_label(&mut workbench, &context, "关闭设置");
-    assert!(!rendered(&mut workbench, &context).contains("Worker 配置机"));
+    assert!(!rendered(&mut workbench, &context).contains("连接 Linux Worker"));
     assert_eq!(workbench.pending_count(), 0);
     assert_eq!(workbench.receipt_count(), 0);
     assert!(workbench.snapshot().gateway.is_none());
@@ -126,17 +145,21 @@ fn appending_a_worker_adds_the_next_role_and_persists_all_configured_roles() {
     open_settings(&mut workbench, &context);
     // A fresh workbench starts with exactly one (split) worker slot.
     assert_eq!(workbench.configured_workers_for_test().len(), 1, "fresh settings must offer one configurable role");
+    // Adding a role belongs to the review page, which owns the worker list.
+    go_to_summary(&mut workbench, &context);
     assert!(rendered(&mut workbench, &context).contains("＋ 添加 Worker"), "add control missing");
     // The add button appends the next role in pipeline order, and the modal must
     // stay open across the click (an added worker must not dismiss the form).
     click_label(&mut workbench, &context, "＋ 添加 Worker");
     let after_add = rendered(&mut workbench, &context);
     assert!(after_add.contains("Worker 配置机"), "adding a worker must not close the settings modal: {after_add}");
+    assert!(after_add.contains("Worker 配置机：开发"), "adding a worker must open the new worker's own page: {after_add}");
     let roles: Vec<_> = workbench.configured_workers_for_test().into_iter().map(|(role, ..)| role).collect();
     assert_eq!(roles, vec![WorkerRole::Split, WorkerRole::Develop], "add must append the next pipeline role");
     // With every role present the add affordance has nothing left to offer.
     workbench.set_configured_workers_for_test(["192.0.2.10", "192.0.2.11", "192.0.2.12", "192.0.2.13"], "synthetic-pass");
     assert!(workbench.addable_roles_for_test().is_empty(), "all four roles configured must close the add affordance");
+    go_to_summary(&mut workbench, &context);
     let text = rendered(&mut workbench, &context);
     assert!(!text.contains("下一个可添加角色"), "all roles configured must close the add affordance: {text}");
 }
@@ -154,6 +177,24 @@ fn settings_disclose_that_only_the_first_worker_is_connected() {
 }
 
 #[test]
+fn removing_the_last_worker_page_lands_on_the_review_page() {
+    let context = egui::Context::default();
+    let mut workbench = app(&context);
+    open_settings(&mut workbench, &context);
+    click_label(&mut workbench, &context, "下一步");
+    assert!(rendered(&mut workbench, &context).contains("Worker 配置机：拆分"));
+    click_label(&mut workbench, &context, "移除这台 Worker");
+    assert_eq!(workbench.configured_workers_for_test().len(), 0);
+    let text = rendered(&mut workbench, &context);
+    // The page the user was on no longer exists; the wizard must show a real
+    // page instead of panicking or rendering an empty body.
+    assert!(text.contains("确认与保存"), "removing the last worker must land on the review page: {text}");
+    assert!(text.contains("第 2 / 2 页"), "the page count must shrink with the worker list: {text}");
+    assert!(!text.contains("Worker 配置机 1/"), "a removed worker must not still be listed: {text}");
+    assert_eq!(workbench.pending_count(), 0);
+}
+
+#[test]
 fn four_configured_roles_round_trip_through_plaintext_save_and_restart() {
     let root = tempfile::tempdir().unwrap();
     let make = |context: &egui::Context| desktop::Workbench::new(ServiceOptions {
@@ -163,7 +204,12 @@ fn four_configured_roles_round_trip_through_plaintext_save_and_restart() {
     let mut first = make(&context);
     open_settings(&mut first, &context);
     // Build all four role slots, then fill each through the real pointer path.
-    for _ in 0..3 { click_label(&mut first, &context, "＋ 添加 Worker"); }
+    // Each add lands on the new worker's page, so return to the review page
+    // before adding the next one, exactly as a user would.
+    for _ in 0..3 {
+        go_to_summary(&mut first, &context);
+        click_label(&mut first, &context, "＋ 添加 Worker");
+    }
     let hosts = ["192.0.2.10", "192.0.2.11", "192.0.2.12", "192.0.2.13"];
     // Model fields first (they also seed a single worker), then replace the
     // whole worker list with all four roles.
@@ -235,12 +281,24 @@ fn save_settings_is_local_only_and_restart_restores_plaintext_credentials() {
     assert!(workbench.onboarding_secrets_empty_for_test(), "closing must clear in-memory secrets");
     open_settings(&mut workbench, &context);
     let restored = rendered(&mut workbench, &context);
-    assert!(restored.contains("192.0.2.10"));
     assert!(restored.contains("https://model.example"));
     // Plaintext persistence restores the API key with the rest of the config.
     assert!(!workbench.onboarding_secrets_empty_for_test(), "plaintext config must restore the API key");
-    assert!(!restored.contains("synthetic-token"), "API key must stay masked on screen");
-    assert!(!restored.contains("synthetic-password"));
+    assert!(restored.contains("synthetic-token"), "API key is entered and shown in plaintext, like the host: {restored}");
+    go_to_summary(&mut workbench, &context);
+    let reviewed = rendered(&mut workbench, &context);
+    assert!(reviewed.contains("192.0.2.10"), "restored worker host must appear on its review line: {reviewed}");
+    assert!(!reviewed.contains("synthetic-password"), "the summary page lists host and user only");
+}
+
+#[test]
+fn worker_password_is_shown_in_plaintext_on_its_page() {
+    let context = egui::Context::default();
+    let mut workbench = app(&context);
+    valid_onboarding_fields(&mut workbench);
+    open_settings(&mut workbench, &context);
+    click_label(&mut workbench, &context, "下一步");
+    assert!(rendered(&mut workbench, &context).contains("synthetic-password"), "password is entered and shown in plaintext, like the IP");
 }
 
 #[test]
@@ -289,10 +347,13 @@ fn new_workbench_restores_saved_settings_without_claiming_connection() {
     let main = rendered(&mut second, &second_ctx);
     assert!(second.snapshot().gateway.is_none());
     assert!(!main.contains("Worker 已连接，可提交项目"));
-    assert!(!main.contains("Worker 配置机"));
+    assert!(!main.contains("连接 Linux Worker"), "the settings wizard must stay closed until opened");
     open_settings(&mut second, &second_ctx);
     let restored = rendered(&mut second, &second_ctx);
-    assert!(restored.contains("192.0.2.10") && restored.contains("test-model"));
+    assert!(restored.contains("test-model") && restored.contains("https://model.example"));
+    // The worker's own page holds its host; the review page lists it again.
+    go_to_summary(&mut second, &second_ctx);
+    assert!(rendered(&mut second, &second_ctx).contains("192.0.2.10"));
     // The plaintext config restores the client-side password too, but nothing
     // has been prepared: no Worker is connected just because config exists.
     assert!(second.snapshot().gateway.is_none());
@@ -512,7 +573,6 @@ fn missing_root_password_submit_shows_actionable_copy_without_starting_provision
     click_label(&mut workbench, &context, "自动准备并连接 Worker");
     let text = rendered(&mut workbench, &context);
     assert!(text.contains("请填写 Worker 密码；保存在本机明文配置文件，不写入回执或日志"), "missing root password copy not rendered: {text}");
-    assert!(!text.contains("synthetic-token"), "API key leaked into rendered text: {text}");
     assert_eq!(workbench.pending_count(), 0, "invalid input must not start provisioning");
 }
 
@@ -533,7 +593,6 @@ fn missing_api_key_submit_shows_actionable_copy_without_starting_provision() {
     click_label(&mut workbench, &context, "自动准备并连接 Worker");
     let text = rendered(&mut workbench, &context);
     assert!(text.contains("请填写 API key；保存在本机明文配置文件，不写入日志或回执"), "missing API key copy not rendered: {text}");
-    assert!(!text.contains("synthetic-password"), "root password leaked into rendered text: {text}");
     assert_eq!(workbench.pending_count(), 0, "invalid input must not start provisioning");
 }
 
@@ -554,8 +613,6 @@ fn missing_default_model_submit_shows_actionable_copy_without_starting_provision
     click_label(&mut workbench, &context, "自动准备并连接 Worker");
     let text = rendered(&mut workbench, &context);
     assert!(text.contains("请填写默认模型，例如 gpt-6.1-sol"), "missing default model copy not rendered: {text}");
-    assert!(!text.contains("synthetic-password"), "root password leaked into rendered text: {text}");
-    assert!(!text.contains("synthetic-token"), "API key leaked into rendered text: {text}");
     assert_eq!(workbench.pending_count(), 0, "invalid input must not start provisioning");
 }
 
@@ -639,9 +696,9 @@ fn expired_session_credentials_are_not_submit_ready() {
     assert_eq!(desktop::provisioning_status_copy(&workbench.snapshot(), &desktop::pending::Pending::default(), None, None), "会话凭据已超时，需要重新准备 Worker");
     assert!(text.contains("会话凭据已超时，需要重新准备 Worker"), "expired credentials must be visible: {text}");
     assert!(text.contains("连接设置"), "expired credentials must offer explicit reauthentication: {text}");
-    assert!(!text.contains("Worker 配置机"), "expired session must not automatically cover the workflow");
+    assert!(!text.contains("连接 Linux Worker"), "expired session must not automatically cover the workflow");
     open_settings(&mut workbench, &context);
-    assert!(rendered(&mut workbench, &context).contains("Worker 配置机"));
+    assert!(rendered(&mut workbench, &context).contains("连接 Linux Worker"));
     assert!(!text.contains("Worker 已连接，可提交项目"), "expired credentials must not look submit-ready: {text}");
 }
 
@@ -710,7 +767,7 @@ fn rendered_onboarding_cards_cover_pending_failure_waiting_and_connected() {
     dismiss_first_launch_settings(&mut workbench, &context);
     let connected_text = rendered(&mut workbench, &context);
     assert!(connected_text.contains("Worker 已连接，可提交项目"), "connected card missing: {connected_text}");
-    assert!(!connected_text.contains("Worker 配置机"), "connected card must hide onboarding form: {connected_text}");
+    assert!(!connected_text.contains("连接 Linux Worker"), "connected card must hide onboarding form: {connected_text}");
 }
 
 #[test]
@@ -721,14 +778,14 @@ fn explicit_reprepare_reopens_form_without_submitting_a_second_request() {
     dismiss_first_launch_settings(&mut workbench, &context);
     let connected_text = rendered(&mut workbench, &context);
     assert!(connected_text.contains("重新准备 Worker"), "reprepare action missing: {connected_text}");
-    assert!(!connected_text.contains("Worker 配置机"), "connected form must stay hidden: {connected_text}");
+    assert!(!connected_text.contains("连接 Linux Worker"), "connected form must stay hidden: {connected_text}");
     assert_eq!(workbench.pending_count(), 0);
 
     click_label(&mut workbench, &context, "重新准备 Worker");
     let reopened_text = rendered(&mut workbench, &context);
     assert!(workbench.onboarding_form_open_for_test());
     assert!(workbench.onboarding_reprepare_visible_for_test(&snapshot(Some(GatewayView { worker_id: "worker-a".into(), host: "192.0.2.1".into(), remote_verified: false, preflight_passed: true, credentials_available: true, used_slots: 0, artifact_sha256: "a".repeat(64) }))));
-    assert!(reopened_text.contains("Worker 配置机"), "reprepare must expose the form: {reopened_text}");
+    assert!(reopened_text.contains("连接 Linux Worker"), "reprepare must expose the form: {reopened_text}");
     assert!(reopened_text.contains("重新准备 Worker"), "reprepare control must remain available: {reopened_text}");
     assert_eq!(workbench.pending_count(), 0, "reprepare must not submit provisioning automatically");
 }
@@ -877,9 +934,6 @@ fn initial_onboarding_form_shows_safe_section_and_field_hints() {
 
     for hint in [
         "模型配置",
-        "Worker 配置机",
-        "例如 192.168.1.20",
-        "通常为 root",
         "明文保存在本机配置文件",
         "例如 https://boapi.uno:18317；必须是 HTTPS origin",
         "例如 gpt-6.1-sol",
@@ -891,6 +945,12 @@ fn initial_onboarding_form_shows_safe_section_and_field_hints() {
     assert!(!text.contains("synthetic-token"));
     for hidden in ["Worker ID", "Gateway path", "状态目录：", "sum-v1", "内部 JSON"] {
         assert!(!text.contains(hidden), "novice onboarding exposed internal text {hidden:?}: {text}");
+    }
+    // The worker page keeps its own hints; they are not mixed into the model page.
+    click_label(&mut workbench, &context, "下一步");
+    let worker_text = rendered(&mut workbench, &context);
+    for hint in ["Worker 配置机", "例如 192.168.1.20", "通常为 root"] {
+        assert!(worker_text.contains(hint), "worker hint missing: {hint}; rendered: {worker_text}");
     }
 }
 
@@ -941,6 +1001,9 @@ fn project_run(project_id: &str, status: &str, detail: serde_json::Value) -> Run
         can_report: false,
         can_retry: false,
         can_cancel: true,
+        can_query: false,
+        can_takeover: false,
+        can_abandon: false,
         disabled_reason: None,
     }
 }

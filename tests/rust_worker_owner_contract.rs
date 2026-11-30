@@ -455,8 +455,10 @@ fn prefix_count_truncation_and_hex_mutations_are_rejected() {
 // Detects loss of binary bytes, per-stream cap errors, or hashing a decoded text conversion.
 #[test]
 fn binary_stream_boundaries_and_claim_limit_are_explicit() {
-    for total in [0_u64, 4095, 4096, 4097, 4098, u64::MAX] {
-        let prefix: Vec<u8> = (0..total.min(4096)).map(|i| (i % 256) as u8).collect();
+    // The per-stream capture cap was raised 4096 -> 16384 (T9) so a full
+    // successful project report survives; the prefix is min(total, 16384).
+    for total in [0_u64, 4095, 4096, 4097, 16_383, 16_384, 16_385, u64::MAX] {
+        let prefix: Vec<u8> = (0..total.min(16_384)).map(|i| (i % 256) as u8).collect();
         let mut bundle = fixture();
         for stream in ["stdout", "stderr"] { set_stream(&mut bundle, stream, &prefix, total); }
         let record = validate_bundle(&bytes(&bundle), Some(&expected())).unwrap();
@@ -465,10 +467,10 @@ fn binary_stream_boundaries_and_claim_limit_are_explicit() {
         assert!(canonical(&bundle["record"]).unwrap().len() <= 16384);
     }
     for stream in ["stdout", "stderr"] {
-        let mut bundle = fixture(); set_stream(&mut bundle, stream, &vec![0xff; 4097], 4097);
+        let mut bundle = fixture(); set_stream(&mut bundle, stream, &vec![0xff; 16_385], 16_385);
         assert!(!accepted(&bundle, &expected()));
     }
-    // Coherent 4097 -> 4098 changes are intentionally accepted: no external count oracle exists.
+    // Coherent 16385 -> 16386 changes are intentionally accepted: no external count oracle exists.
 }
 
 // Detects accepting incomplete readers or live/failed cleanup from rehashed metadata.
@@ -569,6 +571,23 @@ fn canonical_record_size_is_bounded_separately_from_prefixes() {
     assert!(canonical(&bundle["record"]).unwrap().len() > 16384);
     let error = validate_bundle(&bytes(&bundle), Some(&expected())).unwrap_err();
     assert!(error.to_string().contains("record exceeds 16384 canonical bytes"));
+}
+
+// The controller admits exactly what the worker builds. A maximal legitimate
+// run (16 KiB retained on both streams, hex-encoded) must fit MAX_BUNDLE_BYTES;
+// the flat 36864 the controller used to enforce was smaller than this and
+// rejected evidence the worker had already produced.
+#[test]
+fn maximal_both_stream_bundle_fits_the_shared_bound_and_exceeds_the_old_cap() {
+    let mut bundle = fixture();
+    let prefix: Vec<u8> = (0..16_384).map(|i| (i % 256) as u8).collect();
+    for stream in ["stdout", "stderr"] { set_stream(&mut bundle, stream, &prefix, 16_384); }
+    let size = bytes(&bundle).len();
+    assert!(accepted(&bundle, &expected()), "a maximal both-stream bundle must validate");
+    assert!(size <= agentranch::core::worker_owner::MAX_BUNDLE_BYTES, "must fit the shared bundle bound: {size} <= {}", agentranch::core::worker_owner::MAX_BUNDLE_BYTES);
+    assert!(size > 36_864, "and it is larger than the stale flat cap that rejected it: {size}");
+    assert!(validate_bundle(&bytes(&bundle), Some(&expected())).is_ok());
+    assert_eq!(agentranch::core::worker_owner::MAX_BUNDLE_BYTES, agentranch::core::worker_owner::MAX_RECORD_BYTES + agentranch::core::worker_owner::MAX_PREFIX_BYTES * 4 + 512);
 }
 
 // Detects hashing incoming whitespace/key order instead of typed canonical record data.
