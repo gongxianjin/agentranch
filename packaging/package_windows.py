@@ -554,8 +554,10 @@ def main():
             f'agentranch {version} - Windows x86_64 GNU\n'
             'Two entrypoints: double-click agentranch.exe (GUI client); or run\n'
             '  agentranchd.exe --state-dir DIR --real   (isolated backend; writes DIR/api-endpoint.json)\n'
-            'The GUI attaches to a running daemon via --api URL or the state dir endpoint; otherwise it runs in-process.\n'
-            'Keep aw-cli.exe beside both; aw-cli.exe --api URL drives a running daemon from the console.\n'
+            'For the GUI to discover that daemon, give BOTH the same state dir:\n'
+            '  agentranch.exe --real --state-dir DIR      (or pass --api http://127.0.0.1:PORT directly)\n'
+            'Without --api and with no api-endpoint.json in its state dir, the GUI runs the engine in-process.\n'
+            'Keep aw-cli.exe beside both; aw-cli.exe --api URL|STATE-DIR drives a running daemon from the console.\n'
             'Local experience is a Rust controlled fixture, NOT real AO/Reason/model execution.\n'
             + ('Bundled Python runtime is included at runtime/python/ with hash-bound ABI/version/license inventory; use runtime/python/python.exe for the explicitly configured Paramiko gateway.\n'
                + f"Python runtime version: {python_runtime['python_version']}; Paramiko version: {python_runtime['paramiko_version']}; ABI: {python_runtime['abi']}.\n"
