@@ -96,3 +96,18 @@ fn http_backend_discovers_snapshot_and_round_trips_a_command() {
     let snapshot = again.snapshot();
     assert!(snapshot.projects.iter().any(|p| p.id == project_id), "snapshot lists the created project");
 }
+
+#[test]
+fn a_policy_rejected_command_is_busy_not_stopped() {
+    // Real mode refuses `dispatch` without a readiness probe (403 command_disabled).
+    // The HTTP backend must surface that as "not accepted" (Busy), not "backend
+    // stopped" (Stopped), so the GUI does not tell the user to reopen the app.
+    use agentranch::core::service::SubmitError;
+    let root = daemon_temp::temp_root();
+    let state_dir = root.path().join("state");
+    let _child = spawn_daemon(&state_dir);
+    wait_endpoint(&state_dir);
+    let backend = HttpBackend::discover(&state_dir).expect("discover running daemon");
+    let error = backend.try_submit(UiCommand::Dispatch { template: "sum-v1".into() }).expect_err("dispatch is disabled in real mode");
+    assert_eq!(error, SubmitError::Busy, "a refused command must read as Busy, not Stopped");
+}

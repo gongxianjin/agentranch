@@ -338,9 +338,14 @@ impl Backend for HttpBackend {
         };
         let status = reply.status();
         if status.as_u16() == 503 {
+            // 503 is the daemon's `unavailable` (ingress closed / core stopped):
+            // the backend really is stopping.
             return Err(SubmitError::Stopped);
         }
-        if status.as_u16() == 409 {
+        if status.as_u16() == 409 || status.as_u16() == 403 || status.as_u16() == 422 {
+            // The daemon understood the command and refused it (busy, disabled by
+            // policy, or malformed). That is "not accepted", not "backend stopped";
+            // mapping it to Stopped would tell the user to reopen the workbench.
             return Err(SubmitError::Busy);
         }
         if !status.is_success() {
