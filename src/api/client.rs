@@ -375,4 +375,10 @@ impl Backend for HttpBackend {
     fn disconnect(&self) {
         self.shared.stopped.store(true, Ordering::Release);
     }
+
+    fn waits_for_stop_on_close(&self) -> bool {
+        // The daemon is a separate process; closing this GUI client must not (and
+        // cannot) stop it, so the close flow must not wait for a stopped snapshot.
+        false
+    }
 }

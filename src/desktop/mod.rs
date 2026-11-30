@@ -161,6 +161,9 @@ pub fn provisioning_status_copy(snapshot: &AppSnapshot, pending: &pending::Pendi
 
 pub struct Workbench {
     service: Box<dyn Backend>,
+    /// Whether the close flow waits for a stopped snapshot (in-process) or may
+    /// close immediately (HTTP client whose daemon outlives the window).
+    wait_for_stop_on_close: bool,
     pending: pending::Pending,
     receipts: VecDeque<Receipt>,
     selected: Option<String>,
@@ -306,8 +309,16 @@ impl Workbench {
         Self::from_backend(Box::new(service), ctx, state_dir)
     }
 
+    /// Test seam: build a workbench around an arbitrary `Backend` (e.g. a stub
+    /// whose `waits_for_stop_on_close` is false, modelling the HTTP client).
+    #[cfg(test)]
+    pub fn from_backend_for_test(service: Box<dyn Backend>, ctx: &egui::Context, state_dir: String) -> Self {
+        Self::from_backend(service, ctx, state_dir)
+    }
+
     fn from_backend(mut service: Box<dyn Backend>, ctx: &egui::Context, state_dir: String) -> Self {
         let template = if service.snapshot().mode == Mode::Local { "sum-native-v1" } else { "sum-v1" }.into();
+        let wait_for_stop_on_close = service.waits_for_stop_on_close();
         let mut visuals = egui::Visuals::light();
         visuals.override_text_color = Some(egui::Color32::from_rgb(34, 50, 71));
         visuals.panel_fill = egui::Color32::from_rgb(245, 247, 250);
@@ -324,7 +335,7 @@ impl Workbench {
         #[cfg(test)]
         let settings_store = worker_settings::SettingsStore::with_vault(std::path::Path::new(&state_dir), Box::new(settings_vault::TestVault));
         let connection_settings_store = connection_settings::ConnectionSettingsStore::new(std::path::Path::new(&state_dir));
-        let mut app = Self { service, pending: Default::default(), receipts: VecDeque::new(), selected: None, template, onboarding_model_base_url: String::new(), onboarding_model_token: String::new(), onboarding_model: String::new(), configured_workers: Vec::new(), connection_settings_store, gateway_worker: String::new(), onboarding_form_open: false, settings_step: settings_wizard::Wizard::new(), onboarding_input_error: None, onboarding_failure: None, onboarding_reprepare_requested: false, settings_store, settings_notice: None, token_origin: String::new(), state_dir, notice: None, confirm_close: false, closing: false, close_requested: false, close_reason: None, projects: Default::default(), skills: Default::default(), diagnostics: false, project_diagnostics: false, abandon_reason: String::new(), abandon_force: false, abandon_for: None, #[cfg(test)] snapshot_override: None };
+        let mut app = Self { service, wait_for_stop_on_close, pending: Default::default(), receipts: VecDeque::new(), selected: None, template, onboarding_model_base_url: String::new(), onboarding_model_token: String::new(), onboarding_model: String::new(), configured_workers: Vec::new(), connection_settings_store, gateway_worker: String::new(), onboarding_form_open: false, settings_step: settings_wizard::Wizard::new(), onboarding_input_error: None, onboarding_failure: None, onboarding_reprepare_requested: false, settings_store, settings_notice: None, token_origin: String::new(), state_dir, notice: None, confirm_close: false, closing: false, close_requested: false, close_reason: None, projects: Default::default(), skills: Default::default(), diagnostics: false, project_diagnostics: false, abandon_reason: String::new(), abandon_force: false, abandon_for: None, #[cfg(test)] snapshot_override: None };
         app.restore_connection_settings();
         // At least one worker must always be configurable; a role's fields are
         // only ever added here, never inferred from a previous single-worker form.
@@ -613,7 +624,15 @@ impl Workbench {
             }
         }
         if self.closing {
-            if !snapshot.running && self.pending_count() == 0 {
+            // An HTTP client does not own the daemon, so its snapshot stays
+            // `running`; waiting for a stopped snapshot would hang the window.
+            // It may close as soon as its own pending receipts are drained.
+            let ready_to_close = if self.wait_for_stop_on_close {
+                !snapshot.running && self.pending_count() == 0
+            } else {
+                self.pending_count() == 0
+            };
+            if ready_to_close {
                 if !self.close_requested {
                     self.record_exit(exit_status::ExitState::Closed, self.close_reason, snapshot.unfinished);
                     self.close_requested = true;

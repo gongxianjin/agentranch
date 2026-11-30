@@ -13,6 +13,12 @@ pub trait Backend: Send {
     /// its stopped snapshot; `disconnect` remains the only blocking cleanup.
     fn request_stop(&self) {}
     fn disconnect(&self);
+    /// Whether the UI close flow must wait for the backend to publish a stopped
+    /// snapshot before the window may close. The in-process engine owns the core
+    /// and stops it, so the UI waits (default `true`). An HTTP client does not
+    /// own the daemon (design §8: closing the GUI must not stop it), so it must
+    /// close immediately rather than block on a stop that will never come.
+    fn waits_for_stop_on_close(&self) -> bool { true }
 }
 
 impl Backend for ServiceHandle {

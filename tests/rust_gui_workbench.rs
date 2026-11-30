@@ -606,3 +606,50 @@ fn agentranch_backend_inproc_forces_inproc_even_with_a_stale_endpoint_file() {
     ).unwrap();
     assert_eq!(app.snapshot().mode, Mode::Real);
 }
+
+// ---------------------------------------------------------------------------
+// M2: an HTTP client must NOT hang the close flow on a stopped snapshot.
+// ---------------------------------------------------------------------------
+
+use agentranch::api::backend::Backend;
+use agentranch::core::service::{AppSnapshot, CommandResult, LiveOutputEvent, SubmitError};
+use std::sync::Arc;
+
+/// A Backend that models the HTTP client: its snapshot stays `running` (the
+/// daemon outlives the window) and it does not wait for a stop on close.
+struct HttpLikeBackend { snapshot: Arc<AppSnapshot> }
+impl Backend for HttpLikeBackend {
+    fn try_submit(&self, _command: UiCommand) -> Result<u64, SubmitError> { Ok(1) }
+    fn drain_updates(&mut self) -> (Vec<LiveOutputEvent>, Vec<CommandResult>) { (Vec::new(), Vec::new()) }
+    fn snapshot(&mut self) -> Arc<AppSnapshot> { self.snapshot.clone() }
+    fn disconnect(&self) {}
+    fn waits_for_stop_on_close(&self) -> bool { false }
+}
+
+fn running_snapshot() -> AppSnapshot {
+    serde_json::from_value(serde_json::json!({
+        "mode": "real", "role": "client", "readiness": "ready", "actor": null,
+        "observed_at": 1, "running": true, "dependencies": [], "runs": [], "nodes": [],
+        "approvals": [], "errors": [], "unfinished": 0, "projects": [],
+        "gateway": null, "provision_ledger": null
+    })).unwrap()
+}
+
+#[test]
+fn http_backed_client_closes_immediately_without_waiting_for_a_stopped_daemon() {
+    // The daemon keeps running, so snapshot.running stays true forever. A client
+    // whose backend reports waits_for_stop_on_close=false must still emit Close
+    // promptly instead of hanging on "正在关闭工作台".
+    let t = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    let backend = HttpLikeBackend { snapshot: Arc::new(running_snapshot()) };
+    let mut app = desktop::Workbench::from_backend_for_test(Box::new(backend), &ctx, t.path().display().to_string());
+
+    let first = close_frame(&mut app, &ctx);
+    assert!(root_commands(&first).contains(&egui::ViewportCommand::CancelClose), "the frame that observes Close cancels it");
+    // Because the client does not wait for a stopped daemon, it emits Close in
+    // the same frame it begins closing, even though snapshot.running stays true.
+    assert!(root_commands(&first).contains(&egui::ViewportCommand::Close),
+        "HTTP client must close immediately without waiting for a stopped snapshot");
+    assert!(app.snapshot().running, "the daemon is still running; the client did not wait for it");
+}
