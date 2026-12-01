@@ -1320,6 +1320,194 @@ def test_aw_cli_api_send_refuses_secret_bearing_inline_args(daemon):
     assert "stdin" in completed.stderr.decode("utf-8", "replace").lower()
 
 
+class _FakeDaemonState:
+    """Shared state for the in-process fake daemon below: a monotonic event ring,
+    the current head, and the receipt the CLI should observe."""
+
+    def __init__(self):
+        import threading
+        self.lock = threading.Lock()
+        self.ring: list[tuple[int, str]] = []  # (seq, raw SSE frame)
+        self.head = 0
+        self.instance = "00000000-0000-4000-8000-0000000000aa"
+        # When True, the receipt is published BEFORE the client can open its
+        # stream — the exact window a cursor-less subscribe would miss.
+        self.publish_before_subscribe = False
+        self.receipt_delay = 0.0
+
+
+def _fake_daemon(state: _FakeDaemonState):
+    """A tiny HTTP/SSE server modelling the daemon contract the CLI depends on:
+    GET /v1/snapshot (instance + seq headers), GET /v1/events (checkpoint when
+    cursor-less, replay of seq>after otherwise), POST /v1/commands (202, then the
+    receipt at the requested delay). It is not the product daemon and never
+    executes anything; it exists only to pin the CLI's subscribe ordering and
+    its no-wall-clock wait deterministically."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    def frame_bytes(seq, event, data):
+        payload = json.dumps(data, ensure_ascii=True)
+        return f"id: {state.instance}:{seq}\nevent: {event}\ndata: {payload}\n\n".encode()
+
+    def publish(event, data):
+        with state.lock:
+            state.head += 1
+            raw = frame_bytes(state.head, event, data)
+            state.ring.append((state.head, raw))
+            return state.head
+
+    def publish_receipt(request_id):
+        publish("command_result", {"request_id": request_id, "result": {"id": "fake-project"}})
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            if self.path.startswith("/v1/snapshot"):
+                body = json.dumps({"mode": "real", "projects": []}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("x-agentranch-instance", state.instance)
+                with state.lock:
+                    head = state.head
+                self.send_header("x-agentranch-seq", str(head))
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path.startswith("/v1/events"):
+                self._events()
+                return
+            self.send_error(404)
+
+        def _events(self):
+            from urllib.parse import parse_qs, urlparse
+            query = parse_qs(urlparse(self.path).query)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+
+            def chunk(payload: bytes):
+                self.wfile.write(b"%x\r\n" % len(payload) + payload + b"\r\n")
+                self.wfile.flush()
+
+            after = None
+            if "instance_id" in query and "after" in query:
+                after = int(query["after"][0])
+            try:
+                with state.lock:
+                    if after is None:
+                        # Cursor-less: only a checkpoint at head — never replay.
+                        raw = frame_bytes(state.head, "snapshot", {"mode": "real", "projects": []})
+                        initial = [raw]
+                    else:
+                        initial = [raw for seq, raw in state.ring if seq > after]
+                for raw in initial:
+                    chunk(raw)
+                # Then stream further frames the fake publishes later, with an
+                # idle heartbeat comment (like the real daemon's 15 s one) so the
+                # client's 30 s idle timeout never trips on a legitimately idle
+                # but live stream.
+                sent = state.head
+                import time as _t
+                deadline = _t.monotonic() + 120.0
+                last_beat = _t.monotonic()
+                while _t.monotonic() < deadline:
+                    with state.lock:
+                        fresh = [(seq, raw) for seq, raw in state.ring if seq > (after if after is not None else sent)]
+                        head = state.head
+                    for seq, raw in fresh:
+                        chunk(raw)
+                    if after is not None:
+                        after = max([after, *[seq for seq, _ in fresh]])
+                    else:
+                        sent = head
+                    if not fresh and _t.monotonic() - last_beat >= 5.0:
+                        chunk(b": keep-alive\n\n")
+                        last_beat = _t.monotonic()
+                    _t.sleep(0.02)
+                chunk(b"")
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            request_id = 1
+            if state.publish_before_subscribe:
+                # Publish the receipt before the 202 even returns: a client that
+                # subscribes only after this response and without a cursor can
+                # never see it.
+                publish_receipt(request_id)
+                body = json.dumps({"accepted": True, "instance_id": state.instance, "request_id": request_id}).encode()
+                self.send_response(202)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            body = json.dumps({"accepted": True, "instance_id": state.instance, "request_id": request_id}).encode()
+            self.send_response(202)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+            def later():
+                import time as _t
+                _t.sleep(state.receipt_delay)
+                publish_receipt(request_id)
+
+            threading.Thread(target=later, daemon=True).start()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def test_aw_cli_api_send_subscribes_before_submit_so_a_gap_receipt_is_not_missed():
+    """Regression: the receipt is published in the window between acceptance and
+    the CLI opening its stream. A cursor-less subscribe starts at a checkpoint
+    and would wait forever; subscribing from the pre-submit head replays it."""
+    state = _FakeDaemonState()
+    state.publish_before_subscribe = True
+    server = _fake_daemon(state)
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        completed = run_aw_cli_stdin(
+            json.dumps({"name": "gap"}), "--api", url, "send", "project_create", "-")
+        assert completed.returncode == 0, completed.stderr.decode("utf-8", "replace")
+        result = json.loads(completed.stdout)
+        assert result["result"]["id"] == "fake-project"
+    finally:
+        server.shutdown()
+
+
+def test_aw_cli_api_send_is_not_capped_by_a_wall_clock():
+    """Regression: an accepted command may legitimately run past 60 s
+    (provision_worker 120 s, project submit ~300 s). The CLI must keep waiting
+    on the live (heartbeating) stream, not abort on a wall-clock deadline."""
+    state = _FakeDaemonState()
+    state.receipt_delay = 65.0  # longer than the old fixed 60 s deadline
+    server = _fake_daemon(state)
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        started = time.monotonic()
+        completed = run_aw_cli_stdin(
+            json.dumps({"name": "slow"}), "--api", url, "send", "project_create", "-")
+        elapsed = time.monotonic() - started
+        assert completed.returncode == 0, completed.stderr.decode("utf-8", "replace")
+        assert elapsed >= 60.0, f"the wait ended early at {elapsed:.1f}s"
+        assert json.loads(completed.stdout)["result"]["id"] == "fake-project"
+    finally:
+        server.shutdown()
+
+
 def test_project_workflow_commands_reach_the_core_over_http(daemon):
     """M2: a GUI switched to HTTP can run the project workflow. The commands are
     accepted by policy and reach the core; without a configured host a split

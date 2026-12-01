@@ -134,6 +134,13 @@ fn api_client(args:&[String])->Result<()> {
                 }
             };
             let body=serde_json::to_vec(&json!({"kind":kind,"args":args_json}))?;
+            // Subscribe from the current published head BEFORE submitting. A
+            // cursor-less stream only answers a checkpoint, so if the receipt
+            // were published in the window between acceptance and opening the
+            // stream it would be silently missed; a replay cursor (`after=head`)
+            // makes every later receipt — including one in that gap — arrive.
+            let (instance,head)=api_cursor(&client,&base)?;
+            let reader=api_open_events(&client,&base,&instance,head)?;
             let reply=client.post(format!("{base}/v1/commands"))
                 .header("content-type","application/json").body(body).send().context("POST /v1/commands")?;
             let status=reply.status();
@@ -141,9 +148,9 @@ fn api_client(args:&[String])->Result<()> {
             anyhow::ensure!(status.is_success(),"command rejected ({status}): {text}");
             let accepted:serde_json::Value=serde_json::from_str(&text).context("accepted body")?;
             let request_id=accepted.get("request_id").and_then(|v|v.as_u64()).context("accepted reply missing request_id")?;
-            let instance=accepted.get("instance_id").and_then(|v|v.as_str()).unwrap_or("");
-            // Read the SSE stream until the command_result for request_id arrives.
-            let result=api_wait_command_result(&client,&base,instance,request_id)?;
+            // Read the already-open stream until the command_result for
+            // request_id arrives.
+            let result=api_wait_command_result(reader,request_id)?;
             println!("{}",serde_json::to_string(&result)?);
             Ok(())
         }
@@ -167,21 +174,44 @@ fn resolve_api_base(target:&str)->Result<String> {
     Ok(url.trim_end_matches('/').to_owned())
 }
 
-/// Stream `/v1/events` (SSE) until a `command_result` whose `data.request_id`
-/// equals `request_id` arrives; return that `data`. Bounded by a deadline and a
-/// line cap so a missing result fails instead of hanging.
-fn api_wait_command_result(client:&reqwest::blocking::Client,base:&str,instance:&str,request_id:u64)->Result<serde_json::Value> {
-    use std::io::{BufRead,BufReader};
-    let mut request=client.get(format!("{base}/v1/events"));
-    if !instance.is_empty() { request=request.header("x-agentranch-instance",instance); }
-    let response=request.send().context("GET /v1/events")?.error_for_status().context("/v1/events status")?;
-    let reader=BufReader::new(response);
-    let deadline=std::time::Instant::now()+std::time::Duration::from_secs(60);
+/// Read the published instance id and head sequence from `GET /v1/snapshot`.
+/// The subscription cursor is taken from here so a receipt published between
+/// this read and the `POST /v1/commands` is still replayed (its seq > head).
+fn api_cursor(client:&reqwest::blocking::Client,base:&str)->Result<(String,u64)> {
+    let reply=client.get(format!("{base}/v1/snapshot")).send().context("GET /v1/snapshot")?
+        .error_for_status().context("/v1/snapshot status")?;
+    let header=|name:&str|reply.headers().get(name).and_then(|v|v.to_str().ok()).map(str::to_owned);
+    let instance=header("x-agentranch-instance").filter(|v|!v.is_empty()).context("/v1/snapshot missing instance id")?;
+    let head=header("x-agentranch-seq").and_then(|v|v.parse::<u64>().ok()).context("/v1/snapshot missing sequence head")?;
+    Ok((instance,head))
+}
+
+/// Open `GET /v1/events` at `after=head` and return the line reader. The
+/// subscription is established before the command is submitted, so no receipt
+/// can fall into the gap between acceptance and streaming.
+fn api_open_events(client:&reqwest::blocking::Client,base:&str,instance:&str,head:u64)->Result<std::io::BufReader<reqwest::blocking::Response>> {
+    let response=client.get(format!("{base}/v1/events?instance_id={instance}&after={head}"))
+        .header("accept","text/event-stream").send().context("GET /v1/events")?
+        .error_for_status().context("/v1/events status")?;
+    Ok(std::io::BufReader::new(response))
+}
+
+/// Read the open `/v1/events` (SSE) stream until a `command_result` whose
+/// `data.request_id` equals `request_id` arrives; return that `data`.
+///
+/// There is deliberately no wall-clock deadline. Acceptance is not completion,
+/// and an accepted command may legitimately run long (provision_worker carries a
+/// 120 s helper budget, project submit ~300 s), so a wall clock would report a
+/// failure for work that is still progressing. The bound is instead idle: the
+/// shared client's 30 s idle timeout is reset by the daemon's 15 s heartbeat, so
+/// a live stream never trips it while a dead one errors within 30 s; a line cap
+/// turns a pathological flood into a failure.
+fn api_wait_command_result(reader:std::io::BufReader<reqwest::blocking::Response>,request_id:u64)->Result<serde_json::Value> {
+    use std::io::BufRead;
     let mut event_name=String::new();
     let mut lines=0usize;
     for line in reader.lines() {
-        anyhow::ensure!(std::time::Instant::now()<deadline,"command_result not received before deadline");
-        lines+=1; anyhow::ensure!(lines<=100_000,"event stream exceeded line cap");
+        lines+=1; anyhow::ensure!(lines<=1_000_000,"event stream exceeded line cap");
         let line=line.context("read sse line")?;
         if let Some(rest)=line.strip_prefix("event:") { event_name=rest.trim().to_owned(); continue; }
         if let Some(rest)=line.strip_prefix("data:") {
