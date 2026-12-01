@@ -560,6 +560,7 @@ impl Workbench {
             }
             Err(SubmitError::Busy) => self.notice = Some("后台忙：此操作尚未接受，请稍后再试。".into()),
             Err(SubmitError::Stopped) => self.notice = Some("后台已停止：此操作未执行。重新打开工作台。".into()),
+            Err(SubmitError::AcceptanceUnknown) => self.notice = Some("无法确认此操作是否被受理：不要自动重试，请先刷新并核对实际状态。".into()),
         }
     }
     pub fn pending_count(&self) -> usize { self.pending.len() }

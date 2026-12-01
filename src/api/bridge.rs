@@ -406,6 +406,16 @@ impl ServiceBridge {
                 self.mark_stopped();
                 let _ = reply.send(Err(BridgeSubmitError::Stopped));
             }
+            Err(SubmitError::AcceptanceUnknown) => {
+                // The core never returns this today; an HTTP-backed backend can.
+                // Acceptance is uncertain, so the import copy is retained (never
+                // resolved by deleting evidence) and the command is not replayed.
+                #[cfg(feature = "daemon")]
+                if let Some(mut import) = import {
+                    import.stage.retain();
+                }
+                let _ = reply.send(Err(BridgeSubmitError::AcceptanceUnknown));
+            }
         }
     }
 

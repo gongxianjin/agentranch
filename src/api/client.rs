@@ -323,6 +323,21 @@ fn record_error(shared: &Arc<Shared>, error: String) {
     shared.lock().last_error = Some(error);
 }
 
+/// Map a daemon `POST /v1/commands` 503 error code onto a [`SubmitError`]. The
+/// daemon uses 503 for several distinct meanings; only `unavailable` (ingress
+/// closed / core stopped) means the backend is really going away. `busy` and the
+/// deferred routes are known non-acceptance (retry later); `acceptance_unknown`
+/// may already be running and must never be retried automatically.
+fn submit_error_for_503(code: Option<&str>) -> SubmitError {
+    match code {
+        Some("busy") | Some("import_deferred") | Some("route_deferred") => SubmitError::Busy,
+        Some("acceptance_unknown") => SubmitError::AcceptanceUnknown,
+        // `unavailable` and any unreadable 503: the safe reading is that the
+        // backend is not there to take the command.
+        _ => SubmitError::Stopped,
+    }
+}
+
 impl Backend for HttpBackend {
     fn try_submit(&self, command: UiCommand) -> Result<u64, SubmitError> {
         let body = contract::encode_command(&command).map_err(|_| SubmitError::Stopped)?;
@@ -338,9 +353,15 @@ impl Backend for HttpBackend {
         };
         let status = reply.status();
         if status.as_u16() == 503 {
-            // 503 is the daemon's `unavailable` (ingress closed / core stopped):
-            // the backend really is stopping.
-            return Err(SubmitError::Stopped);
+            // The 503 family carries several distinct meanings; only `unavailable`
+            // (ingress closed / core stopped) is genuinely "backend stopped". Map
+            // by the error envelope's code so the GUI does not tell the user to
+            // reopen the workbench for a transient `busy`, and a command whose
+            // acceptance is `acceptance_unknown` is never treated as retryable.
+            let code = reply.json::<serde_json::Value>().ok()
+                .and_then(|value| value.get("error").and_then(|error| error.get("code"))
+                    .and_then(|code| code.as_str()).map(str::to_owned));
+            return Err(submit_error_for_503(code.as_deref()));
         }
         if status.as_u16() == 409 || status.as_u16() == 403 || status.as_u16() == 422 {
             // The daemon understood the command and refused it (busy, disabled by
@@ -385,5 +406,34 @@ impl Backend for HttpBackend {
         // The daemon is a separate process; closing this GUI client must not (and
         // cannot) stop it, so the close flow must not wait for a stopped snapshot.
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{submit_error_for_503, SubmitError};
+
+    #[test]
+    fn a_full_queue_is_busy_not_stopped() {
+        // `busy` means the command was not accepted; the backend is fine.
+        assert_eq!(submit_error_for_503(Some("busy")), SubmitError::Busy);
+    }
+
+    #[test]
+    fn deferred_routes_are_busy() {
+        assert_eq!(submit_error_for_503(Some("import_deferred")), SubmitError::Busy);
+        assert_eq!(submit_error_for_503(Some("route_deferred")), SubmitError::Busy);
+    }
+
+    #[test]
+    fn acceptance_unknown_is_never_retryable() {
+        assert_eq!(submit_error_for_503(Some("acceptance_unknown")), SubmitError::AcceptanceUnknown);
+    }
+
+    #[test]
+    fn unavailable_and_unreadable_503_are_stopped() {
+        assert_eq!(submit_error_for_503(Some("unavailable")), SubmitError::Stopped);
+        assert_eq!(submit_error_for_503(None), SubmitError::Stopped);
+        assert_eq!(submit_error_for_503(Some("something_else")), SubmitError::Stopped);
     }
 }

@@ -96,7 +96,13 @@ pub enum UiCommand {
 /// the local project store, so they must not be reachable from the HTTP
 /// command channel.
 pub fn is_skill_command(command:&UiCommand)->bool{matches!(command,UiCommand::SkillsList|UiCommand::SkillDetail{..}|UiCommand::SkillImport{..}|UiCommand::SkillDelete{..}|UiCommand::ProjectSkills{..}|UiCommand::ProjectSkillsBind{..})}
-#[derive(Clone, Debug, PartialEq, Eq)] pub enum SubmitError{Busy,Stopped}
+/// Why a submit produced no request id. `Busy` = known non-acceptance (queue
+/// full / refused by policy / malformed): safe to retry later, the backend is
+/// fine. `Stopped` = the backend really is shutting down. `AcceptanceUnknown` =
+/// the daemon could not confirm whether the command was accepted; it MUST NOT
+/// be retried automatically, because it may already be running (used by the M2
+/// HTTP client when the daemon answers `acceptance_unknown`).
+#[derive(Clone, Debug, PartialEq, Eq)] pub enum SubmitError{Busy,Stopped,AcceptanceUnknown}
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)] pub struct ServiceError{pub code:String,pub message:String,pub next_step:String}
 #[derive(Clone, Debug)] pub struct CommandResult{pub request_id:u64,pub result:Result<serde_json::Value,ServiceError>}
 /// Process-local display metadata; never serialized or admitted to Store.
