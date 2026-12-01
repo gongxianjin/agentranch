@@ -914,11 +914,24 @@ fn command_policy(command: &UiCommand, mode: &Mode, has_state_dir: bool) -> Comm
             // fixture does not run projects).
             CommandPolicy::Allowed
         }
-        // `ProjectWorkSubmit` and the run-reattach trio (query/takeover/abandon)
-        // dispatch through the direct-SSH gateway, which requires the per-session
-        // worker credential the daemon process does not hold; they stay Disabled
-        // instead of accepting a command that can only fail asynchronously. Those
-        // run in-process (the GUI keeps the in-process backend for them).
+        // The gateway-session commands. They need a per-session worker credential,
+        // but the daemon establishes exactly that when it runs ProvisionWorker (it
+        // sets the credential lease, preflight_passed and the SshManager). So once
+        // the operator provisions through this daemon, submit/recovery work over
+        // HTTP too — a GUI on HTTP keeps the whole workflow. Ordering is enforced
+        // by the core (submit/prequery require a completed provisioning), not here.
+        UiCommand::ProvisionWorker { .. }
+        | UiCommand::ProjectWorkSubmit { .. }
+        | UiCommand::RunQuery { .. }
+        | UiCommand::RunTakeover { .. }
+        | UiCommand::RunAbandon { .. }
+            if *mode == Mode::Real =>
+        {
+            CommandPolicy::Allowed
+        }
+        // `GatewayConfigure`/`GatewayDispatch*` load a daemon-local config path and
+        // dispatch outside the provisioning flow; they stay Disabled over HTTP so a
+        // remote caller cannot name an arbitrary local path (M1's original stance).
         _ => CommandPolicy::Disabled,
     }
 }
@@ -1438,18 +1451,29 @@ mod policy_tests {
     }
 
     #[test]
-    fn gateway_credential_commands_stay_disabled_in_real_mode() {
-        // These need the direct-SSH session credential the daemon does not hold;
-        // accepting them would only fail asynchronously, so they stay refused and
-        // run in-process instead.
+    fn gateway_session_commands_are_allowed_in_real_mode() {
+        // Provisioning through the daemon establishes the session credential, so
+        // submit and run recovery work over HTTP too.
         for command in [
+            UiCommand::ProvisionWorker { request: crate::core::service::ProvisionRequest {
+                host: "192.0.2.10".into(), root_user: "root".into(), root_password: b"p".to_vec(),
+                model_base_url: "https://127.0.0.1:9".into(), model_token: b"t".to_vec(), model: "m".into() } },
             UiCommand::ProjectWorkSubmit { project_id: "p".into() },
-            UiCommand::GatewayConfigure { config_path: PathBuf::from("g.json") },
-            UiCommand::GatewayDispatch { worker_id: "w".into() },
-            UiCommand::GatewayDispatchProject { worker_id: "w".into(), doc_path: PathBuf::from("d.md") },
             UiCommand::RunQuery { run_id: "r".into() },
             UiCommand::RunTakeover { run_id: "r".into(), query_message_id: "q".into() },
             UiCommand::RunAbandon { run_id: "r".into(), reason: "x".into(), force: false, query_message_id: None },
+        ] {
+            assert!(!is_disabled(&command, &Mode::Real), "{command:?} must be allowed in Real");
+        }
+    }
+
+    #[test]
+    fn gateway_path_commands_stay_disabled_in_real_mode() {
+        // These name a daemon-local path / bypass provisioning; refuse over HTTP.
+        for command in [
+            UiCommand::GatewayConfigure { config_path: PathBuf::from("g.json") },
+            UiCommand::GatewayDispatch { worker_id: "w".into() },
+            UiCommand::GatewayDispatchProject { worker_id: "w".into(), doc_path: PathBuf::from("d.md") },
         ] {
             assert!(is_disabled(&command, &Mode::Real), "{command:?} must be disabled in Real");
         }

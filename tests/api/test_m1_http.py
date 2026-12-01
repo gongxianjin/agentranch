@@ -998,8 +998,10 @@ def test_settings_canary_round_trip_and_no_secret_leak(daemon):
             "model": "canary-model",
         },
     )
-    assert disabled.status == 403
-    assert disabled.error_code() == "command_disabled"
+    # provision_worker carries a secret in its args; whatever the policy answers
+    # (it is Allowed in Real mode now), the secret must never be echoed back in
+    # the command response, an error body, or any stream/health/snapshot/discovery.
+    assert disabled.status in (202, 403)
     assert canary not in disabled.body.decode("utf-8", "replace")
 
     # The secret never reaches the event stream, health, snapshot or discovery.
@@ -1038,15 +1040,8 @@ def test_disabled_commands_and_fixed_error_envelopes(daemon):
         ("report", {"run_id": "r"}),
         ("retry", {"run_id": "r", "attempt": 1}),
         ("cancel", {"run_id": "r"}),
-        # Run reattach (T5): never exposed over M1 HTTP; the manager drives these
-        # in-process only (design Q7). Real mode must refuse them, not relay.
-        ("run_query", {"run_id": "r"}),
-        ("run_takeover", {"run_id": "r", "query_message_id": "q"}),
-        ("run_abandon", {"run_id": "r", "reason": "x", "force": False, "query_message_id": None}),
-        ("provision_worker", {"host": "192.0.2.10", "root_user": "root", "root_password": "p", "model_base_url": "https://127.0.0.1:9", "model_token": "t", "model": "m"}),
-        # Gateway-credential commands need the direct-SSH session credential the
-        # daemon does not hold; they stay refused (run in-process instead).
-        ("project_work_submit", {"project_id": "00000000-0000-4000-8000-000000000001"}),
+        # Gateway path commands name a daemon-local config path / bypass the
+        # provisioning flow; they stay refused over HTTP.
         ("gateway_dispatch", {"worker_id": "w"}),
     ):
         response = child.command(kind, args)
