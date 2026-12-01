@@ -1296,3 +1296,37 @@ def test_aw_cli_api_disabled_command_is_rejected_at_submit(daemon):
     assert completed.returncode != 0
     message = completed.stderr.decode("utf-8", "replace")
     assert "403" in message and "command_disabled" in message
+
+
+def run_aw_cli_stdin(stdin_text: str, *args: str) -> subprocess.CompletedProcess:
+    environment = os.environ.copy()
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+                 "http_proxy", "https_proxy", "all_proxy", "no_proxy"):
+        environment.pop(name, None)
+    return subprocess.run(
+        [str(aw_cli_executable()), *args],
+        input=stdin_text.encode("utf-8"), env=environment, capture_output=True, timeout=90,
+    )
+
+
+def test_aw_cli_api_send_reads_args_from_stdin(daemon):
+    """`aw-cli --api URL send KIND -` reads args JSON from stdin, so a secret-
+    bearing command never puts its payload on argv."""
+    instance = daemon("real")
+    completed = run_aw_cli_stdin(
+        json.dumps({"name": "stdin 项目"}),
+        "--api", instance.endpoint["url"], "send", "project_create", "-")
+    assert completed.returncode == 0, completed.stderr.decode("utf-8", "replace")
+    result = json.loads(completed.stdout)
+    assert "result" in result and UUID_RE.fullmatch(result["result"]["id"])
+
+
+def test_aw_cli_api_send_refuses_secret_bearing_inline_args(daemon):
+    """An inline argv payload containing a password/token is refused before it is
+    sent — argv is visible in the process list and shell history."""
+    instance = daemon("real")
+    completed = run_aw_cli(
+        "--api", instance.endpoint["url"], "send", "provision_worker",
+        json.dumps({"root_password": "s3cret", "model_token": "t0k"}))
+    assert completed.returncode != 0
+    assert "stdin" in completed.stderr.decode("utf-8", "replace").lower()

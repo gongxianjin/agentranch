@@ -117,8 +117,23 @@ fn api_client(args:&[String])->Result<()> {
         }
         "send"=>{
             let kind=args.get(2).context("send requires a command kind")?;
-            let args_json=args.get(3).map(String::as_str).unwrap_or("{}");
-            let body=serde_json::to_vec(&json!({"kind":kind,"args":serde_json::from_str::<serde_json::Value>(args_json).context("args must be JSON")?}))?;
+            // Args come from stdin when the 4th token is `-` (recommended for any
+            // command carrying a secret, e.g. provision_worker's root_password /
+            // model_token); argv is visible in the process list and shell history,
+            // and the project's invariant is that secrets never ride argv.
+            let args_json:serde_json::Value=match args.get(3).map(String::as_str) {
+                Some("-")|None=>{
+                    let mut raw=String::new();
+                    std::io::stdin().lock().take(1_048_576).read_to_string(&mut raw)?;
+                    serde_json::from_str(raw.trim()).context("stdin args must be a single JSON value")?
+                }
+                Some(inline)=>{
+                    ensure!(!inline.to_ascii_lowercase().contains("password")&&!inline.to_ascii_lowercase().contains("token"),
+                        "refusing secret-bearing inline args; pass `-` and send args JSON on stdin (argv is visible in the process list)");
+                    serde_json::from_str(inline).context("args must be JSON")?
+                }
+            };
+            let body=serde_json::to_vec(&json!({"kind":kind,"args":args_json}))?;
             let reply=client.post(format!("{base}/v1/commands"))
                 .header("content-type","application/json").body(body).send().context("POST /v1/commands")?;
             let status=reply.status();
@@ -218,7 +233,7 @@ fn execute()->Result<()> {
    else{agentranch::core::runtime::runner(&path,&cfg,once)}
   },
 
-  Some("--help")|Some("help")=>{println!("aw-cli --identity\naw-cli --capabilities\naw-cli check --config FILE\naw-cli mcp --config FILE\naw-cli local-check --state-dir DIR\naw-cli runner --config FILE [--once | --stop-on-stdin]\naw-cli controller --config FILE [--once]\naw-cli owner-exec --config FILE\naw-cli owner-child sum-v1 SESSION\naw-cli ssh-gateway --config FILE --request FILE --evidence-dir DIR --helper FILE --key-stdin\naw-cli recover-run --config GATEWAY --run-id ID --identity-file SSHKEY --helper FILE [--python PYTHON]\naw-cli --api URL|STATE-DIR snapshot\naw-cli --api URL|STATE-DIR send KIND ARGS_JSON\n--key-stdin: read one short-lived SSH private key from stdin; no private-key file is accepted\n--stop-on-stdin: first stdin frame must be stop LF or stop CRLF; stops local supervision only\ncontroller/runner real service: not ready until explicit adapter configuration");Ok(())},
+  Some("--help")|Some("help")=>{println!("aw-cli --identity\naw-cli --capabilities\naw-cli check --config FILE\naw-cli mcp --config FILE\naw-cli local-check --state-dir DIR\naw-cli runner --config FILE [--once | --stop-on-stdin]\naw-cli controller --config FILE [--once]\naw-cli owner-exec --config FILE\naw-cli owner-child sum-v1 SESSION\naw-cli ssh-gateway --config FILE --request FILE --evidence-dir DIR --helper FILE --key-stdin\naw-cli recover-run --config GATEWAY --run-id ID --identity-file SSHKEY --helper FILE [--python PYTHON]\naw-cli --api URL|STATE-DIR snapshot\naw-cli --api URL|STATE-DIR send KIND ARGS_JSON|-\n--api send with '-' reads args JSON from stdin (required for any secret-bearing\n  command such as provision_worker; inline argv carrying password/token is refused)\n--key-stdin: read one short-lived SSH private key from stdin; no private-key file is accepted\n--stop-on-stdin: first stdin frame must be stop LF or stop CRLF; stops local supervision only\ncontroller/runner real service: not ready until explicit adapter configuration");Ok(())},
   _=>anyhow::bail!("usage: aw-cli <check|mcp|local-check|controller|runner> (see --help)"),
  }
 }
