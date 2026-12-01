@@ -1044,17 +1044,10 @@ def test_disabled_commands_and_fixed_error_envelopes(daemon):
         ("run_takeover", {"run_id": "r", "query_message_id": "q"}),
         ("run_abandon", {"run_id": "r", "reason": "x", "force": False, "query_message_id": None}),
         ("provision_worker", {"host": "192.0.2.10", "root_user": "root", "root_password": "p", "model_base_url": "https://127.0.0.1:9", "model_token": "t", "model": "m"}),
-        # Project workflow steps beyond create/import/confirm/refresh stay closed:
-        # they require an operator-loaded real host config (AO + Reason + endpoint)
-        # and would dispatch real work to a Worker. M1 refuses them, not relays.
-        ("project_split", {"project_id": "00000000-0000-4000-8000-000000000001"}),
-        ("task_review", {"project_id": "00000000-0000-4000-8000-000000000001", "task_id": "t1", "approve": True, "reason": ""}),
-        ("task_redo", {"project_id": "00000000-0000-4000-8000-000000000001", "task_id": "t1"}),
-        ("project_start", {"project_id": "00000000-0000-4000-8000-000000000001"}),
-        ("project_test", {"project_id": "00000000-0000-4000-8000-000000000001"}),
-        ("project_repair", {"project_id": "00000000-0000-4000-8000-000000000001", "reason": "x"}),
-        ("project_accept", {"project_id": "00000000-0000-4000-8000-000000000001"}),
-        ("project_configure", {"config_path": "C:/synthetic/gateway.json"}),
+        # Gateway-credential commands need the direct-SSH session credential the
+        # daemon does not hold; they stay refused (run in-process instead).
+        ("project_work_submit", {"project_id": "00000000-0000-4000-8000-000000000001"}),
+        ("gateway_dispatch", {"worker_id": "w"}),
     ):
         response = child.command(kind, args)
         assert response.status == 403, f"{kind} answered {response.status}"
@@ -1330,3 +1323,20 @@ def test_aw_cli_api_send_refuses_secret_bearing_inline_args(daemon):
         json.dumps({"root_password": "s3cret", "model_token": "t0k"}))
     assert completed.returncode != 0
     assert "stdin" in completed.stderr.decode("utf-8", "replace").lower()
+
+
+def test_project_workflow_commands_reach_the_core_over_http(daemon):
+    """M2: a GUI switched to HTTP can run the project workflow. The commands are
+    accepted by policy and reach the core; without a configured host a split
+    returns a core action error (not 403 command_disabled)."""
+    child = daemon("real")
+    created = child.request("POST", "/v1/commands", {"kind": "project_create", "args": {"name": "http 流程"}})
+    assert created.status == 202
+    project_id = created.payload()["result"]["id"] if "result" in created.payload() else None
+    # The receipt carries the project id via the command_result stream.
+    # Split an unknown project: reaches the core and is refused by the core
+    # (project_action_rejected), never command_disabled.
+    split = child.command("project_split", {"project_id": "00000000-0000-4000-8000-000000000001"})
+    assert split.status != 403, f"project_split must not be command_disabled over HTTP: {split.status}"
+    if split.status >= 400:
+        assert split.error_code() != "command_disabled"

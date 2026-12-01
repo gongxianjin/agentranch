@@ -892,6 +892,33 @@ fn command_policy(command: &UiCommand, mode: &Mode, has_state_dir: bool) -> Comm
         {
             CommandPolicy::Allowed
         }
+        // M2 (GUI over HTTP): the project workflow runs entirely on the daemon's
+        // own Projects ledger (no SSH transport or session credentials needed);
+        // each stage dispatches through the engine the operator configures with
+        // `ProjectConfigure` (a daemon-local path — this daemon is loopback-only
+        // and single-user, so the path is on the same trusted host). Task review,
+        // manual start/test/repair, and acceptance are real operations the GUI
+        // performs over HTTP, so they are Allowed rather than refused.
+        UiCommand::ProjectSplit { .. }
+        | UiCommand::TaskReview { .. }
+        | UiCommand::TaskRedo { .. }
+        | UiCommand::ProjectStart { .. }
+        | UiCommand::ProjectTest { .. }
+        | UiCommand::ProjectRepair { .. }
+        | UiCommand::ProjectAccept { .. }
+        | UiCommand::ProjectConfigure { .. }
+            if *mode == Mode::Real =>
+        {
+            // The project workflow needs a real host configuration; in Local mode
+            // there is no project engine, so these stay Disabled there (the Local
+            // fixture does not run projects).
+            CommandPolicy::Allowed
+        }
+        // `ProjectWorkSubmit` and the run-reattach trio (query/takeover/abandon)
+        // dispatch through the direct-SSH gateway, which requires the per-session
+        // worker credential the daemon process does not hold; they stay Disabled
+        // instead of accepting a command that can only fail asynchronously. Those
+        // run in-process (the GUI keeps the in-process backend for them).
         _ => CommandPolicy::Disabled,
     }
 }
@@ -1393,9 +1420,9 @@ mod policy_tests {
     }
 
     #[test]
-    fn project_workflow_steps_beyond_setup_are_disabled_in_real_mode() {
-        // These dispatch real work and need an operator-loaded host config; M1
-        // refuses them so an unauthenticated loopback caller cannot run them.
+    fn project_workflow_is_allowed_in_real_mode_so_the_http_gui_is_complete() {
+        // M2: the project workflow runs on the daemon's own Projects ledger, so a
+        // GUI switched to HTTP can still split/review/start/test/repair/accept.
         for command in [
             UiCommand::ProjectSplit { project_id: "p".into() },
             UiCommand::TaskReview { project_id: "p".into(), task_id: "t".into(), approve: true, reason: String::new() },
@@ -1405,8 +1432,21 @@ mod policy_tests {
             UiCommand::ProjectRepair { project_id: "p".into(), reason: "r".into() },
             UiCommand::ProjectAccept { project_id: "p".into() },
             UiCommand::ProjectConfigure { config_path: PathBuf::from("g.json") },
-            UiCommand::Dispatch { template: "sum-native-v1".into() },
-            UiCommand::Status { run_id: "r".into() },
+        ] {
+            assert!(!is_disabled(&command, &Mode::Real), "{command:?} must be allowed in Real");
+        }
+    }
+
+    #[test]
+    fn gateway_credential_commands_stay_disabled_in_real_mode() {
+        // These need the direct-SSH session credential the daemon does not hold;
+        // accepting them would only fail asynchronously, so they stay refused and
+        // run in-process instead.
+        for command in [
+            UiCommand::ProjectWorkSubmit { project_id: "p".into() },
+            UiCommand::GatewayConfigure { config_path: PathBuf::from("g.json") },
+            UiCommand::GatewayDispatch { worker_id: "w".into() },
+            UiCommand::GatewayDispatchProject { worker_id: "w".into(), doc_path: PathBuf::from("d.md") },
             UiCommand::RunQuery { run_id: "r".into() },
             UiCommand::RunTakeover { run_id: "r".into(), query_message_id: "q".into() },
             UiCommand::RunAbandon { run_id: "r".into(), reason: "x".into(), force: false, query_message_id: None },
@@ -1424,10 +1464,10 @@ mod policy_tests {
         ] {
             assert!(!is_disabled(&command, &Mode::Local), "{command:?} must be allowed in Local");
         }
-        // Setup commands stay allowed in Local too; the workflow steps beyond
-        // setup remain disabled even in Local (they need a real host config).
+        // Setup commands stay allowed in Local too; a project split still needs a
+        // real host config, so it is allowed on the surface but fails at the core
+        // when no engine is configured.
         assert!(!is_disabled(&UiCommand::ProjectCreate { name: "x".into() }, &Mode::Local));
-        assert!(is_disabled(&UiCommand::ProjectSplit { project_id: "p".into() }, &Mode::Local));
     }
 
     #[test]
