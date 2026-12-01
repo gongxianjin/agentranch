@@ -1509,17 +1509,57 @@ def test_aw_cli_api_send_is_not_capped_by_a_wall_clock():
 
 
 def test_project_workflow_commands_reach_the_core_over_http(daemon):
-    """M2: a GUI switched to HTTP can run the project workflow. The commands are
-    accepted by policy and reach the core; without a configured host a split
-    returns a core action error (not 403 command_disabled)."""
+    """M2: a GUI switched to HTTP runs the project workflow on the daemon's own
+    ledger up to the honest execution boundary.
+
+    create -> import -> confirm all succeed over HTTP with real receipts and are
+    read back from the durable ledger. `project_configure` is accepted by policy
+    and reaches the core (no host config file -> a core action error, never a 403
+    command_disabled). Once a document is confirmed, `project_split` also reaches
+    the core; with no host configuration it is refused by the core and recorded
+    as a `blocked` action carrying the explicit host-config blocker — the stage
+    is never marked succeeded, so the workflow does not fabricate completion.
+    """
     child = daemon("real")
-    created = child.request("POST", "/v1/commands", {"kind": "project_create", "args": {"name": "http 流程"}})
-    assert created.status == 202
-    project_id = created.payload()["result"]["id"] if "result" in created.payload() else None
-    # The receipt carries the project id via the command_result stream.
-    # Split an unknown project: reaches the core and is refused by the core
-    # (project_action_rejected), never command_disabled.
-    split = child.command("project_split", {"project_id": "00000000-0000-4000-8000-000000000001"})
-    assert split.status != 403, f"project_split must not be command_disabled over HTTP: {split.status}"
-    if split.status >= 400:
-        assert split.error_code() != "command_disabled"
+    stream = child.open_sse()
+    assert stream.next_frame(15.0).event == "snapshot"
+
+    created = stream.wait_receipt(child.accept("project_create", {"name": "http 流程"}))["result"]
+    project_id = created["id"]
+
+    content = b"# http workflow\n\n- split / develop / test over the same contract\n"
+    (child.state / "imports").mkdir(parents=True, exist_ok=True)
+    (child.state / "imports" / "flow.md").write_bytes(content)
+    digest = hex_sha256(content)
+    imported = stream.wait_receipt(
+        child.accept("project_import", {"project_id": project_id, "path": "flow.md"}))["result"]
+    assert imported["phase"] == "document_review"
+    confirmed = stream.wait_receipt(
+        child.accept("project_confirm", {"project_id": project_id, "version": 1, "sha256": digest}))["result"]
+    assert confirmed["phase"] == "confirmed" and confirmed["can_split"] is True
+
+    # project_configure reaches the core; a missing config file is a core error,
+    # never a 403 command_disabled.
+    config_path = child.state / "host-config.json"
+    configure = child.accept("project_configure", {"config_path": str(config_path)})
+    configure_receipt = stream.wait_receipt(configure)
+    assert "error" in configure_receipt
+    assert configure_receipt["error"]["code"] != "command_disabled"
+
+    # With a confirmed document, split reaches the core; without a host config it
+    # is refused and recorded as a `blocked` action with the host blocker — not a
+    # success. This is the precise interface-only boundary.
+    split = stream.wait_receipt(child.accept("project_split", {"project_id": project_id}))
+    assert split["error"]["code"] == "project_action_rejected"
+    assert "主机配置" in split["error"]["message"]
+
+    refreshed = stream.wait_receipt(
+        child.accept("project_refresh", {"project_id": project_id}))["result"]
+    assert refreshed["phase"] == "confirmed"
+    split_actions = [a for a in refreshed["actions"] if a["kind"] == "split"]
+    assert split_actions and all(a["state"] == "blocked" for a in split_actions), split_actions
+    assert any("主机配置" in blocker for blocker in refreshed["blockers"])
+    # Durable ledger agrees with the receipt: nothing was marked succeeded.
+    project_row = child.project_rows()[project_id]
+    assert project_row["phase"] == "confirmed"
+    assert all(a["state"] != "succeeded" for a in project_row["actions"])
