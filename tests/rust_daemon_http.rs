@@ -104,6 +104,7 @@ fn command_kind(command: &UiCommand) -> &'static str {
         UiCommand::ProjectConfirm { .. } => "project_confirm",
         UiCommand::ProjectRefresh { .. } => "project_refresh",
         UiCommand::ProjectImport { .. } => "project_import",
+        UiCommand::ProvisionWorker { .. } => "provision_worker",
         _ => "other",
     }
 }
@@ -655,7 +656,28 @@ fn command_posts_reject_oversized_and_malformed_bodies_without_echo() {
 }
 
 #[test]
-fn disabled_commands_are_rejected_before_enqueue() {
+fn gateway_path_commands_are_rejected_before_enqueue() {
+    let server = TestServer::start();
+    // These name a daemon-local path / dispatch outside the provisioning flow;
+    // they stay refused over HTTP (see `policy_tests` in src/api/http.rs).
+    for rejected in [
+        command(json!({"kind": "gateway_dispatch", "args": {"worker_id": "synthetic-worker"}})),
+        command(json!({"kind": "gateway_configure", "args": {"config_path": "C:\\synthetic-secret\\gateway.json"}})),
+    ] {
+        let response = post_json(server.addr, "/v1/commands", "application/json", &rejected);
+        assert_error_envelope(&response, 403, "command_disabled");
+        assert!(!String::from_utf8_lossy(&response.body).contains("synthetic-secret"));
+    }
+    assert_eq!(server.fake.submit_calls(), 0, "rejected commands must not reach the bridge");
+}
+
+#[test]
+fn provision_worker_reaches_the_bridge_without_echoing_its_secrets() {
+    // `provision_worker` is Allowed in Real mode: the daemon establishes the
+    // session credential itself when it runs ProvisionWorker. Its args carry
+    // the worker root password and the model token, so the acceptance envelope
+    // must stay the fixed 202 identity (no command field echoed) — the same
+    // property `test_disabled_commands_and_fixed_error_envelopes` pins in Python.
     let server = TestServer::start();
     let provision = command(json!({
         "kind": "provision_worker",
@@ -669,12 +691,25 @@ fn disabled_commands_are_rejected_before_enqueue() {
         }
     }));
     let response = post_json(server.addr, "/v1/commands", "application/json", &provision);
-    assert_error_envelope(&response, 403, "command_disabled");
+    assert_eq!(response.status, 202, "body: {}", String::from_utf8_lossy(&response.body));
     let body = String::from_utf8_lossy(&response.body);
     for secret in ["synthetic-host", "synthetic-password", "synthetic-token"] {
-        assert!(!body.contains(secret), "error body echoed a command field");
+        assert!(!body.contains(secret), "acceptance body echoed a command field");
     }
+    let envelope = response.json();
+    assert_eq!(envelope.as_object().map(|fields| fields.len()), Some(3), "{envelope}");
+    assert_eq!(envelope["accepted"], json!(true));
+    assert_eq!(envelope["instance_id"], json!(server.instance.to_string()));
+    assert!(envelope["request_id"].is_u64(), "{envelope}");
+    assert_eq!(server.fake.submit_calls(), 1, "an allowed command must reach the bridge");
+    assert_eq!(server.fake.command_kinds(), vec!["provision_worker"]);
+}
 
+#[test]
+fn project_import_is_deferred_without_a_state_dir_and_never_echoes_the_path() {
+    // Import staging exists only when the isolated state directory does; without
+    // it the seam stays closed rather than forwarding a raw local path.
+    let server = TestServer::start();
     let import = command(json!({
         "kind": "project_import",
         "args": {"project_id": "synthetic-project", "path": "C:\\synthetic-secret\\design.md"}
