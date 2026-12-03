@@ -314,7 +314,13 @@ impl ServiceHandle {
  /// Receipt publication follows all its live emissions. Collect receipts before
  /// live so a single UI poll cannot finalize while preceding text is still queued.
  pub fn drain_updates(&mut self)->(Vec<LiveOutputEvent>,Vec<CommandResult>){let results=self.drain_results();let live=self.drain_live_output();(live,results)}
- pub fn snapshot(&mut self)->Arc<AppSnapshot>{if let Ok(snapshot)=self.shared.snapshot.try_lock(){self.cached=snapshot.clone();}self.cached.clone()}
+ /// Wait for an in-progress publication; lock contention must not hide state
+ /// already published before a command receipt. Keep the cache only on poison.
+ pub fn snapshot(&mut self)->Arc<AppSnapshot>{
+  let latest=self.shared.snapshot.lock().ok().map(|slot|Arc::clone(&slot));
+  if let Some(snapshot)=latest{self.cached=snapshot;}
+  self.cached.clone()
+ }
  pub fn disconnect(&self){
   self.stop();
   if let Ok(mut credentials)=self.shared.credentials.lock(){credentials.clear();}
@@ -327,6 +333,46 @@ impl ServiceHandle {
  }
 }
 impl Drop for ServiceHandle {fn drop(&mut self){self.disconnect();}}
+
+#[cfg(test)]
+mod snapshot_tests {
+ use super::*;
+
+ #[test]
+ fn snapshot_reads_published_state_even_if_the_publisher_holds_the_lock() {
+  let cached=Arc::new(initial(Mode::Real));
+  let shared=Arc::new(Shared {
+   live:Mutex::new(LiveMailbox::default()),gate:Mutex::new(Gate{next:1,closed:false}),
+   credits:AtomicUsize::new(0),stop:Arc::new(AtomicBool::new(false)),snapshot:Mutex::new(cached.clone()),
+   credentials:Mutex::new(SessionCredentials::default()),cleanup:(Mutex::new(Cleanup{in_flight:0,closing:false}),Condvar::new()),
+   before_work_registration:Arc::new(||{}),before_publication:Arc::new(||{}),
+  });
+  let (commands,_)=mpsc::sync_channel(BOUND);
+  let (_,results)=mpsc::sync_channel(BOUND);
+  let mut handle=ServiceHandle{commands,results,shared:shared.clone(),cached:cached.clone()};
+
+  // The publisher has put the new state in the slot but has not released its lock.
+  let mut slot=shared.snapshot.lock().unwrap();
+  *slot=Arc::new(AppSnapshot{readiness:Readiness::Ready,..(*cached).clone()});
+  let (started,reading)=mpsc::sync_channel(0);
+  let (finished,observed)=mpsc::channel();
+  let reader=std::thread::spawn(move||{
+   started.send(()).unwrap();
+   finished.send(handle.snapshot().readiness.clone()).unwrap();
+  });
+  reading.recv().unwrap();
+  let result=observed.recv_timeout(Duration::from_secs(1));
+  drop(slot);
+  let readiness=match result {
+   Ok(value)=>value,
+   Err(mpsc::RecvTimeoutError::Timeout)=>observed.recv_timeout(Duration::from_secs(5)).expect("snapshot did not finish after unlock"),
+   Err(error)=>panic!("snapshot reader disconnected: {error}"),
+  };
+  reader.join().unwrap();
+  assert_eq!(readiness,Readiness::Ready,"lock contention must not return the pre-publication snapshot");
+ }
+}
+
 struct LocalRuntime {control:ControlService,runner:Runner,ao:LocalAo,_locks:Vec<ServiceLock>,observed_at:u64}
 fn bounded_file(path:&Path,max:usize)->Result<Vec<u8>> {let mut raw=Vec::new();std::fs::File::open(path)?.take((max+1) as u64).read_to_end(&mut raw)?;ensure!(raw.len()<=max,"local identity size bound");Ok(raw)}
 fn create_file(path:&Path,bytes:&[u8])->Result<()> {let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;file.write_all(bytes)?;file.sync_all()?;Ok(())}

@@ -31,7 +31,9 @@ use bytes::Bytes;
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full};
 use hyper::{
     body::{Body, Frame, Incoming},
-    header::{HeaderValue, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE},
+    header::{
+        HeaderValue, CACHE_CONTROL, CONNECTION, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE,
+    },
     http::{Request, Response, StatusCode, Version},
     server::conn::http1,
     service::service_fn,
@@ -41,6 +43,7 @@ use serde_json::{json, Value};
 use std::{
     convert::Infallible,
     fmt,
+    future::poll_fn,
     path::PathBuf,
     pin::Pin,
     sync::{
@@ -51,6 +54,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
+    io::{AsyncRead, ReadBuf},
     net::TcpStream,
     sync::{mpsc, watch},
 };
@@ -62,6 +66,9 @@ pub const BODY_LIMIT: usize = 1024 * 1024;
 pub const HEADER_DEADLINE: Duration = Duration::from_secs(5);
 /// Total deadline for reading the whole request body.
 pub const BODY_DEADLINE: Duration = Duration::from_secs(5);
+/// How long a finished connection keeps reading what its client may still be
+/// sending before it is closed.
+pub const LINGER_DEADLINE: Duration = BODY_DEADLINE;
 /// Idle SSE heartbeat interval.
 pub const DEFAULT_HEARTBEAT: Duration = Duration::from_secs(15);
 
@@ -241,6 +248,16 @@ impl std::error::Error for HttpTransportError {}
 
 /// Serves exactly one HTTP/1.1 connection. The caller owns accept/logging
 /// policy; this function never reports request details in its error.
+///
+/// A connection is not closed the moment the server is done writing to it.
+/// An answer that did not wait for its request body can leave the client
+/// still sending, and closing under a sender resets the connection: the reset
+/// takes the answer away with it (RFC 9112 §9.6). So the connection is closed
+/// in the stages that section describes. hyper half-closes it once its last
+/// answer is out; what follows reads and drops whatever the client still
+/// sends, until the client closes or [`LINGER_DEADLINE`] passes, and only
+/// then is the connection closed. A connection hyper gave up on instead of
+/// finishing, a timed-out one for instance, is closed as it always was.
 pub async fn serve_connection(
     stream: TcpStream,
     app: Arc<HttpApp>,
@@ -249,36 +266,130 @@ pub async fn serve_connection(
         let app = app.clone();
         async move { Ok::<_, Infallible>(handle_request(request, app).await) }
     });
-    http1::Builder::new()
-        .timer(TokioTimer::new())
-        .header_read_timeout(HEADER_DEADLINE)
-        .serve_connection(TokioIo::new(stream), service)
-        .await
-        .map_err(|_| HttpTransportError::new("connection"))
+    let mut connection = Box::pin(
+        http1::Builder::new()
+            .timer(TokioTimer::new())
+            .header_read_timeout(HEADER_DEADLINE)
+            .serve_connection(TokioIo::new(stream), service),
+    );
+    let served = connection.as_mut().await;
+    if served.is_ok() {
+        let parts = Pin::into_inner(connection).into_parts();
+        let mut stream = parts.io.into_inner();
+        let _ = tokio::time::timeout(LINGER_DEADLINE, discard_until_closed(&mut stream)).await;
+    }
+    served.map_err(|_| HttpTransportError::new("connection"))
 }
 
+/// Reads from `stream` and drops what was read, until the peer closes it.
+async fn discard_until_closed(stream: &mut TcpStream) -> std::io::Result<()> {
+    let mut scratch = [0u8; 16 * 1024];
+    loop {
+        let mut buffer = ReadBuf::new(&mut scratch);
+        poll_fn(|cx| Pin::new(&mut *stream).poll_read(cx, &mut buffer)).await?;
+        if buffer.filled().is_empty() {
+            return Ok(());
+        }
+    }
+}
+
+/// Routes one request, then reads whatever the route left of the request
+/// body before the answer is returned to hyper.
+///
+/// The body is owned here and only lent to a route. hyper discards what a
+/// route leaves unread and, when those bytes have not arrived yet, closes the
+/// read side first; the answer is then lost to a connection reset and the
+/// client sees `WinError 10053` / `10054` instead of its status. So a body no
+/// route took is read to its end here first, under the bounds a route would
+/// have applied: the largest body any route accepts, and the body deadline.
+/// A body past either bound is abandoned, which closes the connection as it
+/// always did.
+///
+/// Two bodies are not waited for at all, so the answer goes out at once as it
+/// always did: one some route did take (that route's own bounded read already
+/// decided its outcome) and one the route refused for its size. A third is
+/// not touched: one behind `Expect: 100-continue`. Its client is holding it
+/// back until the server asks, and reading it here is what asks; the answer
+/// goes out first instead and the client never sends it.
+///
+/// A body that is neither read to its end here nor by its route ends the
+/// connection: no next request can be told apart from the bytes still owed.
+/// hyper closes it just the same, but only after it has written the answer's
+/// head, so the answer would not say so and a client that pools connections
+/// would reuse it. The answer is therefore marked here as the last on its
+/// connection (RFC 9112 §9.6); routes mark theirs in [`read_route_body`].
 async fn handle_request(request: Request<Incoming>, app: Arc<HttpApp>) -> Response<ResponseBody> {
+    let (parts, body) = request.into_parts();
+    let request = Request::from_parts(parts, ());
+    let mut body = Some(body);
+    let mut response = route(&request, &mut body, app).await;
+    let Some(body) = body else {
+        return response;
+    };
+    // A 413 is a route refusing this body for its size without reading it.
+    // Waiting for the body here would undo that refusal. Behind
+    // `Expect: 100-continue` the body has not been sent yet: reading it is
+    // what makes hyper ask for it, and the answer has to go out before that.
+    let held_back = request
+        .headers()
+        .get(hyper::header::EXPECT)
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"100-continue"));
+    if response.status() == StatusCode::PAYLOAD_TOO_LARGE || held_back {
+        return close_after(response);
+    }
+    if !matches!(
+        tokio::time::timeout(BODY_DEADLINE, read_limited_to(body, UNREAD_BODY_LIMIT)).await,
+        Ok(Ok(_))
+    ) {
+        response = close_after(response);
+    }
+    response
+}
+
+/// Marks an answer as the last on its connection, for a request body that was
+/// not read to its end.
+fn close_after(mut response: Response<ResponseBody>) -> Response<ResponseBody> {
+    response
+        .headers_mut()
+        .insert(CONNECTION, HeaderValue::from_static("close"));
+    response
+}
+
+/// The most that is read of a body no route read: the largest body any route
+/// accepts, so that every answer a route can give without its body still
+/// reaches the client.
+const UNREAD_BODY_LIMIT: usize = if BODY_LIMIT > SKILL_UPLOAD_LIMIT {
+    BODY_LIMIT
+} else {
+    SKILL_UPLOAD_LIMIT
+};
+
+async fn route(
+    request: &Request<()>,
+    body: &mut Option<Incoming>,
+    app: Arc<HttpApp>,
+) -> Response<ResponseBody> {
     if request.version() != Version::HTTP_11 {
         return bad_request();
     }
     let path = request.uri().path();
     if path == "/v1/health" {
-        return health(&request, &app);
+        return health(request, &app);
     }
     if path == "/v1/snapshot" {
-        return snapshot(&request, &app);
+        return snapshot(request, &app);
     }
     if path == "/v1/commands" {
-        return commands(request, app).await;
+        return commands(request, body, app).await;
     }
     if path == "/v1/events" {
-        return events(&request, &app);
+        return events(request, &app);
     }
     if path == "/v1/settings/connection" {
-        return settings(request, app).await;
+        return settings(request, body, app).await;
     }
     if path == "/v1/skills" {
-        return skills_collection(request, app).await;
+        return skills_collection(request, body, app).await;
     }
     if let Some(id) = path.strip_prefix("/v1/skills/") {
         let id = id.to_owned();
@@ -287,7 +398,7 @@ async fn handle_request(request: Request<Incoming>, app: Arc<HttpApp>) -> Respon
     if let Some(rest) = path.strip_prefix("/v1/projects/") {
         if let Some(project) = rest.strip_suffix("/skills") {
             let project = project.to_owned();
-            return project_skills(request, app, project).await;
+            return project_skills(request, body, app, project).await;
         }
     }
     if path.starts_with("/v1/artifacts/") {
@@ -296,7 +407,7 @@ async fn handle_request(request: Request<Incoming>, app: Arc<HttpApp>) -> Respon
     not_found()
 }
 
-fn health(request: &Request<Incoming>, app: &HttpApp) -> Response<ResponseBody> {
+fn health(request: &Request<()>, app: &HttpApp) -> Response<ResponseBody> {
     if request.method() != hyper::Method::GET {
         return method_not_allowed();
     }
@@ -314,7 +425,7 @@ fn health(request: &Request<Incoming>, app: &HttpApp) -> Response<ResponseBody> 
     )
 }
 
-fn snapshot(request: &Request<Incoming>, app: &HttpApp) -> Response<ResponseBody> {
+fn snapshot(request: &Request<()>, app: &HttpApp) -> Response<ResponseBody> {
     if request.method() != hyper::Method::GET {
         return method_not_allowed();
     }
@@ -343,7 +454,11 @@ fn snapshot(request: &Request<Incoming>, app: &HttpApp) -> Response<ResponseBody
     response
 }
 
-async fn commands(request: Request<Incoming>, app: Arc<HttpApp>) -> Response<ResponseBody> {
+async fn commands(
+    request: &Request<()>,
+    body: &mut Option<Incoming>,
+    app: Arc<HttpApp>,
+) -> Response<ResponseBody> {
     if request.method() != hyper::Method::POST {
         return method_not_allowed();
     }
@@ -362,12 +477,12 @@ async fn commands(request: Request<Incoming>, app: Arc<HttpApp>) -> Response<Res
             None => return bad_request(),
         }
     }
-    let (_, body) = request.into_parts();
-    let body = match tokio::time::timeout(BODY_DEADLINE, read_limited(body)).await {
-        Ok(Ok(body)) => body,
-        Ok(Err(BodyReadError::TooLarge)) => return payload_too_large(),
-        Ok(Err(BodyReadError::Read)) => return bad_request(),
-        Err(_) => return bad_request(),
+    let Some(body) = body.take() else {
+        return internal();
+    };
+    let body = match read_route_body(body, BODY_LIMIT).await {
+        Ok(body) => body,
+        Err(response) => return response,
     };
     let command = match contract::decode_command(&body) {
         Ok(command) => command,
@@ -413,7 +528,11 @@ async fn commands(request: Request<Incoming>, app: Arc<HttpApp>) -> Response<Res
 
 /// Isolated schema 2 settings. GET returns the stored test values verbatim;
 /// PUT validates and atomically replaces the single isolated test file.
-async fn settings(request: Request<Incoming>, app: Arc<HttpApp>) -> Response<ResponseBody> {
+async fn settings(
+    request: &Request<()>,
+    body: &mut Option<Incoming>,
+    app: Arc<HttpApp>,
+) -> Response<ResponseBody> {
     let method = request.method().clone();
     let Some(state_dir) = app.state_dir.clone() else {
         return match method {
@@ -444,12 +563,12 @@ async fn settings(request: Request<Incoming>, app: Arc<HttpApp>) -> Response<Res
                     None => return bad_request(),
                 }
             }
-            let (_, body) = request.into_parts();
-            let body = match tokio::time::timeout(BODY_DEADLINE, read_limited(body)).await {
-                Ok(Ok(body)) => body,
-                Ok(Err(BodyReadError::TooLarge)) => return payload_too_large(),
-                Ok(Err(BodyReadError::Read)) => return bad_request(),
-                Err(_) => return bad_request(),
+            let Some(body) = body.take() else {
+                return internal();
+            };
+            let body = match read_route_body(body, BODY_LIMIT).await {
+                Ok(body) => body,
+                Err(response) => return response,
             };
             // Spec §5: malformed JSON is 400, but valid JSON whose schema or
             // values fail validation is 422 `invalid_settings`. `Data` covers
@@ -613,7 +732,11 @@ fn skill_json_content_type(value: Option<&HeaderValue>) -> bool {
 /// `POST /v1/skills` uploads one ZIP bundle; `GET /v1/skills` lists stored
 /// versions. The bundle is validated and stored on the blocking pool so a
 /// hash or inflate never stalls the SSE timer.
-async fn skills_collection(request: Request<Incoming>, app: Arc<HttpApp>) -> Response<ResponseBody> {
+async fn skills_collection(
+    request: &Request<()>,
+    body: &mut Option<Incoming>,
+    app: Arc<HttpApp>,
+) -> Response<ResponseBody> {
     let method = request.method().clone();
     let Some(state_dir) = app.state_dir.clone() else {
         return match method {
@@ -645,12 +768,12 @@ async fn skills_collection(request: Request<Incoming>, app: Arc<HttpApp>) -> Res
                     None => return bad_request(),
                 }
             }
-            let (_, body) = request.into_parts();
-            let body = match tokio::time::timeout(BODY_DEADLINE, read_limited_to(body, SKILL_UPLOAD_LIMIT)).await {
-                Ok(Ok(body)) => body,
-                Ok(Err(BodyReadError::TooLarge)) => return payload_too_large(),
-                Ok(Err(BodyReadError::Read)) => return bad_request(),
-                Err(_) => return bad_request(),
+            let Some(body) = body.take() else {
+                return internal();
+            };
+            let body = match read_route_body(body, SKILL_UPLOAD_LIMIT).await {
+                Ok(body) => body,
+                Err(response) => return response,
             };
             match tokio::task::spawn_blocking(move || {
                 let bundle = skill_package::parse_zip(&body)?;
@@ -669,7 +792,7 @@ async fn skills_collection(request: Request<Incoming>, app: Arc<HttpApp>) -> Res
 
 /// `GET /v1/skills/<id>` returns metadata plus a bounded `SKILL.md` preview;
 /// `DELETE` refuses while any project binds the version.
-async fn skill_item(request: Request<Incoming>, app: Arc<HttpApp>, id: String) -> Response<ResponseBody> {
+async fn skill_item(request: &Request<()>, app: Arc<HttpApp>, id: String) -> Response<ResponseBody> {
     let method = request.method().clone();
     let Some(state_dir) = app.state_dir.clone() else {
         return match method {
@@ -718,7 +841,12 @@ async fn skill_item(request: Request<Incoming>, app: Arc<HttpApp>, id: String) -
 
 /// `GET/PUT /v1/projects/<id>/skills` binds already-imported versions. A
 /// private version needs explicit confirmation before it may be injected.
-async fn project_skills(request: Request<Incoming>, app: Arc<HttpApp>, project: String) -> Response<ResponseBody> {
+async fn project_skills(
+    request: &Request<()>,
+    body: &mut Option<Incoming>,
+    app: Arc<HttpApp>,
+    project: String,
+) -> Response<ResponseBody> {
     let method = request.method().clone();
     let Some(state_dir) = app.state_dir.clone() else {
         return match method {
@@ -763,12 +891,12 @@ async fn project_skills(request: Request<Incoming>, app: Arc<HttpApp>, project: 
                     None => return bad_request(),
                 }
             }
-            let (_, body) = request.into_parts();
-            let body = match tokio::time::timeout(BODY_DEADLINE, read_limited(body)).await {
-                Ok(Ok(body)) => body,
-                Ok(Err(BodyReadError::TooLarge)) => return payload_too_large(),
-                Ok(Err(BodyReadError::Read)) => return bad_request(),
-                Err(_) => return bad_request(),
+            let Some(body) = body.take() else {
+                return internal();
+            };
+            let body = match read_route_body(body, BODY_LIMIT).await {
+                Ok(body) => body,
+                Err(response) => return response,
             };
             #[derive(serde::Deserialize)]
             #[serde(deny_unknown_fields)]
@@ -797,7 +925,7 @@ async fn project_skills(request: Request<Incoming>, app: Arc<HttpApp>, project: 
 
 /// Read-only artifact below the trusted isolated product root. Every illegal,
 /// linked, oversized or missing case is the same fixed 404.
-async fn artifact(request: Request<Incoming>, app: Arc<HttpApp>) -> Response<ResponseBody> {
+async fn artifact(request: &Request<()>, app: Arc<HttpApp>) -> Response<ResponseBody> {
     if request.method() != hyper::Method::GET {
         return method_not_allowed();
     }
@@ -995,8 +1123,20 @@ enum BodyReadError {
     Read,
 }
 
-async fn read_limited(body: Incoming) -> Result<Vec<u8>, BodyReadError> {
-    read_limited_to(body, BODY_LIMIT).await
+/// Reads a route's body to its end, under the route's limit and the body
+/// deadline. A body that could not be read that far is not finished on the
+/// connection, so the refusal returned in its place is marked as the
+/// connection's last answer.
+async fn read_route_body(
+    body: Incoming,
+    limit: usize,
+) -> Result<Vec<u8>, Response<ResponseBody>> {
+    match tokio::time::timeout(BODY_DEADLINE, read_limited_to(body, limit)).await {
+        Ok(Ok(body)) => Ok(body),
+        Ok(Err(BodyReadError::TooLarge)) => Err(close_after(payload_too_large())),
+        Ok(Err(BodyReadError::Read)) => Err(close_after(bad_request())),
+        Err(_) => Err(close_after(bad_request())),
+    }
 }
 
 async fn read_limited_to(mut body: Incoming, limit: usize) -> Result<Vec<u8>, BodyReadError> {
@@ -1013,7 +1153,7 @@ async fn read_limited_to(mut body: Incoming, limit: usize) -> Result<Vec<u8>, Bo
     Ok(data)
 }
 
-fn events(request: &Request<Incoming>, app: &HttpApp) -> Response<ResponseBody> {
+fn events(request: &Request<()>, app: &HttpApp) -> Response<ResponseBody> {
     if request.method() != hyper::Method::GET {
         return method_not_allowed();
     }
@@ -1064,7 +1204,7 @@ fn events(request: &Request<Incoming>, app: &HttpApp) -> Response<ResponseBody> 
     sse_response(SseBody { receiver, cancelled })
 }
 
-fn cursor_from_request(request: &Request<Incoming>) -> Result<Option<Cursor>, CursorError> {
+fn cursor_from_request(request: &Request<()>) -> Result<Option<Cursor>, CursorError> {
     let mut instance = Vec::new();
     let mut after = Vec::new();
     if let Some(query) = request.uri().query() {

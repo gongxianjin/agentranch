@@ -385,8 +385,11 @@ impl ReasonGate {
         let stopped = cancelled.clone();
         let thread = std::thread::spawn(move || {
             let result = (|| -> anyhow::Result<()> {
+                // The listener is created before spawn so the first connection
+                // cannot be missed. The test bounds arrival after spawn; don't
+                // consume that budget while hashing the executable or syncing evidence.
+                let mut stream = gate_platform::accept(listener, &stopped)?;
                 let end = Instant::now() + Duration::from_secs(5);
-                let mut stream = gate_platform::accept(listener, end, &stopped)?;
                 let mut raw=Vec::new();
                 loop {
                     anyhow::ensure!(Instant::now()<end && !stopped.load(Ordering::Acquire),"owned Reason frame deadline");
@@ -405,6 +408,9 @@ impl ReasonGate {
                 writeln!(stream,"{}",json!({"id":request["id"],"ok":true,"result":{"messages":[]}}))?;
                 Ok(())
             })();
+            // Preserve the IPC failure before the test's unreaped-child guard can
+            // stop the batch and hide the cause behind a disconnected channel.
+            if let Err(error) = &result { eprintln!("owned Reason gate failed: {error:#}"); }
             let _=done_tx.send(result);
         });
         Self { received, release:Some(release), done, thread:Some(thread), cancelled }
@@ -443,9 +449,9 @@ mod gate_platform {
         anyhow::ensure!(h!=INVALID_HANDLE_VALUE,"owned pipe creation failed");
         Ok(unsafe{File::from_raw_handle(h as RawHandle)})
     }
-    pub fn accept(file:File,end:Instant,cancelled:&AtomicBool)->anyhow::Result<File> {
+    pub fn accept(file:File,cancelled:&AtomicBool)->anyhow::Result<File> {
         loop {
-            anyhow::ensure!(Instant::now()<end && !cancelled.load(Ordering::Acquire),"owned pipe accept deadline");
+            anyhow::ensure!(!cancelled.load(Ordering::Acquire),"owned pipe accept cancelled");
             let ok=unsafe{ConnectNamedPipe(file.as_raw_handle() as _,std::ptr::null_mut())};
             if ok!=0 { return Ok(file); }
             let code=unsafe{GetLastError()};
@@ -461,9 +467,9 @@ mod gate_platform {
     use super::*;
     use std::os::unix::net::{UnixListener,UnixStream};
     pub fn listen(endpoint:&str)->anyhow::Result<UnixListener> { let l=UnixListener::bind(endpoint)?; l.set_nonblocking(true)?; Ok(l) }
-    pub fn accept(listener:UnixListener,end:Instant,cancelled:&AtomicBool)->anyhow::Result<UnixStream> {
+    pub fn accept(listener:UnixListener,cancelled:&AtomicBool)->anyhow::Result<UnixStream> {
         loop {
-            anyhow::ensure!(Instant::now()<end && !cancelled.load(Ordering::Acquire),"owned socket accept deadline");
+            anyhow::ensure!(!cancelled.load(Ordering::Acquire),"owned socket accept cancelled");
             match listener.accept() { Ok((s,_))=>{s.set_nonblocking(true)?;return Ok(s)},Err(e) if would_block(&e)=>std::thread::sleep(Duration::from_millis(2)),Err(e)=>return Err(e.into()) }
         }
     }

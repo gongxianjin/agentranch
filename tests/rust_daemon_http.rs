@@ -600,6 +600,63 @@ fn unknown_routes_and_wrong_methods_use_fixed_error_bodies() {
     assert_error_envelope(&health_post, 405, "method_not_allowed");
 }
 
+/// A request whose head and body arrive in separate segments: by the time the
+/// body reaches it, the server has parsed the head and run the route. This is
+/// what a client that writes the head and the body separately, or a slow
+/// link, produces.
+fn request_with_late_body(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    content_type: &str,
+    body: &[u8],
+) -> HttpResponse {
+    let mut conn = Conn::connect(addr);
+    // Without this a small head and body written back to back can still be
+    // coalesced by the stack, which would make the test pass for the wrong reason.
+    conn.stream.set_nodelay(true).unwrap();
+    let length = body.len().to_string();
+    conn.send_head(
+        method,
+        path,
+        &[
+            ("Connection", "close"),
+            ("Content-Type", content_type),
+            ("Content-Length", length.as_str()),
+        ],
+    );
+    // Long enough for the server to parse the head, run the handler and reach
+    // the point where it must decide what to do with the unread body.
+    thread::sleep(Duration::from_millis(50));
+    // A write error is not this helper's claim; the answer is, and a server
+    // that gave up on the request shows that on the read below.
+    let _ = conn.stream.write_all(body);
+    conn.read_response()
+}
+
+#[test]
+fn an_early_answer_still_reaches_a_client_whose_body_arrives_late() {
+    // Every route below answers before it has any use for the request body.
+    // The answer must still be delivered: a client that writes the head and
+    // the body in separate writes otherwise gets a reset instead of the
+    // status it is owed.
+    let server = TestServer::start();
+    let body = br#"{"kind":"start_local","args":{}}"#;
+
+    let unknown_route =
+        request_with_late_body(server.addr, "POST", "/v1/unknown-canary-path", "application/json", body);
+    assert_error_envelope(&unknown_route, 404, "not_found");
+
+    let wrong_method =
+        request_with_late_body(server.addr, "PUT", "/v1/commands", "application/json", body);
+    assert_error_envelope(&wrong_method, 405, "method_not_allowed");
+
+    let health_post = request_with_late_body(server.addr, "POST", "/v1/health", "application/json", body);
+    assert_error_envelope(&health_post, 405, "method_not_allowed");
+
+    assert_eq!(server.fake.submit_calls(), 0, "refused commands must not reach the bridge");
+}
+
 #[test]
 fn command_post_requires_json_content_type() {
     let server = TestServer::start();

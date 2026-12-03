@@ -7,10 +7,13 @@ use agentranch::{
     api::{
         backend::Backend,
         bridge::{BridgeWake, ServiceBridge},
-        http::{serve_connection, EventHubAccess, HttpApp},
+        http::{
+            serve_connection, EventHubAccess, HttpApp, BODY_DEADLINE, BODY_LIMIT, LINGER_DEADLINE,
+        },
     },
     config::Mode,
     core::projects::ProjectSnapshot,
+    core::skills::SKILL_UPLOAD_LIMIT,
     core::service::{
         AppSnapshot, CommandResult, LiveOutputEvent, Readiness, SubmitError, UiCommand,
     },
@@ -22,10 +25,11 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering::SeqCst},
+        mpsc,
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -171,6 +175,8 @@ struct TestServer {
     addr: SocketAddr,
     state_dir: PathBuf,
     stop: Arc<AtomicBool>,
+    /// One message for every connection the server has finished serving.
+    finished: mpsc::Receiver<()>,
     owner: Option<JoinHandle<()>>,
     server: Option<JoinHandle<()>>,
 }
@@ -205,6 +211,7 @@ impl TestServer {
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
         let server_stop = stop.clone();
+        let (finished, finished_rx) = mpsc::channel();
         let server = thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -220,8 +227,10 @@ impl TestServer {
                     match tokio::time::timeout(Duration::from_millis(50), listener.accept()).await {
                         Ok(Ok((stream, _))) => {
                             let app = app.clone();
+                            let finished = finished.clone();
                             tokio::spawn(async move {
                                 let _ = serve_connection(stream, app).await;
+                                let _ = finished.send(());
                             });
                         }
                         Ok(Err(_)) => break,
@@ -230,7 +239,7 @@ impl TestServer {
                 }
             });
         });
-        Self { addr, state_dir, stop, owner: Some(owner), server: Some(server) }
+        Self { addr, state_dir, stop, finished: finished_rx, owner: Some(owner), server: Some(server) }
     }
 
     /// The same directory the manager's dispatch-time resolver reads.
@@ -294,12 +303,20 @@ struct Conn {
 
 struct HttpResponse {
     status: u16,
+    headers: Vec<(String, String)>,
     body: Vec<u8>,
 }
 
 impl HttpResponse {
     fn json(&self) -> Value {
         serde_json::from_slice(&self.body).unwrap_or(Value::Null)
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
     }
 
     fn error_code(&self) -> String {
@@ -321,7 +338,27 @@ impl Conn {
     }
 
     fn send_head(&mut self, method: &str, path: &str, content_type: Option<&str>, declared: usize) {
-        let mut request = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
+        self.write_head(method, path, content_type, declared, true);
+    }
+
+    /// The same head without "Connection: close", as a client that means to
+    /// reuse the connection sends it.
+    fn send_head_reusing(&mut self, method: &str, path: &str, content_type: Option<&str>, declared: usize) {
+        self.write_head(method, path, content_type, declared, false);
+    }
+
+    fn write_head(
+        &mut self,
+        method: &str,
+        path: &str,
+        content_type: Option<&str>,
+        declared: usize,
+        close: bool,
+    ) {
+        let mut request = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+        if close {
+            request.push_str("Connection: close\r\n");
+        }
         if let Some(content_type) = content_type {
             request.push_str(&format!("Content-Type: {content_type}\r\n"));
         }
@@ -362,7 +399,7 @@ impl Conn {
             self.buffer.extend_from_slice(&chunk[..count]);
         }
         let body = self.buffer[..length.min(self.buffer.len())].to_vec();
-        HttpResponse { status, body }
+        HttpResponse { status, headers, body }
     }
 }
 
@@ -463,6 +500,288 @@ fn project_binding_round_trips_and_blocks_deletion() {
     let other = format!("/v1/projects/{}/skills", Uuid::new_v4());
     assert_eq!(server.get(&other).status, 404);
     assert_eq!(server.put_json(&other, &json!({"skills": []})).status, 404);
+}
+
+/// Puts a request on the wire in pieces, each one later than the server needs
+/// to parse what came before it: the head goes alone, then every body segment
+/// after a pause. This is what a client that writes the head and the body
+/// separately, a slow link, or an upload still in progress produces. The
+/// connection is returned once the server has had time to act on all of it.
+fn send_in_pieces(server: &TestServer, method: &str, path: &str, segments: &[&[u8]]) -> Conn {
+    let total: usize = segments.iter().map(|segment| segment.len()).sum();
+    let mut conn = Conn::connect(server.addr);
+    // Without this a small head and body written back to back can still be
+    // coalesced by the stack, which would make the test pass for the wrong reason.
+    conn.stream.set_nodelay(true).unwrap();
+    conn.stream
+        .write_all(
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+                 Content-Type: application/json\r\nContent-Length: {total}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    for segment in segments {
+        // Long enough for the server to parse what it has and reach the point
+        // where it must decide what to do about the rest of the request.
+        thread::sleep(Duration::from_millis(50));
+        // A write error is not this helper's claim; the answer is, and a server
+        // that gave up on the request shows that on the caller's read.
+        let _ = conn.stream.write_all(segment);
+    }
+    // The caller does not read the answer the instant the request is written.
+    // Anything the server still does to the connection after answering — such
+    // as closing it under bytes that follow — happens in this window, and must
+    // not take the answer away.
+    thread::sleep(Duration::from_millis(50));
+    conn
+}
+
+#[test]
+fn an_unknown_project_binding_answers_a_client_whose_body_arrives_late() {
+    // The project lookup answers 404 from published state, before the binding
+    // body is read. A split request used to lose that 404 to a connection
+    // abort: the client saw a reset instead of the status it was owed.
+    let server = TestServer::start(&[]);
+    let unknown = format!("/v1/projects/{}/skills", Uuid::new_v4());
+    let mut conn = send_in_pieces(&server, "PUT", &unknown, &[br#"{"skills":[]}"#]);
+    let response = conn.read_response();
+    assert_eq!(response.status, 404, "{:?}", response.json());
+    assert_eq!(response.error_code(), "not_found");
+}
+
+#[test]
+fn an_upload_refused_by_media_type_is_delivered_while_its_body_is_still_arriving() {
+    // The media-type check refuses an upload from its head alone, while the
+    // bundle is still on its way. A bundle can be as large as the upload cap,
+    // several times the JSON body limit, so the server has to keep taking the
+    // body in up to that cap: giving up on it earlier closes the connection
+    // under the bytes that follow, and the refusal is lost.
+    let server = TestServer::start(&[]);
+    let body = vec![0u8; 2 * 1024 * 1024];
+    let (first, rest) = body.split_at(3 * 512 * 1024);
+    let mut conn = send_in_pieces(&server, "POST", "/v1/skills", &[first, rest]);
+    let response = conn.read_response();
+    assert_eq!(response.status, 415, "{:?}", response.json());
+    assert_eq!(response.error_code(), "unsupported_media_type");
+    assert!(server.get("/v1/skills").json()["skills"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn a_body_that_never_finishes_does_not_hold_the_answer_past_the_deadline() {
+    // Waiting for a body the route never asked for has to stay bounded. A
+    // client that stops sending half way still gets its answer once the body
+    // deadline passes, instead of holding the connection open indefinitely.
+    let server = TestServer::start(&[]);
+    let unknown = format!("/v1/projects/{}/skills", Uuid::new_v4());
+    let mut conn = Conn::connect(server.addr);
+    conn.stream.set_nodelay(true).unwrap();
+    // Declares 13 bytes and sends the first 7; the rest never comes.
+    conn.send_head("PUT", &unknown, Some("application/json"), 13);
+    conn.stream.write_all(br#"{"skill"#).unwrap();
+    let started = Instant::now();
+    let response = conn.read_response();
+    assert_eq!(response.status, 404, "{:?}", response.json());
+    assert!(
+        started.elapsed() < BODY_DEADLINE + Duration::from_secs(3),
+        "answer took {:?}, past the body deadline {:?}",
+        started.elapsed(),
+        BODY_DEADLINE
+    );
+}
+
+#[test]
+fn an_early_answer_leaves_the_connection_usable_for_the_next_request() {
+    // hyper takes a next request on a connection only once the whole of the
+    // previous one has been read. While the body is still on its way, an
+    // answer that left it unread cost the client the connection as well: hyper
+    // closed the read side, as a pooled client finds out on its next request.
+    let server = TestServer::start(&[]);
+    let unknown = format!("/v1/projects/{}/skills", Uuid::new_v4());
+    let mut conn = send_in_pieces(&server, "PUT", &unknown, &[br#"{"skills":[]}"#]);
+    let response = conn.read_response();
+    assert_eq!(response.status, 404, "{:?}", response.json());
+    // `read_response` keeps the body it read in its buffer; it was written for
+    // one response per connection.
+    conn.buffer.clear();
+    conn.stream.write_all(b"GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+    let response = conn.read_response();
+    assert_eq!(response.status, 200, "{:?}", response.json());
+}
+
+#[test]
+fn a_client_offering_to_hold_its_body_is_answered_without_being_asked_for_it() {
+    // A client that sends "Expect: 100-continue" holds its body back until
+    // the server says "100 Continue" or answers: curl does this for a body
+    // over a megabyte, and always when the size is unknown. An answer that
+    // does not need the body must not ask for it (RFC 9110 §10.1.1): the
+    // client would upload it only to have it thrown away, and a body past the
+    // upload cap would again be closed under while it is still arriving.
+    let server = TestServer::start(&[]);
+    let unknown = format!("/v1/projects/{}/skills", Uuid::new_v4());
+    let mut conn = Conn::connect(server.addr);
+    let request = format!(
+        "PUT {unknown} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\
+         Content-Length: 13\r\nExpect: 100-continue\r\n\r\n"
+    );
+    conn.stream.write_all(request.as_bytes()).unwrap();
+    // The body is never sent: a compliant client waits, and here it must not
+    // have to, so the first and only answer has to be the final status.
+    let response = conn.read_response();
+    assert_eq!(response.status, 404, "{:?}", response.json());
+    assert_eq!(response.error_code(), "not_found");
+    // The body was never read, so no next request can follow it on this
+    // connection: the answer has to say that the connection ends with it.
+    assert_eq!(response.header("connection"), Some("close"));
+}
+
+/// Writes `head` alone, then every piece of the body after `pause`, and stops
+/// at the first piece the connection no longer takes, which is what a server
+/// closing under a sender looks like from here. Returns the connection, the
+/// answer still unread, and how many pieces went out.
+fn send_pieces(server: &TestServer, head: String, pieces: &[&[u8]], pause: Duration) -> (Conn, usize) {
+    let mut conn = Conn::connect(server.addr);
+    // Without this a small head and body written back to back can still be
+    // coalesced by the stack, which would make a test pass for the wrong reason.
+    conn.stream.set_nodelay(true).unwrap();
+    conn.stream.write_all(head.as_bytes()).unwrap();
+    // Long enough for the server to parse the head and decide what to do
+    // about the rest of the request.
+    thread::sleep(Duration::from_millis(50));
+    let mut sent = 0;
+    for piece in pieces {
+        if conn.stream.write_all(piece).is_err() {
+            break;
+        }
+        sent += 1;
+        thread::sleep(pause);
+    }
+    (conn, sent)
+}
+
+#[test]
+fn a_command_refused_for_its_size_reaches_a_client_still_sending_it() {
+    // The size is refused from Content-Length alone, as soon as the head is
+    // in, and no client waits for a verdict before it starts on the body. A
+    // sender that was still going used to lose the 413: the connection was
+    // closed under it and reset, and what the client saw was a failed send.
+    let server = TestServer::start(&[]);
+    let head = format!(
+        "POST /v1/commands HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n",
+        BODY_LIMIT + 512 * 1024
+    );
+    let piece = vec![0u8; 256 * 1024];
+    let (mut conn, sent) = send_pieces(&server, head, &[piece.as_slice(); 3], Duration::from_millis(50));
+    let response = conn.read_response();
+    assert_eq!(response.status, 413, "{:?} after {sent} of 3 pieces", response.json());
+    assert_eq!(response.error_code(), "payload_too_large");
+}
+
+#[test]
+fn an_upload_refused_for_its_size_reaches_a_client_still_sending_it() {
+    // The same refusal on the upload route, whose cap is eight times the
+    // command cap: a bundle past it is large enough that its sender is always
+    // still going when the refusal leaves.
+    let server = TestServer::start(&[]);
+    let head = format!(
+        "POST /v1/skills HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/zip\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n",
+        SKILL_UPLOAD_LIMIT + 1024 * 1024
+    );
+    let piece = vec![0u8; 256 * 1024];
+    let (mut conn, sent) = send_pieces(&server, head, &[piece.as_slice(); 3], Duration::from_millis(50));
+    let response = conn.read_response();
+    assert_eq!(response.status, 413, "{:?} after {sent} of 3 pieces", response.json());
+    assert_eq!(response.error_code(), "payload_too_large");
+    assert!(server.get("/v1/skills").json()["skills"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn a_slow_sender_above_the_upload_cap_still_gets_its_answer() {
+    // Above the cap the server stops waiting for a body once it has taken the
+    // cap's worth. A sender that is still going then — a throttled upload, a
+    // bundle streamed as it is packed — used to lose its answer: the
+    // connection closed under the pieces still on their way.
+    let server = TestServer::start(&[]);
+    let unknown = Uuid::new_v4();
+    let head = format!(
+        "PUT /v1/projects/{unknown}/skills HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        SKILL_UPLOAD_LIMIT + 1024 * 1024
+    );
+    let piece = vec![0u8; 256 * 1024];
+    let pieces = [piece.as_slice(); 36];
+    let (mut conn, sent) = send_pieces(&server, head, &pieces, Duration::from_millis(5));
+    let response = conn.read_response();
+    assert_eq!(sent, pieces.len(), "the server stopped taking the body before it was sent");
+    assert_eq!(response.status, 404, "{:?}", response.json());
+    assert_eq!(response.error_code(), "not_found");
+}
+
+#[test]
+fn a_body_too_slow_to_finish_still_gets_its_refusal() {
+    // A route gives up on its body at the body deadline and answers 400 while
+    // the client is still sending. That answer used to be lost the same way,
+    // and because the connection ends with it, it has to say so: a pooled
+    // client would otherwise put its next request on a connection whose
+    // remaining life is spent discarding whatever arrives.
+    let server = TestServer::start(&[]);
+    let mut conn = Conn::connect(server.addr);
+    conn.stream.set_nodelay(true).unwrap();
+    // Declares 40 bytes that arrive one every 250 ms: the deadline passes first.
+    conn.send_head_reusing("POST", "/v1/commands", Some("application/json"), 40);
+    conn.stream.write_all(b"{").unwrap();
+    let started = Instant::now();
+    let mut sent = 1;
+    while started.elapsed() < BODY_DEADLINE + Duration::from_secs(2) {
+        thread::sleep(Duration::from_millis(250));
+        if conn.stream.write_all(b" ").is_err() {
+            break;
+        }
+        sent += 1;
+    }
+    let response = conn.read_response();
+    assert_eq!(response.status, 400, "{:?} after {sent} of 40 bytes", response.json());
+    assert_eq!(response.error_code(), "bad_request");
+    assert_eq!(response.header("connection"), Some("close"));
+}
+
+#[test]
+fn an_answer_that_ends_the_connection_says_so() {
+    // hyper has already written an answer's head by the time it finds the
+    // request body abandoned, so it closes the connection without the answer
+    // saying so, and a client that pools connections reads that as reusable.
+    // The answer is the last on its connection and has to say that it is.
+    let server = TestServer::start(&[]);
+    let mut conn = Conn::connect(server.addr);
+    conn.send_head_reusing("POST", "/v1/commands", Some("application/json"), BODY_LIMIT + 1);
+    let response = conn.read_response();
+    assert_eq!(response.status, 413, "{:?}", response.json());
+    assert_eq!(response.header("connection"), Some("close"));
+}
+
+#[test]
+fn a_client_that_never_closes_does_not_keep_its_connection_open_forever() {
+    // The server finishes closing a connection only once its client closes or
+    // the linger deadline passes. A client that has its answer, was told the
+    // connection ends with it, and still keeps its side open must not hold a
+    // server task and a socket for longer than that. All a client can see of
+    // the server closing is the half-close that follows its answer, so the end
+    // of the server's work is watched on the server: serving the connection
+    // has to return.
+    let server = TestServer::start(&[]);
+    let mut conn = Conn::connect(server.addr);
+    conn.send_head_reusing("POST", "/v1/commands", Some("application/json"), BODY_LIMIT + 1);
+    let response = conn.read_response();
+    assert_eq!(response.status, 413, "{:?}", response.json());
+    assert_eq!(response.header("connection"), Some("close"));
+    let started = Instant::now();
+    // `conn` stays open and sends nothing from here on. A timeout here, not a
+    // failed read, is what a server that only lingers looks like.
+    let served = server.finished.recv_timeout(LINGER_DEADLINE + Duration::from_secs(3));
+    assert!(served.is_ok(), "still being served {} ms after its answer", started.elapsed().as_millis());
 }
 
 /// Bind through a non-canonical UUID form and prove the manager's resolver —

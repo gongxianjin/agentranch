@@ -1,4 +1,4 @@
-//! Nonblocking workbench interface. A successful submit means only acceptance.
+//! Workbench interface. Submitting does not wait for execution; success means only acceptance.
 
 use crate::core::service::{AppSnapshot, CommandResult, LiveOutputEvent, ServiceHandle, SubmitError, UiCommand};
 use std::sync::Arc;
@@ -8,9 +8,10 @@ use std::sync::Arc;
 pub trait Backend: Send {
     fn try_submit(&self, command: UiCommand) -> Result<u64, SubmitError>;
     fn drain_updates(&mut self) -> (Vec<LiveOutputEvent>, Vec<CommandResult>);
+    /// Reads the latest published snapshot; may wait on the publication lock.
     fn snapshot(&mut self) -> Arc<AppSnapshot>;
     /// Non-blocking stop request. The core keeps draining until it publishes
-    /// its stopped snapshot; `disconnect` remains the only blocking cleanup.
+    /// its stopped snapshot; `disconnect` waits for cleanup.
     fn request_stop(&self) {}
     fn disconnect(&self);
     /// Whether the UI close flow must wait for the backend to publish a stopped

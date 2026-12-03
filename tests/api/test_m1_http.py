@@ -1080,6 +1080,85 @@ def test_disabled_commands_and_fixed_error_envelopes(daemon):
             assert "synthetic/gateway.json" not in text
 
 
+def sent_in_pieces(
+    child: Daemon, method: str, path: str, headers: dict[str, str], pieces: list[bytes]
+) -> tuple[http.client.HTTPConnection, Response]:
+    """One JSON request sent the way a slow uploader sends it: the head alone, then
+    the body in pieces, with a pause after the head and after every piece.
+
+    By the first piece the daemon has read the head and decided what to do about
+    the rest of the request. Returns the connection, still open if the answer
+    allowed that, and the answer read from it.
+    """
+    connection = http.client.HTTPConnection("127.0.0.1", child.port, timeout=15.0)
+    connection.putrequest(method, path)
+    connection.putheader("Content-Type", "application/json")
+    for name, value in headers.items():
+        connection.putheader(name, value)
+    connection.endheaders()
+    time.sleep(0.05)
+    for piece in pieces:
+        connection.send(piece)
+        time.sleep(0.05)
+    response = connection.getresponse()
+    answer = Response(
+        response.status,
+        {name.lower(): value for name, value in response.getheaders()},
+        response.read(),
+    )
+    return connection, answer
+
+
+def test_an_answer_to_a_body_nobody_reads_arrives_and_leaves_the_connection_usable(daemon):
+    """The 404 for an unregistered project is written without its body, and still
+    reaches a client that has not finished sending.
+
+    Closing a connection over a body that was not read resets it under the sender,
+    and the answer is lost: ``test_m1_skills_http.py``'s
+    ``test_binding_for_an_unknown_project_is_not_found`` failed about once in 50 runs
+    with ``ConnectionAbortedError``. The body is read and dropped before the answer
+    goes out, so the connection can also take a next request.
+    """
+    child = daemon("real")
+    body = b'{"skills":[]}'
+    path = f"/v1/projects/{uuid.uuid4()}/skills"
+    connection, answer = sent_in_pieces(
+        child, "PUT", path, {"Content-Length": str(len(body))}, [body[:7], body[7:]]
+    )
+    try:
+        assert answer.status == 404, answer.body[:200]
+        assert answer.error_code() == "not_found"
+        # http.client lets go of a connection whose answer says it ends with that answer.
+        assert connection.sock is not None, "the 404 ended the connection"
+        kept = connection.sock
+        connection.request("GET", "/v1/health")
+        following = connection.getresponse()
+        assert following.status == 200
+        assert connection.sock is kept
+        following.read()
+    finally:
+        connection.close()
+
+
+def test_a_size_refusal_reaches_a_client_still_sending_and_ends_the_connection(daemon):
+    """A 413 read off ``Content-Length`` leaves while the body is still on its way.
+
+    The daemon does not wait for a body it refuses, so its client is always still
+    sending when the refusal leaves. The refusal has to reach that client all the
+    same, and as no next request can follow it, the answer says it ends the
+    connection.
+    """
+    child = daemon("real")
+    piece = b"x" * (256 * 1024)
+    connection, answer = sent_in_pieces(
+        child, "POST", "/v1/commands", {"Content-Length": str(1024 * 1024 + 1)}, [piece] * 3
+    )
+    connection.close()
+    assert answer.status == 413, answer.body[:200]
+    assert answer.error_code() == "payload_too_large"
+    assert answer.headers.get("connection") == "close"
+
+
 def test_allowed_project_commands_reach_the_core_and_refresh_round_trips(daemon):
     """The allowed project commands are the four create/refresh side plus import.
 
