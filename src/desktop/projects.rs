@@ -115,7 +115,18 @@ fn project_list_status(work_run: Option<&RunView>, activity: Option<&ProjectActi
         Some("done") => Some("任务：已完成".into()),
         Some("failed") => Some("任务：失败".into()),
         Some("cancelled") => Some("任务：已取消".into()),
-        Some("unknown") => Some("任务：结果未知，名额保留".into()),
+        Some("unknown") => {
+            let cause: String = work_run
+                .and_then(|view| view.run.detail.get("reason"))
+                .and_then(|value| value.as_str())
+                .map(|text| text.chars().take(400).collect())
+                .unwrap_or_default();
+            Some(if cause.is_empty() {
+                "任务：结果未知，名额保留".into()
+            } else {
+                format!("任务：结果未知，名额保留；原因：{cause}")
+            })
+        }
         _ => activity.map(|output| format!("执行：{}", output.status_label()))
             .or_else(|| work_run.map(|_| "任务：执行中".into())),
     }

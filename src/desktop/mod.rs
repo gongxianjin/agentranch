@@ -462,7 +462,10 @@ impl Workbench {
                     if e.code == "provision_error" && e.message.starts_with("Worker 自动准备受阻（helper_unavailable）：") {
                         e.next_step = "本地 Worker 准备组件不可用，尚未连接 Linux。请解压并运行完整程序包，保留 tools/paramiko_provision.py 和 runtime/python/python.exe；不要只复制 exe，也不要因此反复修改密码或 API key。".into();
                     }
-                    self.onboarding_failure = Some((e.code.clone(), e.next_step.clone()));
+                    // Keep the core message, not just the code: the fixed guard
+                    // and helper failures both carry different next actions.
+                    let cause: String = e.message.chars().take(400).collect();
+                    self.onboarding_failure = Some((format!("{}：{}", e.code, cause), e.next_step.clone()));
                     self.onboarding_reprepare_requested = false;
                     for worker in &mut self.configured_workers { worker.password.clear(); }
                     self.onboarding_model_token.clear();

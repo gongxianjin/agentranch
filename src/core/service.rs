@@ -429,7 +429,10 @@ impl LocalRuntime {
     can_decide=true;
     approvals.push(ApprovalView{run_id:run.id.clone(),attempt:run.attempt,session:run.session.clone().context("approval session missing")?,request_id:p["request_id"].as_str().context("request missing")?.into(),generation:p["generation"].as_u64().context("generation missing")?,scope_hash:p["scope_hash"].as_str().context("scope missing")?.into(),expires_at:p["expires_at"].as_u64().context("expiry missing")?,offered,summary:p["summary"].as_str().unwrap_or("模拟审批").chars().take(1024).collect(),simulated:true,can_decide:owned&&now<run.deadline});
    }
-   let reason=if !owned{Some("任务属于其他可信入口，只读".into())}else if terminal{Some("已终止；重试仍需精确退出证据".into())}else if run.status=="unknown"{Some("执行结果未知；保留名额，不能自动重跑".into())}else{None};
+   let reason=if !owned{Some("任务属于其他可信入口，只读".into())}else if terminal{Some("已终止；重试仍需精确退出证据".into())}else if run.status=="unknown"{
+    let cause:String=run.detail.get("reason").and_then(|value|value.as_str()).map(|text|text.chars().take(400).collect()).unwrap_or_default();
+    if cause.is_empty(){Some("执行结果未知；保留名额，不能自动重跑".into())}else{Some(format!("执行结果未知；保留名额，不能自动重跑。原因：{cause}"))}
+   }else{None};
    // Per design §5.1/§5.2: a query is allowed for any not-yet-terminal run that
    // was actually dispatched; takeover is offered for `unknown`/`cancel_pending`
    // (and, with a prior generation, an adopted running state); abandon for
