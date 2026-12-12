@@ -195,6 +195,10 @@ impl SshWorkerTransport {
         command.env_clear();
         #[cfg(windows)]
         {
+            use std::os::windows::process::CommandExt;
+            // The Manager is a GUI-subsystem process; without this flag the
+            // console Python helper opens its own empty console window.
+            command.creation_flags(0x08000000);
             let system_root = std::env::var("SystemRoot")
                 .context("Windows SystemRoot environment is required for bundled Python runtime")?;
             command.env("SystemRoot", system_root);

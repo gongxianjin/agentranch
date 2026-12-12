@@ -11,7 +11,16 @@ pub fn worker_executable(executable: &Path) -> anyhow::Result<PathBuf> {
 
 pub fn validate_worker(worker_exe: &Path) -> anyhow::Result<()> {
     ensure!(worker_exe.is_file(), "sibling worker executable is missing");
-    let output = Command::new(worker_exe).arg("--identity").output()
+    let mut command = Command::new(worker_exe);
+    command.arg("--identity");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // The Manager is a GUI-subsystem process; without this flag the
+        // console worker opens its own empty console window for the probe.
+        command.creation_flags(0x08000000);
+    }
+    let output = command.output()
         .map_err(|_| anyhow::anyhow!("sibling worker identity could not be read"))?;
     ensure!(output.status.success(), "sibling worker identity could not be read");
     let actual: Value = serde_json::from_slice(&output.stdout)
