@@ -62,6 +62,19 @@ pub fn classify_windows_resource_notice(_reason: &str) -> &'static str {
     "TEST_ENV_RESOURCE_LIMIT"
 }
 
+/// Turn a raw owner/model failure into one actionable next step. Keep the raw
+/// cause visible; this only adds guidance for the cases we have evidence for.
+pub fn unknown_next_step(cause: &str) -> Option<&'static str> {
+    let lower = cause.to_ascii_lowercase();
+    if lower.contains("model_stream") && lower.contains("timed out") {
+        Some("检查 Worker 到模型网关的网络或 ACL：Worker 侧 TLS 可通但 HTTP 无响应")
+    } else if lower.contains("model_stream") {
+        Some("检查 Worker 到模型网关的连通性、模型名与凭据")
+    } else {
+        None
+    }
+}
+
 pub struct ServiceOptions {pub mode:Mode,pub state_dir:PathBuf,pub worker_exe:PathBuf,pub gateway_key:Option<Vec<u8>>,pub gateway_model_token:Option<Vec<u8>>}
 impl fmt::Debug for ServiceOptions {
  fn fmt(&self, formatter:&mut fmt::Formatter<'_>)->fmt::Result {
@@ -431,7 +444,12 @@ impl LocalRuntime {
    }
    let reason=if !owned{Some("任务属于其他可信入口，只读".into())}else if terminal{Some("已终止；重试仍需精确退出证据".into())}else if run.status=="unknown"{
     let cause:String=run.detail.get("reason").and_then(|value|value.as_str()).map(|text|text.chars().take(400).collect()).unwrap_or_default();
-    if cause.is_empty(){Some("执行结果未知；保留名额，不能自动重跑".into())}else{Some(format!("执行结果未知；保留名额，不能自动重跑。原因：{cause}"))}
+    let base="执行结果未知；保留名额，不能自动重跑";
+    match (cause.is_empty(),unknown_next_step(&cause)) {
+     (true,_)=>Some(base.into()),
+     (false,Some(hint))=>Some(format!("{base}。原因：{cause}。下一步：{hint}")),
+     (false,None)=>Some(format!("{base}。原因：{cause}")),
+    }
    }else{None};
    // Per design §5.1/§5.2: a query is allowed for any not-yet-terminal run that
    // was actually dispatched; takeover is offered for `unknown`/`cancel_pending`

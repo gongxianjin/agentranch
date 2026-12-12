@@ -123,6 +123,8 @@ fn project_list_status(work_run: Option<&RunView>, activity: Option<&ProjectActi
                 .unwrap_or_default();
             Some(if cause.is_empty() {
                 "任务：结果未知，名额保留".into()
+            } else if let Some(hint) = agentranch::core::service::unknown_next_step(&cause) {
+                format!("任务：结果未知，名额保留；原因：{cause}。下一步：{hint}")
             } else {
                 format!("任务：结果未知，名额保留；原因：{cause}")
             })
