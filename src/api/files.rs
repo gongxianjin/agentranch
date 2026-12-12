@@ -57,7 +57,8 @@ pub struct ArtifactBytes {
     pub content_disposition: &'static str,
 }
 
-/// Read the isolated schema 2 settings file without activating anything.
+/// Read isolated schema 2 settings (SQLite first, legacy JSON if absent)
+/// without activating anything.
 ///
 /// The returned value is exactly what is stored, including synthetic test
 /// secrets; no historical, v1 or vault configuration is consulted.
@@ -147,16 +148,20 @@ fn verify_settings_entry(
             Err(_) => return Err(ApiFileError::Unavailable),
         }
     }
-    match std::fs::symlink_metadata(&path) {
-        Ok(metadata) => {
-            if !is_plain_file(&metadata) {
-                return Err(ApiFileError::InvalidStore);
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return Err(ApiFileError::Unavailable),
+    let db_exists = verify_settings_file(&path)?;
+    if !require_directory && !db_exists {
+        verify_settings_file(&store.legacy_path())?;
     }
     Ok(())
+}
+
+fn verify_settings_file(path: &Path) -> Result<bool, ApiFileError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if is_plain_file(&metadata) => Ok(true),
+        Ok(_) => Err(ApiFileError::InvalidStore),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(ApiFileError::Unavailable),
+    }
 }
 
 fn is_plain_directory(metadata: &std::fs::Metadata) -> bool {

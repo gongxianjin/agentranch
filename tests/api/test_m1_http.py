@@ -21,6 +21,7 @@ provisions a host over SSH.
 """
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import hashlib
 import http.client
@@ -986,11 +987,17 @@ def test_settings_canary_round_trip_and_no_secret_leak(daemon):
     assert child.request("PUT", "/v1/settings/connection", settings, headers={"Content-Type": "text/plain"}).status == 415
     assert child.request("PATCH", "/v1/settings/connection").status == 405
 
-    # A disabled command that carries a secret argument answers the fixed 403.
-    disabled = child.command(
+    # Open SSE before submitting so the provisioning rejection can't race past
+    # the checkpoint. An invalid host takes the core rejection path without
+    # entering the real SSH helper, even when the installed pack has assets.
+    stream = child.open_sse()
+    checkpoint = stream.next_frame(15.0)
+    assert checkpoint.event == "snapshot"
+    assert canary not in checkpoint.raw
+    rejected = child.command(
         "provision_worker",
         {
-            "host": "192.0.2.10",
+            "host": "not-an-ip",
             "root_user": "root",
             "root_password": canary,
             "model_base_url": "https://127.0.0.1:9",
@@ -998,17 +1005,13 @@ def test_settings_canary_round_trip_and_no_secret_leak(daemon):
             "model": "canary-model",
         },
     )
-    # provision_worker carries a secret in its args; whatever the policy answers
-    # (it is Allowed in Real mode now), the secret must never be echoed back in
-    # the command response, an error body, or any stream/health/snapshot/discovery.
-    assert disabled.status in (202, 403)
-    assert canary not in disabled.body.decode("utf-8", "replace")
+    assert rejected.status == 202
+    assert canary not in rejected.body.decode("utf-8", "replace")
+    receipt = stream.wait_receipt(rejected.payload()["request_id"])
+    assert receipt["error"]["code"] == "provision_error"
+    assert canary not in json.dumps(receipt)
 
     # The secret never reaches the event stream, health, snapshot or discovery.
-    stream = child.open_sse()
-    checkpoint = stream.next_frame(15.0)
-    assert checkpoint.event == "snapshot"
-    assert canary not in checkpoint.raw
     snapshot = child.request("GET", "/v1/snapshot").body.decode("utf-8", "replace")
     health = child.request("GET", "/v1/health").body.decode("utf-8", "replace")
     assert canary not in snapshot
@@ -1025,8 +1028,12 @@ def test_settings_canary_round_trip_and_no_secret_leak(daemon):
             continue
         assert canary not in response.body.decode("utf-8", "replace"), (method, path)
 
-    # The plaintext file exists by design and is the only place it is stored.
-    assert canary in (child.state / "connection-settings.json").read_text(encoding="utf-8")
+    # The dedicated configuration database is the only place the secret is stored.
+    settings_db = (child.state / "connection-settings.sqlite").resolve()
+    with contextlib.closing(sqlite3.connect(settings_db.as_uri() + "?mode=ro", uri=True)) as db:
+        payload, = db.execute("SELECT payload FROM connection_settings WHERE id = 1").fetchone()
+    assert json.loads(payload)["model"]["api_key"] == canary
+    assert not (child.state / "connection-settings.json").exists()
 
 
 def test_disabled_commands_and_fixed_error_envelopes(daemon):

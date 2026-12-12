@@ -137,8 +137,8 @@ class ManagerWindowTests(unittest.TestCase):
         driver = load_driver(self)
         ui = ForegroundFixture()
         ui.SetForegroundWindow = lambda hwnd: 0
-        with mock.patch.object(driver.time, "monotonic", side_effect=lambda: ui.now), \
-             mock.patch.object(driver.time, "sleep", side_effect=ui.sleep):
+        with mock.patch.object(driver, "time", types.SimpleNamespace(
+                monotonic=lambda: ui.now, sleep=ui.sleep)):
             with self.assertRaisesRegex(driver.ClosureCheckError, "HUMAN_FOREGROUND_REQUIRED"):
                 driver.wait_for_owned_foreground(ui, 7, 123, timeout=0.03, poll_interval=0.001)
         self.assertEqual(ui.input_events, [])
@@ -166,8 +166,8 @@ class ManagerWindowTests(unittest.TestCase):
                 ui = ForegroundFixture()
                 session = {"evidence": root, "ui": ui, "process": types.SimpleNamespace(pid=123, poll=lambda: None),
                            "hwnd": 7, "database": database, "gateway_path": root / "gateway.json"}
-                with mock.patch.object(driver.time, "monotonic", side_effect=lambda: ui.now), \
-                     mock.patch.object(driver.time, "sleep", side_effect=ui.sleep):
+                with mock.patch.object(driver, "time", types.SimpleNamespace(
+                        monotonic=lambda: ui.now, sleep=ui.sleep)):
                     with self.assertRaisesRegex(driver.ClosureCheckError, "HUMAN_FOREGROUND_REQUIRED"):
                         driver.drive_manager(session, control_timeout=20)
                 self.assertEqual(ui.input_events, [], "non-foreground input must never reach the adapter")
@@ -196,8 +196,8 @@ class ManagerWindowTests(unittest.TestCase):
             ui = ForegroundFixture(becomes_foreground_at=0.2)
             session = {"evidence": root, "ui": ui, "process": types.SimpleNamespace(pid=123, poll=lambda: None),
                        "hwnd": 7, "database": database}
-            with mock.patch.object(driver.time, "monotonic", side_effect=lambda: ui.now), \
-                 mock.patch.object(driver.time, "sleep", side_effect=ui.sleep):
+            with mock.patch.object(driver, "time", types.SimpleNamespace(
+                    monotonic=lambda: ui.now, sleep=ui.sleep)):
                 driver.drive_manager(session, control_timeout=2)
             self.assertEqual(ui.input_events, [("click", 0.2, 7)])
 

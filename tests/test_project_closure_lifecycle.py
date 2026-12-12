@@ -191,6 +191,7 @@ def test_page_actions_run_after_admission_and_before_the_manager_closes(tmp_path
 
     def page(_session):
         stages.append("page")
+        return "FINISHED"
 
     def verify(_session):
         stages.append("verify")
@@ -202,6 +203,16 @@ def test_page_actions_run_after_admission_and_before_the_manager_closes(tmp_path
     assert result["status"] == "PASS_MANAGER_PROJECT_CLOSURE", result
     assert stages == ["dispatch", "verify", "page", "manager_close"]
     assert result["page"] == "DONE"
+
+
+def test_incomplete_page_is_not_reported_done(tmp_path):
+    driver = load_driver()
+    root, secrets, prepare, manager, admitted = _page_phase_driver(tmp_path / "project-closure")
+    result = driver.run_project_closure(
+        root, secrets, prepare, manager, lambda _s: None, admitted, page=lambda _s: None)
+    assert result["status"] == "BLOCKED_OR_FAILED"
+    assert result["failed_stage"] == "manager_page"
+    assert result["page"] == "NOT_RUN"
 
 
 def test_a_failed_page_action_is_a_named_stage_failure(tmp_path):
@@ -236,6 +247,7 @@ def test_resume_after_a_page_failure_finishes_without_repeating_applied_input(tm
     (controls / "command-0002.json").write_text(json.dumps({"action": "type-text", "text": "applied-before"}), encoding="utf-8")
     (root / "command-0002-result.json").write_text(json.dumps({"action": "type-text"}), encoding="utf-8")
     (controls / "command-0003.json").write_text(json.dumps({"action": "click-at", "x": 7, "y": 8}), encoding="utf-8")
+    (controls / "command-0004.json").write_text(json.dumps({"action": "finish"}), encoding="utf-8")
     (root / "result.json").write_text('{"status": "BLOCKED_OR_FAILED"}', encoding="utf-8")
     state_root = root / "manager-state"
     state_root.mkdir()

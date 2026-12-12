@@ -1,5 +1,6 @@
 //! Plaintext local connection preferences, separate from execution evidence.
-use std::{fmt, io::{Read, Write}, path::{Path, PathBuf}};
+use std::{fmt, io::Read, path::{Path, PathBuf}};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 pub const CURRENT_SCHEMA: u32 = 2;
@@ -152,46 +153,73 @@ impl std::error::Error for ConnectionSettingsError {}
 pub struct ConnectionSettingsStore { directory: PathBuf }
 impl ConnectionSettingsStore {
     pub fn new(directory: &Path) -> Self { Self { directory: directory.into() } }
-    /// Exact file the store reads and replaces atomically.
-    pub fn path(&self) -> PathBuf { self.directory.join("connection-settings.json") }
+    /// The plaintext SQLite settings database, separate from the run store.
+    pub fn path(&self) -> PathBuf { self.directory.join("connection-settings.sqlite") }
+    pub(crate) fn legacy_path(&self) -> PathBuf { self.directory.join("connection-settings.json") }
+
     pub fn load(&self) -> Result<Option<ConnectionSettings>, ConnectionSettingsError> {
-        let file = match std::fs::File::open(self.path()) {
+        let path = self.path();
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() => {},
+            Ok(_) => return Err(ConnectionSettingsError::Io),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return self.load_legacy(),
+            Err(_) => return Err(ConnectionSettingsError::Io),
+        }
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(database_error)?;
+        let payload = db.query_row(
+            "SELECT CASE WHEN length(CAST(payload AS BLOB)) <= ?1 THEN payload END
+             FROM connection_settings WHERE id = 1",
+            [MAX_FILE_BYTES as i64], |row| row.get::<_, Option<String>>(0),
+        ).optional().map_err(database_error)?;
+        let payload = payload.flatten().ok_or(ConnectionSettingsError::InvalidFile)?;
+        decode_settings(payload.as_bytes()).map(Some)
+    }
+
+    fn load_legacy(&self) -> Result<Option<ConnectionSettings>, ConnectionSettingsError> {
+        let file = match std::fs::File::open(self.legacy_path()) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(ConnectionSettingsError::Io),
         };
         let mut bytes = Vec::new();
         file.take((MAX_FILE_BYTES + 1) as u64).read_to_end(&mut bytes).map_err(|_| ConnectionSettingsError::Io)?;
-        if bytes.len() > MAX_FILE_BYTES { return Err(ConnectionSettingsError::InvalidFile); }
-        let settings: ConnectionSettings = serde_json::from_slice(&bytes).map_err(|_| ConnectionSettingsError::InvalidFile)?;
-        settings.validate().map_err(|_| ConnectionSettingsError::InvalidFile)?;
-        Ok(Some(settings))
+        decode_settings(&bytes).map(Some)
     }
+
     pub fn save(&self, settings: &ConnectionSettings) -> Result<(), ConnectionSettingsError> {
         settings.validate()?;
-        let bytes = serde_json::to_vec_pretty(settings).map_err(|_| ConnectionSettingsError::InvalidInput)?;
-        if bytes.len() > MAX_FILE_BYTES { return Err(ConnectionSettingsError::InvalidInput); }
+        let payload = serde_json::to_string(settings).map_err(|_| ConnectionSettingsError::InvalidInput)?;
+        if payload.len() > MAX_FILE_BYTES { return Err(ConnectionSettingsError::InvalidInput); }
         std::fs::create_dir_all(&self.directory).map_err(|_| ConnectionSettingsError::Io)?;
-        let temporary = self.directory.join(format!(".connection-settings-{}.tmp", uuid::Uuid::new_v4().simple()));
-        let destination = self.path();
-        let result = (|| {
-            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary).map_err(|_| ConnectionSettingsError::Io)?;
-            file.write_all(&bytes).and_then(|_| file.sync_all()).map_err(|_| ConnectionSettingsError::Io)?;
-            drop(file);
-            #[cfg(windows)] {
-                use std::os::windows::ffi::OsStrExt;
-                use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
-                let source: Vec<u16> = temporary.as_os_str().encode_wide().chain(Some(0)).collect();
-                let target: Vec<u16> = destination.as_os_str().encode_wide().chain(Some(0)).collect();
-                if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } == 0 {
-                    return Err(ConnectionSettingsError::Io);
-                }
-            }
-            #[cfg(not(windows))]
-            std::fs::rename(&temporary, &destination).map_err(|_| ConnectionSettingsError::Io)?;
-            Ok(())
-        })();
-        if result.is_err() { let _ = std::fs::remove_file(temporary); }
-        result
+        let mut db = Connection::open(self.path()).map_err(database_error)?;
+        let transaction = db.transaction().map_err(database_error)?;
+        transaction.execute_batch(
+            "CREATE TABLE IF NOT EXISTS connection_settings (
+                id INTEGER PRIMARY KEY CHECK (id = 1), payload TEXT NOT NULL
+            );",
+        ).map_err(database_error)?;
+        transaction.execute(
+            "INSERT INTO connection_settings (id, payload) VALUES (1, ?1)
+             ON CONFLICT (id) DO UPDATE SET payload = excluded.payload",
+            [&payload],
+        ).map_err(database_error)?;
+        transaction.commit().map_err(database_error)
+    }
+}
+
+fn decode_settings(bytes: &[u8]) -> Result<ConnectionSettings, ConnectionSettingsError> {
+    if bytes.len() > MAX_FILE_BYTES { return Err(ConnectionSettingsError::InvalidFile); }
+    let settings: ConnectionSettings = serde_json::from_slice(bytes).map_err(|_| ConnectionSettingsError::InvalidFile)?;
+    settings.validate().map_err(|_| ConnectionSettingsError::InvalidFile)?;
+    Ok(settings)
+}
+
+fn database_error(error: rusqlite::Error) -> ConnectionSettingsError {
+    match error {
+        rusqlite::Error::SqliteFailure(error, _) if matches!(error.code,
+            ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt | ErrorCode::Unknown) => ConnectionSettingsError::InvalidFile,
+        rusqlite::Error::InvalidColumnType(..) | rusqlite::Error::Utf8Error(..) => ConnectionSettingsError::InvalidFile,
+        _ => ConnectionSettingsError::Io,
     }
 }

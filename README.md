@@ -6,7 +6,7 @@
 
 - **支持**：SSH 远程 Worker、四角色流水线、调度 Claude Code / Codex CLI、git worktree 隔离。
 - **不承诺**：高可用、权限加密、多租户、公网安全加固、SLA 与故障兜底。
-- **安全提示**：模型 API key 与每台 Worker 的账号密码以**明文**保存在本机配置文件，仅限单机个人内网场景使用；这台机器交给别人之前，先删除 `connection-settings.json`。
+- **安全提示**：模型 API key 与每台 Worker 的密码在界面明文显示，并以**明文**保存在本机 `connection-settings.sqlite`，仅限单机个人内网场景使用。移交机器前，检查并清除该数据库和仍含凭据的旧版 `connection-settings.json`。
 - **维护状态**：单人维护，issue / PR 响应视作者空闲时间，请勿按成熟商业项目的标准要求。
 
 ```
@@ -28,7 +28,7 @@
 |---|---|
 | 14 阶段工作流 + SQLite 账本 + 人工门控 | 本地 headless 测试 + 真实 GUI pointer 测试 |
 | 双击默认进入 real 模式、首次打开连接设置 | GUI 测试 |
-| 模型配置 + 四角色 Worker 明文保存 / 重启恢复 | `rust_connection_settings` 8/8 |
+| 模型配置 + 四角色 Worker 明文保存 / 重启恢复 | `rust_connection_settings` |
 | CLI（`check` / `mcp` / `local-check` / `runner` / `controller`） | 本地 |
 
 ### 待实现（WIP）
@@ -43,7 +43,7 @@
 
 | 限制 | 说明 |
 |---|---|
-| 凭据明文存储 | API key 与 Worker 密码明文落在本机 `connection-settings.json`，不加密 |
+| 凭据明文存储 | API key 与 Worker 密码明文显示并保存到本机 `connection-settings.sqlite`，不加密 |
 | 单机 / 单用户 / 无并发设计 | 不支持多租户、权限隔离 |
 | 无签名 / 无 installer | 双击会有 SmartScreen 提示，属预期 |
 | Windows 原生窗口验收 | 未做（`NOT_RUN`） |
@@ -115,7 +115,7 @@ AI 编码助手最危险的不是写不出代码，而是把"看起来完成了"
 - 每个角色恰好一台 Worker，用"＋ 添加 Worker"追加；角色、IP、id 均不能重复。
 - 最后一页「确认与保存」汇总模型配置与各 Worker 的 ✓/✗；某页没填齐时，页底会提示这一页还缺什么。
 - 不足四台时可以先配一台跑通链路（后续协作派工需要四台各就位）。
-- 全部配置**明文**保在本机 `%LOCALAPPDATA%\agentranch\real\connection-settings.json`（schema 2，原子写入，重启恢复）——这是个人使用定位的取舍：本机单用户、不加密、不并发。如果这台机器会交给别人用，先删掉这个文件。
+- 配置以**明文**保存在本机 `%LOCALAPPDATA%\agentranch\real\connection-settings.sqlite`（schema 2，事务写入，重启恢复）。仅在 SQLite 不存在时读取旧版 `connection-settings.json`；新保存不会改写旧文件。
 
 > ⚠️ 协作派工（拆分→开发→测试→审查的自动流转）仍在建设中；当前版本的角色配置已就位，流水线执行未实现。
 
@@ -153,7 +153,7 @@ AI 编码助手最危险的不是写不出代码，而是把"看起来完成了"
 
 **"拆分任务"点了没反应？** — 先看按钮下 ⚠ 卡片：未配置执行主机会明确告知三步操作；已配置但链路未打通会说明这是版本能力边界，不是操作问题。
 
-**密码和 API key 是明文存的？** — 是，见[连接设置](#连接设置模型与-worker-机)。个人单机使用的定位；共享机器前请删除 `connection-settings.json`。
+**密码和 API key 是明文存的？** — 是，界面明文显示并写入本机 SQLite，见[连接设置](#连接设置模型与-worker-机)。
 
 ## Windows 开发构建：使用已安装 SQLite
 

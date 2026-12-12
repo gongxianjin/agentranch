@@ -211,8 +211,8 @@ impl agentranch::core::provision::Provisioner for FixtureProvisioner {
 fn bundle(root: &Path) -> PathBuf {
     let bundle = root.join("bundle"); std::fs::create_dir(&bundle).unwrap();
     for (name, content) in [("aw-cli", b"worker".as_slice()), ("libsqlite3.so.0", b"loader".as_slice()), ("known_hosts", b"fixture-host-key\n".as_slice()), ("model.pem", b"-----BEGIN CERTIFICATE-----\nsynthetic\n-----END CERTIFICATE-----\n".as_slice())] { std::fs::write(bundle.join(name), content).unwrap(); }
-    write_json(&bundle.join("assets.json"), &json!({"schema":"worker-provision-assets/1","version":"0.3.1","worker":{"path":"aw-cli","bytes":6,"sha256":sha(b"worker")},"loader":{"path":"libsqlite3.so.0","bytes":6,"sha256":sha(b"loader")}}));
-    write_json(&bundle.join("provisioning-prerequisites.json"), &json!({"schema":"worker-provision-prerequisites/1","asset_manifest":"assets.json","asset_version":"0.3.1","known_hosts":"known_hosts","tls_certificate":"model.pem"}));
+    write_json(&bundle.join("assets.json"), &json!({"schema":"worker-provision-assets/1","version":env!("CARGO_PKG_VERSION"),"worker":{"path":"aw-cli","bytes":6,"sha256":sha(b"worker")},"loader":{"path":"libsqlite3.so.0","bytes":6,"sha256":sha(b"loader")}}));
+    write_json(&bundle.join("provisioning-prerequisites.json"), &json!({"schema":"worker-provision-prerequisites/1","asset_manifest":"assets.json","asset_version":env!("CARGO_PKG_VERSION"),"known_hosts":"known_hosts","tls_certificate":"model.pem"}));
     bundle
 }
 

@@ -9,7 +9,7 @@
 一个"Windows 管理 → Linux 真实执行"的跨机工作台：
 
 ```
-Windows Manager（原生 GUI）          Linux Worker（172.28.8.221，示例部署）
+Windows Manager（原生 GUI）          Linux Worker（192.0.2.10，示例部署）
 ┌─────────────────────────┐  SSH(Paramiko)  ┌──────────────────────────┐
 │ agentranch.exe │ ──────────────> │ 原生 Rust ELF（owner-exec）│
 │ + aw-cli.exe（同版配对）  │   signed start  │ → 真实模型调用 → artifact   │
@@ -75,11 +75,11 @@ Windows Manager（原生 GUI）          Linux Worker（172.28.8.221，示例部
 
 > **当前版本边界**：只有列表中的第一台 Worker 会被连接并执行任务；其余角色仅保存配置，尚未参与调度。四角色按阶段自动流转属于后续版本能力，不要据此判断“四台已在协作”。
 
-- **全部信息明文保存在本机配置文件**：模型配置与 Worker 列表（含 API key、每台 Worker 密码）都写入当前状态目录的 `connection-settings.json`，不使用 Windows 凭据管理器。这是个人自用场景的显式取舍：配置文件本身不加密。
-- **凭据边界不变**：明文仅限本机配置文件；运行日志、操作回执、诊断包、源码中仍不出现密码或 API key。
+- **明文显示并保存到本机 SQLite**：模型 API key、每台 Worker 的密码在输入框中直接显示。模型配置与 Worker 列表写入当前状态目录的 `connection-settings.sqlite`，不加密、不使用 Windows 凭据管理器。点击“保存配置”或“自动准备并连接 Worker”时都会保存。
+- 连接凭据的明文配置在本机设置数据库中；不是任务账本、日志或诊断包的一部分。
 - 关闭弹窗会清空本会话内存中的密码与 API key，但**已保存的明文配置仍在磁盘上**，重开程序会完整恢复。保存或恢复配置不代表 Worker 已连接。
 - 更改服务地址会清空已恢复的 API key，需为新地址重新填写；重开弹窗不会覆盖未保存的普通字段。保存/读取失败会明确提示，不会静默退回默认值。小窗口内表单可滚动，保存、准备、关闭按钮在表单之外。
-- 配置文件损坏或格式不支持时不会部分恢复、也不会被自动覆盖，界面直接提示“本机连接配置损坏”；此时显式填写并“保存配置”才会替换它。
+- 旧版 `connection-settings.json` 仅在 SQLite 数据库不存在时读取；下一次保存会写入 SQLite，旧文件保留原样。若 SQLite 数据库本身已损坏，不会退回旧 JSON；关闭 Manager（以及正在使用同一状态目录的 daemon），将损坏的数据库移到状态目录之外备份，再重新填写并保存。
 - 校验规则：至少一台 Worker；同一角色只能出现一次；Worker `id` 与 IP 不得重复；密码与 API key 非空且有长度上限。
 
 点“自动准备并连接 Worker”会先保存配置；保存失败时不发起准备。随后 Manager/随包 Helper 会自动完成 root 身份验证、普通 Linux 用户发现、目标用户 home/`.ssh`/`authorized_keys` 初始化、公钥追加安装、Worker/loader 上传、配置生成、资产与远端身份预检，并在本次 Manager 状态目录内激活生成的连接。缺失路径会自动创建；这三个对象的 owner/必要权限会自动修复，保留已有公钥，不递归改动用户文件。不需要手工 chmod/chown。非正规文件、符号链接或其他普通用户拥有的路径仍会阻断；SSH/TLS 校验不变。普通用户不需要选择或编辑 `gateway.json`。
@@ -157,8 +157,8 @@ real 模式需要受信任配置提供网关与 Worker 依赖。已验证部署�
 - **内部网关配置**（`native-ssh-gateway/1`）：由 Manager 在本次 provisioning 状态目录内生成并校验；普通用户不需要接触。其字段包括 host/port、发现的普通用户、known_hosts 固定路径、worker ELF sha256/bytes、deployment 目录、`launch_mode`（direct / delegated-user-service）、可选 `remote_library_path/sha256/bytes`（LD_LIBRARY_PATH 注入）。
 - **Worker 配置**（`native-worker-config/1`）：cgroup_root_mode（explicit / current-unit）、expected_worker_timeout_secs 等；字段校验规则见 `packaging/ssh-loader-path.txt`。
 - **准入链**：worker ELF 身份 → signed start → 原生 owner-exec（cgroup 隔离）→ signed terminal evidence → Store admission → assignment 释放。传输层退出码/算术超时不释放槽位，Store 只认完整签名原生终态证据。
-- **模型端点**：进程内调用，TLS 证书锁定（cert pinning），不落盘、不进 argv/日志。
-- **秘密边界**：本机 `connection-settings.json` 为明文存储（含 API key 与每台 Worker 密码），这是个人自用场景的显式取舍，不加密、不依赖 Windows 凭据管理器。该明文仅限本机配置文件；运行日志、操作回执、诊断包、源码中仍不出现密码或 API key。准备 Worker 时，账号密码与 API key 通过有界 `AW-WORKER-ONBOARDING/1` 帧协议经 stdin 在内存传递；普通用户 SSH 私钥由 Helper 生成并只经结果管道交给 Manager，不落普通文件。模型 token 不进入 gateway.json、数据库、evidence 或日志。
+- **模型端点**：进程内调用，TLS 证书锁定（cert pinning），请求凭据不进 argv 或日志。
+- **凭据边界**：API key 和 Worker 密码按本机设置保存规则明文存入 `connection-settings.sqlite`，不写入任务账本（`controller.sqlite`）、`gateway.json`、验收证据或日志。准备 Worker 时，账号密码与 API key 通过有界 `AW-WORKER-ONBOARDING/1` 帧协议经 stdin 传递；普通用户 SSH 私钥由 Helper 生成并只经结果管道交给 Manager，不落普通文件。
 
 ## 7. 可观测性与验收证据
 
@@ -181,7 +181,7 @@ real 模式需要受信任配置提供网关与 Worker 依赖。已验证部署�
 - 不要把历史报告/旧 attempt/旧审批当当前执行证明。
 - 关闭 GUI 只停本地工作台，不等于远端任务已取消。
 - SSH：Paramiko RejectPolicy + 安装者提供的固定 known_hosts，不弱化、不 TOFU、不猜 key；禁止从旧日志恢复秘密。
-- root 密码、普通用户私钥只在受控内存/二进制管道中流转；API key 与 Worker 密码按上面的显式取舍明文保存在本机 `connection-settings.json`，其他传递仍走受控内存/管道；模型 token 绝不进签名 envelope/gateway.json/数据库/evidence/日志。明文配置不加密，不能替代当前会话认证，也不隔离同一用户权限下的恶意程序。
+- Worker 密码与 API key 按上面的规则明文保存到本机 `connection-settings.sqlite`；准备时经受控管道传递。普通用户 SSH 私钥不按连接配置保存。明文配置不能替代当前会话认证。
 - 未配置、未实现、执行失败、证据未建立是不同状态；按阻塞原因处理，不伪装成功。
 - 已验证场景之外（其他主机/用户/模型端点/平台）一律视为未验证。
 

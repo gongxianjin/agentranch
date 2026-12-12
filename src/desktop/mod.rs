@@ -423,7 +423,7 @@ impl Workbench {
         match self.connection_settings_store.save(&settings) {
             Ok(()) => {
                 self.token_origin = settings.model.base_url;
-                self.settings_notice = Some("配置已保存到本机明文文件；保存不代表 Worker 已连接。".into());
+                self.settings_notice = Some("配置已保存到本机 SQLite；保存不代表 Worker 已连接。".into());
                 true
             }
             Err(error) => { self.settings_notice = Some(error.to_string()); false }
@@ -915,7 +915,7 @@ impl Workbench {
             match page {
                 settings_wizard::Page::Model => {
                     ui.heading("模型配置");
-                    ui.small("三项：模型服务地址、API key、默认模型。全部明文保存在本机配置文件。");
+                    ui.small("三项：模型服务地址、API key、默认模型。全部明文保存在本机 SQLite。");
                     ui.horizontal(|ui| {
                         ui.label("模型服务地址");
                         if ui.text_edit_singleline(&mut self.onboarding_model_base_url).changed() && !self.token_origin.is_empty() {
@@ -923,12 +923,12 @@ impl Workbench {
                             self.token_origin.clear();
                             self.settings_notice = Some("服务地址已改变，请重新输入 API key；旧保存配置尚未改变。".into());
                         }
-                        ui.small("例如 https://boapi.uno:18317；必须是 HTTPS origin");
+                        ui.small("例如 https://model.example；必须是 HTTPS origin");
                     });
                     ui.horizontal(|ui| {
                         ui.label("API key");
                         ui.text_edit_singleline(&mut self.onboarding_model_token);
-                        ui.small("明文输入并保存在本机配置文件，不写入日志或回执");
+                        ui.small("明文输入并保存在本机 SQLite，不写入日志或回执");
                     });
                     ui.horizontal(|ui| {
                         ui.label("默认模型");
@@ -958,7 +958,7 @@ impl Workbench {
                             ui.horizontal(|ui| {
                                 ui.label("密码");
                                 ui.text_edit_singleline(&mut worker.password);
-                                ui.small("明文输入并保存；不写入日志或回执");
+                                ui.small("明文输入并保存到本机 SQLite，不写入日志或回执");
                             });
                             remove = ui.small_button("移除这台 Worker").clicked();
                         }
@@ -977,7 +977,7 @@ impl Workbench {
                     let base_url = if model.base_url.is_empty() { "（未填写服务地址）" } else { model.base_url.as_str() };
                     let model_name = if model.model.is_empty() { "（未填写默认模型）" } else { model.model.as_str() };
                     ui.heading("确认与保存");
-                    ui.small("模型与每台 Worker 分页填写；保存只写一份本机配置文件，不改变当前连接状态。");
+                    ui.small("模型与每台 Worker 分页填写；保存只更新本机配置数据库，不改变当前连接状态。");
                     ui.label(format!(
                         "{} 模型配置：{base_url} · {model_name}",
                         if model.validate_shape() { "✓" } else { "✗" },

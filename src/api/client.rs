@@ -5,9 +5,10 @@
 //! live snapshot, model output, and command results.
 //!
 //! One background thread owns a long-lived SSE subscription and decodes frames
-//! into shared state. `try_submit` only POSTs a command and returns its
-//! request_id (acceptance, not completion — the same contract as the in-process
-//! `ServiceHandle`). The resulting `CommandResult` arrives later on the stream.
+//! into shared state. For `/v1/commands`, `try_submit` returns the daemon's
+//! request_id (acceptance, not completion), and the `CommandResult` arrives on
+//! the stream. Skill operations use their dedicated REST routes instead;
+//! their responses are queued as client-local `CommandResult`s for the GUI.
 
 use super::backend::Backend;
 use super::contract;
@@ -15,9 +16,9 @@ use crate::core::live_output::LiveOutput;
 use crate::core::service::{
     AppSnapshot, CommandResult, LiveOutputEvent, ServiceError, SubmitError, UiCommand,
 };
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -75,6 +76,7 @@ pub struct HttpBackend {
     shared: Arc<Shared>,
     reader: Option<DisconnectHandle>,
     instance: Arc<Mutex<Option<String>>>,
+    next_skill_receipt: AtomicU64,
 }
 
 struct DisconnectHandle {
@@ -116,7 +118,12 @@ impl HttpBackend {
             shared.lock().snapshot = Some(Arc::new(snapshot));
         }
         let instance = Arc::new(Mutex::new(None));
-        let mut backend = Self { base, state_dir, client, shared, reader: None, instance };
+        let mut backend = Self {
+            base, state_dir, client, shared, reader: None, instance,
+            // REST operations have no daemon request ID. Keep their locally
+            // delivered receipts out of the daemon's ascending ID sequence.
+            next_skill_receipt: AtomicU64::new(u64::MAX),
+        };
         backend.spawn_reader()?;
         Ok(backend)
     }
@@ -338,8 +345,71 @@ fn submit_error_for_503(code: Option<&str>) -> SubmitError {
     }
 }
 
+impl HttpBackend {
+    fn skill_request(&self, command: UiCommand) -> Result<serde_json::Value, ServiceError> {
+        use crate::core::skills::{ProjectSkillRef, SKILL_UPLOAD_LIMIT, parse_id};
+        use reqwest::Method;
+        use serde_json::json;
+
+        let error = |code: &str, message: &str, next_step: &str| ServiceError {
+            code: code.into(), message: message.into(), next_step: next_step.into(),
+        };
+        let item = |id: &str| {
+            parse_id(id).map(|_| format!("{}/v1/skills/{id}", self.base))
+                .map_err(|_| error("bad_id", "无效的技能版本", "刷新技能列表后重新选择"))
+        };
+        let binding = |id: &str| {
+            uuid::Uuid::parse_str(id).map(|id| format!("{}/v1/projects/{id}/skills", self.base))
+                .map_err(|_| error("bad_id", "无效的项目标识", "刷新项目列表后重新选择"))
+        };
+        let collection = || format!("{}/v1/skills", self.base);
+        let request = match command {
+            UiCommand::SkillsList => self.client.get(collection()),
+            UiCommand::SkillDetail { id } => self.client.get(item(&id)?),
+            UiCommand::SkillDelete { id } => self.client.request(Method::DELETE, item(&id)?),
+            UiCommand::ProjectSkills { project_id } => self.client.get(binding(&project_id)?),
+            UiCommand::ProjectSkillsBind { project_id, skills } => {
+                let skills: Vec<_> = skills.into_iter().map(|(id, confirm_private)| ProjectSkillRef { id, confirm_private }).collect();
+                self.client.put(binding(&project_id)?).json(&json!({"skills": skills}))
+            }
+            UiCommand::SkillImport { path } => {
+                // This path belongs to the GUI host. Send only the bounded ZIP bytes.
+                let mut bytes = Vec::new();
+                std::fs::File::open(path).and_then(|file| file.take(SKILL_UPLOAD_LIMIT as u64 + 1).read_to_end(&mut bytes))
+                    .map_err(|_| error("skill_zip_unreadable", "无法读取选中的 ZIP", "核对文件路径后重新选择"))?;
+                if bytes.len() > SKILL_UPLOAD_LIMIT {
+                    return Err(error("payload_too_large", "技能 ZIP 超过 8 MiB", "选择较小的技能 ZIP"));
+                }
+                self.client.post(collection()).header("content-type", "application/zip").body(bytes)
+            }
+            _ => unreachable!("only skill commands use the skill routes"),
+        };
+        let reply = request.send().map_err(|_| error("skill_http", "未收到技能操作结果", "先刷新列表或绑定，核对状态后再操作"))?;
+        let status = reply.status();
+        let value: serde_json::Value = reply.json().map_err(|_| {
+            error("skill_http", "技能接口的响应无法读取", "先刷新列表或绑定，核对后台状态")
+        })?;
+        if status.is_success() {
+            Ok(value)
+        } else {
+            Err(serde_json::from_value(value["error"].clone()).unwrap_or_else(|_| {
+                error("skill_http", "后台拒绝了技能操作", "刷新技能列表后检查操作是否可用")
+            }))
+        }
+    }
+}
+
 impl Backend for HttpBackend {
     fn try_submit(&self, command: UiCommand) -> Result<u64, SubmitError> {
+        if crate::core::service::is_skill_command(&command) {
+            if self.shared.stopped.load(Ordering::Acquire) {
+                return Err(SubmitError::Stopped);
+            }
+            let request_id = self.next_skill_receipt.fetch_sub(1, Ordering::Relaxed);
+            let result = self.skill_request(command);
+            self.shared.lock().results.push(CommandResult { request_id, result });
+            return Ok(request_id);
+        }
         let body = contract::encode_command(&command).map_err(|_| SubmitError::Stopped)?;
         let reply = self
             .client

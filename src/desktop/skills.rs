@@ -39,6 +39,7 @@ pub struct SkillsPanel {
     zip_path: String,
     projects: Vec<(String, String)>,
     project: Option<String>,
+    binding_loaded: bool,
 }
 
 fn version_label(sha256: &str) -> &str {
@@ -54,8 +55,22 @@ impl SkillsPanel {
     pub fn set_projects(&mut self, projects: &[ProjectSnapshot]) {
         self.projects = projects.iter().map(|project| (project.id.clone(), project.name.clone())).collect();
         if self.project.as_ref().is_none_or(|id| !projects.iter().any(|project| &project.id == id)) {
-            self.project = projects.first().map(|project| project.id.clone());
+            self.select_project(projects.first().map(|project| project.id.clone()));
         }
+    }
+
+    fn select_project(&mut self, project: Option<String>) {
+        if self.project != project {
+            self.project = project;
+            self.enabled.clear();
+            self.confirmed.clear();
+            self.binding_loaded = false;
+        }
+    }
+
+    fn read_selected_binding(&self) -> Option<(String, UiCommand)> {
+        let project_id = self.project.clone()?;
+        Some((format!("project-skills:{project_id}"), UiCommand::ProjectSkills { project_id }))
     }
 
     pub fn rows(&self) -> &[SkillRow] {
@@ -106,6 +121,7 @@ impl SkillsPanel {
         }
         self.enabled = enabled;
         self.confirmed = confirmed;
+        self.binding_loaded = true;
         Ok(())
     }
 
@@ -171,6 +187,8 @@ impl SkillsPanel {
                 if action == "skills:list" {
                     if let Err(error) = self.apply_list(value) {
                         self.notice = Some(error);
+                    } else if !self.binding_loaded {
+                        follow.extend(self.read_selected_binding());
                     }
                 } else if action.starts_with("skills:detail:") {
                     self.apply_detail(value);
@@ -186,12 +204,13 @@ impl SkillsPanel {
                     follow.push(("skills:list".into(), UiCommand::SkillsList));
                 } else if action.starts_with("project-skills:") && action.ends_with(":bind") {
                     self.notice = Some("项目技能绑定已保存；下次提交按此注入。".into());
-                    if let Some(project) = self.project.clone() {
-                        follow.push((format!("project-skills:{project}"), UiCommand::ProjectSkills { project_id: project }));
-                    }
-                } else if action.starts_with("project-skills:") {
-                    if let Err(error) = self.apply_binding(value) {
-                        self.notice = Some(error);
+                    follow.extend(self.read_selected_binding());
+                } else if let Some(project) = action.strip_prefix("project-skills:") {
+                    if self.project.as_deref() == Some(project) {
+                        if let Err(error) = self.apply_binding(value) {
+                            self.binding_loaded = false;
+                            self.notice = Some(error);
+                        }
                     }
                 }
             }
@@ -276,8 +295,8 @@ impl SkillsPanel {
                 for (id, name) in &projects {
                     let selected = self.project.as_deref() == Some(id.as_str());
                     if ui.selectable_label(selected, name).clicked() {
-                        self.project = Some(id.clone());
-                        commands.push((format!("project-skills:{id}"), UiCommand::ProjectSkills { project_id: id.clone() }));
+                        self.select_project(Some(id.clone()));
+                        commands.extend(self.read_selected_binding());
                     }
                 }
             });
@@ -286,7 +305,7 @@ impl SkillsPanel {
             ui.colored_label(theme::WARN, notice);
         }
         let request = self.binding_request();
-        let ready = request.is_some() && self.project.is_some();
+        let ready = self.binding_loaded && request.is_some() && self.project.is_some();
         let save = ui.add_enabled(ready, egui::Button::new("保存项目技能绑定")).clicked();
         if save {
             if let (Some(project), Some(skills)) = (self.project.clone(), request) {

@@ -528,9 +528,10 @@ fn settings_round_trip_keeps_schema_two_and_isolated_test_values() {
     assert_eq!(saved.status, 200, "PUT settings must succeed");
     assert_eq!(saved.json(), json!({"saved": true}));
 
-    let on_disk: Value =
-        serde_json::from_slice(&std::fs::read(state.join("connection-settings.json")).unwrap())
-            .unwrap();
+    assert!(!state.join("connection-settings.json").exists());
+    let db = rusqlite::Connection::open_with_flags(state.join("connection-settings.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let payload: String = db.query_row("SELECT payload FROM connection_settings WHERE id = 1", [], |row| row.get(0)).unwrap();
+    let on_disk: Value = serde_json::from_str(&payload).unwrap();
     assert_eq!(on_disk, expected, "atomic save must persist the exact schema 2 value");
 
     let read = server.get(SETTINGS_PATH);
@@ -608,7 +609,7 @@ fn settings_put_distinguishes_bad_json_schema_and_media_type() {
     }
 
     assert!(
-        !state.join("connection-settings.json").exists(),
+        !state.join("connection-settings.sqlite").exists(),
         "rejected settings must not be written"
     );
 
@@ -645,13 +646,14 @@ fn settings_rejects_reparse_state_directory_without_writing_through_it() {
         serde_json::from_slice(&std::fs::read(real.join("connection-settings.json")).unwrap())
             .unwrap();
     assert_eq!(on_disk, original, "write-through must not modify the junction target");
+    assert!(!real.join("connection-settings.sqlite").exists());
 }
 
 #[test]
 fn settings_rejects_reparse_file_entry_without_reading_or_replacing_it() {
     let root = fixture_root();
     let state = fresh_state(root.path());
-    let entry = state.join("connection-settings.json");
+    let entry = state.join("connection-settings.sqlite");
     let outside_file = root.path().join("outside-settings.json");
     let original = settings_json();
     std::fs::write(&outside_file, serde_json::to_vec(&original).unwrap()).unwrap();

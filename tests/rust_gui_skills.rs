@@ -188,6 +188,21 @@ fn a_binding_naming_an_unknown_version_is_refused_not_dropped() {
 }
 
 #[test]
+fn first_skill_list_loads_the_default_projects_saved_binding() {
+    let mut panel = SkillsPanel::default();
+    let project: agentranch::core::service::ProjectSnapshot = serde_json::from_value(json!({
+        "id": "p1", "name": "Project one", "phase": "confirmed", "document": null,
+        "tasks": [], "actions": [], "blockers": [], "can_confirm": false,
+        "can_split": false, "can_start": false, "can_test": false,
+        "can_repair": false, "can_accept": false
+    })).unwrap();
+    panel.set_projects(&[project]);
+    let follow = panel.apply_result("skills:list", &Ok(list(&[("alpha@abababababab", "alpha", "public")])));
+    assert!(matches!(follow.as_slice(), [(key, UiCommand::ProjectSkills { project_id })]
+        if key == "project-skills:p1" && project_id == "p1"));
+}
+
+#[test]
 fn the_panel_text_carries_import_list_and_the_private_warning() {
     let context = egui::Context::default();
     let mut panel = SkillsPanel::default();

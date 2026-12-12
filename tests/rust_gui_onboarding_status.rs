@@ -364,18 +364,9 @@ fn new_workbench_restores_saved_settings_without_claiming_connection() {
 // saved file is unreadable/corrupt and the user must re-enter and re-save.
 fn corrupt_plaintext_fixture() -> (tempfile::TempDir, std::path::PathBuf) {
     let root = tempfile::tempdir().unwrap();
-    let context = egui::Context::default();
-    let mut first = desktop::Workbench::new(ServiceOptions {
-        mode: Mode::Real, state_dir: root.path().join("ui"), worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None,
-    }, &context).unwrap();
-    valid_onboarding_fields(&mut first);
-    open_settings(&mut first, &context);
-    click_label(&mut first, &context, "保存配置");
-    assert!(rendered(&mut first, &context).contains("配置已保存"));
-    drop(first);
+    // A corrupt legacy file must not block an explicit save into SQLite.
+    std::fs::create_dir_all(root.path().join("ui")).unwrap();
     let path = root.path().join("ui/connection-settings.json");
-    let original = std::fs::read(&path).unwrap();
-    assert!(std::str::from_utf8(&original).unwrap().contains("synthetic-token"), "plaintext file must hold the key");
     std::fs::write(&path, b"{ corrupt").unwrap();
     (root, path)
 }
@@ -410,8 +401,10 @@ fn explicit_resave_replaces_a_corrupt_plaintext_config() {
     click_label(&mut workbench, &context, "保存配置");
     assert!(rendered(&mut workbench, &context).contains("配置已保存"));
     assert_eq!(workbench.pending_count(), 0);
-    let saved = std::fs::read_to_string(&path).unwrap();
-    assert!(saved.contains("synthetic-replacement"));
+    assert_eq!(std::fs::read(&path).unwrap(), b"{ corrupt");
+    let saved = desktop::connection_settings::ConnectionSettingsStore::new(&root.path().join("ui"))
+        .load().unwrap().unwrap();
+    assert_eq!(saved.model.api_key, "synthetic-replacement");
     drop(workbench);
     let context = egui::Context::default();
     let mut restarted = desktop::Workbench::new(ServiceOptions {
@@ -431,7 +424,7 @@ fn partial_recovery_save_failure_blocks_preparation_without_a_request() {
         mode: Mode::Real, state_dir: root.path().join("ui"), worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None,
     }, &context).unwrap();
     // Real filesystem replacement failure, not a mocked save result.
-    std::fs::create_dir_all(root.path().join("ui/connection-settings.json")).unwrap();
+    std::fs::create_dir_all(root.path().join("ui/connection-settings.sqlite")).unwrap();
     valid_onboarding_fields(&mut workbench);
     open_settings(&mut workbench, &context);
     click_label(&mut workbench, &context, "自动准备并连接 Worker");
@@ -440,7 +433,8 @@ fn partial_recovery_save_failure_blocks_preparation_without_a_request() {
     assert!(!text.contains("配置已保存"));
     assert_eq!(workbench.pending_count(), 0);
     assert!(workbench.snapshot().gateway.is_none());
-    assert!(root.path().join("ui/connection-settings.json").is_dir());
+    assert!(root.path().join("ui/connection-settings.sqlite").is_dir());
+    assert!(!root.path().join("ui/connection-settings.json").exists());
 }
 
 // Catches losing the actionable local failure category while projecting a
@@ -451,6 +445,39 @@ impl Provisioner for MissingHelperProvisioner {
     fn provision(&self, _: &agentranch::core::service::ProvisionRequest) -> Result<agentranch::core::provision::ProvisionResult, ProvisionFailure> {
         Err(ProvisionFailure::new("helper_unavailable"))
     }
+}
+
+#[test]
+fn prepare_saves_plaintext_credentials_in_sqlite() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("ui");
+    let context = egui::Context::default();
+    let mut workbench = desktop::Workbench::new_with_provisioner(ServiceOptions {
+        mode: Mode::Real, state_dir: state.clone(), worker_exe: "unused.exe".into(),
+        gateway_key: None, gateway_model_token: None,
+    }, &context, Box::new(MissingHelperProvisioner)).unwrap();
+    valid_onboarding_fields(&mut workbench);
+    open_settings(&mut workbench, &context);
+    assert!(rendered(&mut workbench, &context).contains("synthetic-token"));
+    click_label(&mut workbench, &context, "下一步");
+    assert!(rendered(&mut workbench, &context).contains("synthetic-password"));
+    assert!(!state.join("connection-settings.sqlite").exists());
+
+    click_label(&mut workbench, &context, "自动准备并连接 Worker");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while workbench.receipt_count() == 0 && Instant::now() < deadline {
+        workbench.poll();
+        std::thread::yield_now();
+    }
+    assert_eq!(workbench.receipt_count(), 1);
+    assert!(rendered(&mut workbench, &context).contains("tools/paramiko_provision.py"));
+    assert!(workbench.onboarding_secrets_empty_for_test());
+    assert!(!state.join("connection-settings.json").exists());
+    let db = rusqlite::Connection::open_with_flags(state.join("connection-settings.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let payload: String = db.query_row("SELECT payload FROM connection_settings WHERE id = 1", [], |row| row.get(0)).unwrap();
+    let saved: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(saved["model"]["api_key"], "synthetic-token");
+    assert_eq!(saved["workers"][0]["password"], "synthetic-password");
 }
 
 #[test]
@@ -934,8 +961,8 @@ fn initial_onboarding_form_shows_safe_section_and_field_hints() {
 
     for hint in [
         "模型配置",
-        "明文保存在本机配置文件",
-        "例如 https://boapi.uno:18317；必须是 HTTPS origin",
+        "明文保存在本机 SQLite",
+        "例如 https://model.example；必须是 HTTPS origin",
         "例如 gpt-6.1-sol",
     ] {
         assert!(text.contains(hint), "onboarding hint missing: {hint}; rendered: {text}");

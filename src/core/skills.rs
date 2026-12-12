@@ -480,7 +480,7 @@ fn save(root: &Path, index: &mut Index) -> Result<(), SkillError> {
 
 /// Identifier `name@<12 hex>`. Anything else is a client error, never a
 /// filesystem lookup.
-fn parse_id(id: &str) -> Result<(&str, &str), SkillError> {
+pub(crate) fn parse_id(id: &str) -> Result<(&str, &str), SkillError> {
     let Some((name, version)) = id.split_once('@') else {
         return reject("bad_id", format!("{id:?} must be name@version"));
     };

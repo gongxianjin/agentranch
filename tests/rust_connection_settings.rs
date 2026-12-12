@@ -28,8 +28,10 @@ fn plaintext_settings_restore_model_and_every_role_after_restart() {
     let root = tempfile::tempdir().unwrap();
     let input = four_roles();
     ConnectionSettingsStore::new(root.path()).save(&input).unwrap();
-    let path = root.path().join("connection-settings.json");
-    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(!root.path().join("connection-settings.json").exists());
+    let db = rusqlite::Connection::open_with_flags(root.path().join("connection-settings.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let payload: String = db.query_row("SELECT payload FROM connection_settings WHERE id = 1", [], |row| row.get(0)).unwrap();
+    let saved: serde_json::Value = serde_json::from_str(&payload).unwrap();
     assert_eq!(saved["model"]["api_key"], "synthetic-api-key");
     assert_eq!(saved["workers"][0]["password"], "synthetic-password-1");
     assert_eq!(saved["workers"][0]["role"], "split");
@@ -56,7 +58,7 @@ fn empty_worker_list_and_invalid_replacements_preserve_previous_configuration() 
     let root = tempfile::tempdir().unwrap();
     let store = ConnectionSettingsStore::new(root.path());
     store.save(&settings()).unwrap();
-    let path = root.path().join("connection-settings.json");
+    let path = root.path().join("connection-settings.sqlite");
     let before = std::fs::read(&path).unwrap();
     let mut invalid = settings();
     invalid.workers.clear();
@@ -116,7 +118,25 @@ fn malformed_worker_and_oversized_secrets_are_rejected_without_creating_a_file()
         }
         assert!(store.save(&invalid).is_err(), "invalid case {alter} must not save");
     }
-    assert!(!root.path().join("connection-settings.json").exists());
+    assert!(!root.path().join("connection-settings.sqlite").exists());
+}
+
+#[test]
+fn legacy_json_is_read_only_and_sqlite_takes_precedence_after_save() {
+    let root = tempfile::tempdir().unwrap();
+    let store = ConnectionSettingsStore::new(root.path());
+    let legacy = root.path().join("connection-settings.json");
+    let original = serde_json::to_vec(&settings()).unwrap();
+    std::fs::write(&legacy, &original).unwrap();
+    assert_eq!(store.load().unwrap().unwrap(), settings());
+    assert!(!store.path().exists(), "read must not migrate or write");
+    let mut updated = settings();
+    updated.model.api_key = "synthetic-replacement".into();
+    store.save(&updated).unwrap();
+    assert_eq!(std::fs::read(&legacy).unwrap(), original);
+    assert_eq!(store.load().unwrap().unwrap(), updated);
+    std::fs::write(store.path(), b"not a SQLite database").unwrap();
+    assert!(matches!(store.load(), Err(ConnectionSettingsError::InvalidFile)));
 }
 
 #[test]

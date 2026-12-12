@@ -145,6 +145,30 @@ class ArtifactContractTests(unittest.TestCase):
                 database, "deploy-1", "B", "a" * 64, document_sha, root,
                 token=b"synthetic-token-not-in-fixtures", document_text=document)
 
+    def test_plaintext_settings_match_without_allowing_secrets_in_other_state(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = root / "connection-settings.sqlite"
+            password, token = b"fixture-password-value", b"fixture-token-value"
+            session = {"state_root": root, "root_password": password, "model_token": token,
+                       "host": "192.0.2.10", "root_user": "root",
+                       "model_base_url": "https://example.invalid", "model": "fixture-model"}
+            payload = {"schema": 2, "model": {"base_url": session["model_base_url"],
+                       "model": session["model"], "api_key": token.decode()}, "workers": [{
+                       "host": session["host"], "username": session["root_user"],
+                       "password": password.decode()}]}
+            with contextlib.closing(sqlite3.connect(path)) as db, db:
+                db.execute("CREATE TABLE connection_settings (id INTEGER PRIMARY KEY, payload TEXT)")
+                db.execute("INSERT INTO connection_settings VALUES (1, ?)", (json.dumps(payload),))
+            self.driver.require_saved_connection_settings(session)
+            self.assertEqual(self.driver.scan_state_for_token(root, token, exclude=path), [])
+            unexpected = root / "controller.sqlite"
+            unexpected.write_bytes(token)
+            self.assertEqual(self.driver.scan_state_for_token(root, token, exclude=path), [str(unexpected)])
+            session["root_password"] = b"incorrect-value"
+            with self.assertRaisesRegex(self.driver.ClosureCheckError, "saved_worker_settings_mismatch"):
+                self.driver.require_saved_connection_settings(session)
+
     # ---- declarations come from the document, not from hard-coded names ----
 
     def test_only_bracketed_attribute_selectors_are_declarations(self):

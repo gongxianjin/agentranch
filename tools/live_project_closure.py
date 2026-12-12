@@ -215,7 +215,7 @@ def prepare_onboarding(args, secrets, evidence, resume=False):
             "model_base_url": args.model_base_url,
             "model": args.model,
             "document": document_facts,
-            "secret_fields": {"root_password": "memory_only", "model_token": "memory_only"},
+            "secret_fields": {"root_password": "plaintext_local_sqlite", "model_token": "plaintext_local_sqlite"},
         })
     before = set()
     provisioning = state_root / "provisioning"
@@ -223,6 +223,7 @@ def prepare_onboarding(args, secrets, evidence, resume=False):
         before = {path.resolve() for path in provisioning.iterdir() if path.is_dir()}
     prepared = {
         "mode": "onboarding",
+        "capture_windows": False,
         "host": args.host.strip(),
         "root_user": args.root_user.strip(),
         "model_base_url": args.model_base_url,
@@ -487,12 +488,13 @@ def manager_session(secrets, prepared, evidence, resume=False):
             hwnd = find_manager_window(ui, process.pid)
             initial_path = (_evidence_path(evidence, "window-initial.png") if resume
                             else evidence / "window-initial.png")
-            initial = ui.capture(hwnd, process.pid, initial_path)
+            initial = (ui.capture(hwnd, process.pid, initial_path)
+                       if prepared.get("capture_windows", True) else None)
             write_evidence(evidence, "manager-window.json", {
                 "pid": process.pid, "hwnd": hwnd, "initial": initial,
-                "visual_review": "REQUIRED_BEFORE_COORDINATE_ACTIONS",
+                "visual_review": "REQUIRED_BEFORE_COORDINATE_ACTIONS" if initial is not None else "USE_SYNTHETIC_LAYOUT_REFERENCE",
                 "document_path": str(prepared["document"]),
-                "control": "Type six fields from memory, inspect screenshots, provision once, then dispatch once.",
+                "control": "Type six fields from memory, provision once, then dispatch once.",
                 "resumed": bool(resume),
             })
             # A resumed run keeps the queue it was interrupted with.
@@ -579,7 +581,8 @@ def _apply_command(session, path, command):
         foreground()
         ui.hotkey_ctrl_a(hwnd, process.pid)
         ui.unicode_type(hwnd, process.pid, str(session["document"]))
-    image = ui.capture(hwnd, process.pid, _command_result(path).with_suffix(".png"))
+    image = (ui.capture(hwnd, process.pid, _command_result(path).with_suffix(".png"))
+             if session.get("capture_windows", True) else None)
     write_json_new(_command_result(path), {"action": action, "screenshot": image})
 
 
@@ -723,11 +726,33 @@ def inspect_manager_diag(state_root, run_id):
     return facts
 
 
-def scan_state_for_token(root, token):
-    """No token bytes in any file under the manager state directory."""
+def require_saved_connection_settings(session):
+    path = session["state_root"] / "connection-settings.sqlite"
+    require(path.is_file() and not path.is_symlink(), "connection_settings_database_missing")
+    try:
+        with contextlib.closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            payload = json.loads(db.execute("SELECT payload FROM connection_settings WHERE id = 1").fetchone()[0])
+        require(payload["schema"] == 2, "saved_settings_schema_mismatch")
+        model = payload["model"]
+        require((model["base_url"], model["model"], model["api_key"].encode("utf-8")) ==
+                (session["model_base_url"], session["model"], session["model_token"]),
+                "saved_model_settings_mismatch")
+        worker, = payload["workers"]
+        require((worker["host"], worker["username"], worker["password"].encode("utf-8")) ==
+                (session["host"], session["root_user"], session["root_password"]),
+                "saved_worker_settings_mismatch")
+    except ClosureCheckError:
+        raise
+    except (AttributeError, KeyError, TypeError, ValueError, sqlite3.Error) as exc:
+        raise ClosureCheckError("saved_settings_invalid") from exc
+    return path
+
+
+def scan_state_for_token(root, token, exclude=None):
+    """Credential bytes may appear only in the one verified settings DB."""
     hits = []
     for path in Path(root).rglob("*"):
-        if path.is_file() and not path.is_symlink():
+        if path != exclude and path.is_file() and not path.is_symlink():
             try:
                 if token in path.read_bytes():
                     hits.append(str(path))
@@ -786,7 +811,7 @@ def require_generic_static_page(seen, html):
     require(any(name.endswith(".js") for name in local), "static_script_missing")
 
 
-def inspect_project_store(database, deployment, worker_id, artifact_sha256, document_sha256, state_root, token, document_text):
+def inspect_project_store(database, deployment, worker_id, artifact_sha256, document_sha256, state_root, token, document_text, *, settings_path=None):
     """Check the project-work-v1 evidence chain and the artifact materialization."""
     database = Path(database).resolve()
     if not database.is_file():
@@ -867,10 +892,9 @@ def inspect_project_store(database, deployment, worker_id, artifact_sha256, docu
             facts["artifact_contract"] = "generic_static_page"
         facts["artifact_dir"] = str(artifact_dir)
         facts["artifact_files"] = sorted(seen)
-        # Token secrecy: no token bytes anywhere in the persisted manager state.
-        hits = scan_state_for_token(state_root, token)
-        require(not hits, "token_bytes_found_in_state:" + ",".join(hits[:5]))
-        facts["token_absent_from_state"] = True
+        hits = scan_state_for_token(state_root, token, exclude=settings_path)
+        require(not hits, "token_bytes_found_outside_settings")
+        facts["token_absent_outside_settings"] = True
         facts.update(status="PASS_PROJECT_STORE_ADMISSION", artifact_sha256=artifact_sha256,
                      assignment_released=True, document_sha256=document_sha256)
     except ClosureCheckError as exc:
@@ -952,6 +976,8 @@ def wait_for_admission(session, timeout=480):
         document_text = Path(session["document"]).read_text(encoding="utf-8", errors="strict")
     except (OSError, UnicodeDecodeError) as exc:
         raise ClosureCheckError("design_document_unreadable") from exc
+    settings_path = (require_saved_connection_settings(session)
+                     if session.get("mode") == "onboarding" else None)
     recovered_once = False
     # Poll at least once even when the timeout has already elapsed: a timeout
     # bounds the waiting, it does not excuse skipping the only cheap attempt.
@@ -974,14 +1000,21 @@ def wait_for_admission(session, timeout=480):
             facts = inspect_project_store(session["database"], gateway["deployment"], gateway["worker_id"],
                                           gateway["artifact_sha256"], session["document_sha256"],
                                           session["evidence"] / "manager-state", session["model_token"],
-                                          document_text)
+                                          document_text, settings_path=settings_path)
             if facts["status"] == "PASS_PROJECT_STORE_ADMISSION":
+                if settings_path is not None:
+                    # Check outside the database against the complete private evidence tree.
+                    for field in ("model_token", "root_password"):
+                        require(not scan_state_for_token(session["evidence"], session[field], exclude=settings_path),
+                                f"{field}_bytes_found_outside_settings")
+                    facts["plaintext_connection_settings_verified"] = True
                 break
         require(session["process"].poll() is None, "manager_exited_before_admission")
         if time.monotonic() >= deadline:
             break
         time.sleep(1.0)
-    session["ui"].capture(session["hwnd"], session["process"].pid, session["evidence"] / "window-terminal.png")
+    if session.get("capture_windows", True):
+        session["ui"].capture(session["hwnd"], session["process"].pid, session["evidence"] / "window-terminal.png")
     write_evidence(session["evidence"], "store-acceptance.json", facts)
     return facts
 
@@ -1024,7 +1057,7 @@ def run_project_closure(evidence, secrets, prepare, manager, dispatch, verify, p
                     # they follow the recorded admission. The same driver
                     # entry is safe to call again: applied commands are skipped.
                     stage = "manager_page"
-                    page(session)
+                    require(page(session) == "FINISHED", "page_finish_receipt_missing")
                     result["page"] = "DONE"
                 stage = "manager_close"
         result["credential_cleanup"] = "PASS"
@@ -1045,7 +1078,7 @@ args_ref = []
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    run = commands.add_parser("run", help="One memory-only onboarding credential lifetime; one project dispatch")
+    run = commands.add_parser("run", help="Private stdin and local SQLite settings; one project dispatch")
     run.add_argument("--evidence-dir", required=True)
     run.add_argument("--host", required=True)
     run.add_argument("--root-user", required=True)

@@ -278,6 +278,48 @@ impl TestServer {
     }
 }
 
+#[test]
+fn desktop_http_backend_can_manage_project_skills() {
+    use agentranch::api::client::HttpBackend;
+
+    let project = Uuid::new_v4();
+    let server = TestServer::start(&[project]);
+    // Drop the server first so its event stream closes before the client joins its reader.
+    let mut backend = HttpBackend::connect(&format!("http://{}", server.addr), None).unwrap();
+    let _server = server;
+    let input = tempfile::tempdir().unwrap();
+    let path = input.path().join("local-only.zip");
+    std::fs::write(&path, bundle("desktop-skill", &[])).unwrap();
+
+    let mut complete = |command| {
+        let id = backend.try_submit(command).expect("skill command accepted by HTTP backend");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(receipt) = backend.drain_updates().1.into_iter().find(|r| r.request_id == id) {
+                break receipt.result;
+            }
+            assert!(Instant::now() < deadline, "no skill command receipt for {id}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    assert_eq!(complete(UiCommand::SkillsList).unwrap()["skills"], json!([]));
+    let imported = complete(UiCommand::SkillImport { path }).unwrap();
+    let id = imported["skill"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(complete(UiCommand::SkillsList).unwrap()["skills"][0]["id"], id);
+    let detail = complete(UiCommand::SkillDetail { id: id.clone() }).unwrap();
+    assert!(detail["skill"]["skill_md"].as_str().unwrap().contains("# desktop-skill"));
+
+    let project_id = project.to_string();
+    complete(UiCommand::ProjectSkillsBind { project_id: project_id.clone(), skills: vec![(id.clone(), false)] }).unwrap();
+    assert_eq!(complete(UiCommand::ProjectSkills { project_id: project_id.clone() }).unwrap()["skills"],
+        json!([{"id": id, "confirm_private": false}]));
+    assert_eq!(complete(UiCommand::SkillDelete { id: id.clone() }).unwrap_err().code, "skill_in_use");
+    complete(UiCommand::ProjectSkillsBind { project_id, skills: vec![] }).unwrap();
+    assert_eq!(complete(UiCommand::SkillDelete { id }).unwrap()["deleted"], true);
+    assert_eq!(complete(UiCommand::SkillsList).unwrap()["skills"], json!([]));
+}
+
 impl Drop for TestServer {
     fn drop(&mut self) {
         self.stop.store(true, SeqCst);
