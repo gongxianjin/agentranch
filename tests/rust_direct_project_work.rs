@@ -2422,9 +2422,21 @@ fn a_newer_confirmed_document_is_reported_and_never_hijacks_the_running_submissi
     std::fs::write(&v2, "# Library v2\n\n| 文件 | 职责 |\n| --- | --- |\n| other.md | 其他 |\n").unwrap();
     let imported = service.try_submit(UiCommand::ProjectImport { project_id: id.clone(), path: v2 }).unwrap();
     wait_for(&mut service, imported).result.unwrap();
-    let snapshot = service.snapshot();
-    let document = snapshot.projects.iter().find(|p| p.id == id).unwrap().document.clone().unwrap();
-    assert_eq!(document.version, 2);
+    let document_deadline = Instant::now() + Duration::from_secs(5);
+    let document = loop {
+        let snapshot = service.snapshot();
+        if let Some(document) = snapshot
+            .projects
+            .iter()
+            .find(|p| p.id == id)
+            .and_then(|p| p.document.clone())
+            .filter(|document| document.version == 2)
+        {
+            break document;
+        }
+        assert!(Instant::now() < document_deadline, "the published project snapshot must expose imported document version 2");
+        std::thread::sleep(Duration::from_millis(5));
+    };
     let confirmed = service.try_submit(UiCommand::ProjectConfirm { project_id: id.clone(), version: document.version, sha256: document.sha256 }).unwrap();
     wait_for(&mut service, confirmed).result.unwrap();
     // The published snapshot refreshes at the loop tail, after the receipt;
