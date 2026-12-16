@@ -1304,8 +1304,11 @@ fn submit_confirmed_project_work(
 )->Result<Value> {
  use super::live_output::{LiveOutput,StageEvent};
  ensure!(options.mode==Mode::Real,"真实模式才支持直接提交项目");
- let document=projects.confirmed_document(project_id)?;
- let mut progress=super::direct_work::Progress::load(projects,project_id,&document)?;
+ let confirmed=projects.confirmed_document(project_id)?;
+ let mut progress=super::direct_work::Progress::load(projects,project_id,&confirmed)?;
+ // §6.4 文档中途被改: an unfinished submission dispatches, waits and reports
+ // on its pinned document version, not the currently confirmed one.
+ let document=progress.document.clone().unwrap_or(confirmed);
  let state=&options.state_dir;
  if retry.is_none() && (progress.pending_save.is_some() || progress.finished()) {
   return publish_files(state,projects,project_id,&mut progress,gateway.as_mut());
@@ -1315,20 +1318,37 @@ fn submit_confirmed_project_work(
  ensure!(snapshot.gateway.as_ref().is_some_and(|view|view.preflight_passed),"当前 Worker 尚未通过本会话准备门禁；请重新准备 Worker");
  ensure!(manager.used_slots()?==0,"configured worker has no available slot；请先查询或处理占位任务");
  if let Some(action)=progress.active.as_deref() {
-  let run=manager.action_run(action)?.context("上一步仍待核实，未重新派工")?;
-  reconcile_direct(projects,&run,!manager.slot_held(&run)?)?;
-  progress=super::direct_work::Progress::load(projects,project_id,&document)?;
-  if progress.pending_save.is_some(){return publish_files(state,projects,project_id,&mut progress,Some(manager));}
+  match manager.action_run(action)? {
+   // §6.4 case 5: the ledger holds no record of this dispatch at all (crash
+   // between saving `active` and inserting the run row) → redispatch.
+   None=>{
+    progress.active=None;
+    projects.save_direct(project_id,progress.clone())?;
+   },
+   Some(run)=>if manager.assignment_record(&run)?.is_none() {
+    // §6.4 case 5: the run row exists but its assignment record is missing;
+    // a start requires the assignment, so no start ever left this controller.
+    // Clear the cursor and redispatch instead of blocking on the debris.
+    progress.active=None;
+    projects.save_direct(project_id,progress.clone())?;
+   } else {
+    reconcile_direct(projects,&run,!manager.slot_held(&run)?)?;
+    progress=super::direct_work::Progress::load(projects,project_id,&document)?;
+    if progress.pending_save.is_some(){return publish_files(state,projects,project_id,&mut progress,Some(manager));}
+   }
+  }
  }
  ensure!(!progress.finished() && progress.pending_save.is_none() && progress.active.is_none(),"请先核实上一任务，未重新派工");
  // §6.1: prove the signed envelope can still carry the largest completed-file
  // block before the first step, instead of failing at step k on dispatch.
  progress.preflight(projects,project_id,&document)?;
  let mut latest:Option<Run>=None;
- for run in manager.runs()?.into_iter().filter(|run| {
+ for run in manager.runs()? {
   let w=&run.detail["project_work"];
-  w["project_id"]==project_id && w["document"]["version"]==document.version && w["document"]["sha256"]==document.sha256
- }) {
+  if w["project_id"]!=project_id || w["document"]["version"]!=document.version || w["document"]["sha256"]!=document.sha256 {continue;}
+  // §6.4 case 5: a run without its assignment record never reached the
+  // worker; it holds no slot and must not block redispatch.
+  if manager.assignment_record(&run)?.is_none() {continue;}
   // `runs()` is newest-first by ledger sequence; on equal second-resolution
   // timestamps (two attempts in one second) keep the newest dispatch.
   let key=|run:&Run| run.detail["assigned_at"].as_u64().or_else(||run.detail["created_at"].as_u64()).unwrap_or(0);

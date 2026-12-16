@@ -604,6 +604,10 @@ impl Projects {
         }
 
         components::section(ui, "项目提交", |ui| {
+            // §6.4 文档中途被改: the submission stays on its pinned version.
+            if project.newer_document {
+                ui.label(RichText::new("有更新的文档版本：本次继续使用提交时的版本；新版本只用于新的提交。").color(theme::WARN));
+            }
             Self::render_result_summary(ui, work_run);
             if work_run.is_none() && can_submit {
                 ui.label("Worker 已连接，可提交项目。使用已确认的上传版本提交到当前 Worker。");

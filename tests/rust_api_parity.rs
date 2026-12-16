@@ -20,7 +20,7 @@ use std::{
 const READINESS_BLOCKER: &str =
     "真实节点未通过当前签名 readiness probe/ready；配置有效不等于可派工";
 
-const PROJECT_KEYS: [&str; 16] = [
+const PROJECT_KEYS: [&str; 17] = [
     "id",
     "name",
     "phase",
@@ -37,6 +37,7 @@ const PROJECT_KEYS: [&str; 16] = [
     "can_test",
     "can_repair",
     "can_accept",
+    "newer_document",
 ];
 
 fn options(state_dir: PathBuf) -> ServiceOptions {

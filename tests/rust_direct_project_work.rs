@@ -2353,6 +2353,112 @@ fn abandoned_run_waits_gateway_timeout_plus_30_before_a_new_run() {
     service.stop();
 }
 
+// §6.4 派发前落盘 five reconciliation cases, case 5: the checkpoint marks the
+// step running but the ledger has no assignment record for that dispatch, so
+// no start frame can ever have left this controller. The submit gate must
+// redispatch instead of erroring on the missing record forever.
+#[test]
+fn a_dispatch_with_no_assignment_record_is_reconciled_as_redispatchable() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("ui");
+    let mut projects = Projects::open(&state).unwrap();
+    let id = create_project(&mut projects);
+    import_and_confirm(&mut projects, &id,
+        "# Library\n\n| 文件 | 职责 |\n| --- | --- |\n| index.html | 页面 |\n| css/style.css | 样式 |\n| js/app.js | 逻辑 |\n");
+    drop(projects);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let factory = Arc::new(FixtureFactory { captured: Arc::new(Mutex::new(None)), calls: calls.clone(), outcome: FixtureOutcome::DisconnectSecond });
+    let mut service = direct_service(root.path(), factory);
+    activate_direct(&mut service);
+    let request_id = service.try_submit(UiCommand::ProjectWorkSubmit { project_id: id.clone() }).unwrap();
+    let interrupted = wait_for(&mut service, request_id).result.unwrap();
+    assert_eq!(interrupted["status"], "unknown");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let run_id = interrupted["run_id"].as_str().unwrap().to_owned();
+    // Fault injection (precedent: the direct_packages tamper test below): drop
+    // the dispatch's assignment record while the checkpoint still says running.
+    let ledger = agentranch::core::provision_ledger::ProvisionLedger::load(&state).unwrap().unwrap();
+    let db = rusqlite::Connection::open(ledger.output_dir.unwrap().join("controller-state/controller.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(db.execute("DELETE FROM assignments WHERE run=?1", [&run_id]).unwrap(), 1);
+    drop(db);
+    let request_id = service.try_submit(UiCommand::ProjectWorkSubmit { project_id: id.clone() }).unwrap();
+    let result = wait_for(&mut service, request_id).result.unwrap();
+    assert_eq!(result["status"], "done");
+    assert_eq!(calls.load(Ordering::SeqCst), 4, "only the two remaining steps may reach transport");
+    let dir = Path::new(result["artifact_dir"].as_str().unwrap());
+    for name in ["index.html", "css/style.css", "js/app.js"] {
+        assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"fixture artifact");
+    }
+    service.stop();
+}
+
+// §6.4 文档中途被改: the project continues on the document version it was
+// submitted with; a newer confirmed version only affects a new submission and
+// the project page says so. §6.6: after the hanging run is abandoned, the new
+// run stays on the same document version and finishes the remaining steps.
+#[test]
+fn a_newer_confirmed_document_is_reported_and_never_hijacks_the_running_submission() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("ui");
+    let mut projects = Projects::open(&state).unwrap();
+    let id = create_project(&mut projects);
+    import_and_confirm(&mut projects, &id,
+        "# Library\n\n| 文件 | 职责 |\n| --- | --- |\n| index.html | 页面 |\n| css/style.css | 样式 |\n| js/app.js | 逻辑 |\n");
+    drop(projects);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let factory = Arc::new(FixtureFactory { captured: Arc::new(Mutex::new(None)), calls: calls.clone(), outcome: FixtureOutcome::DisconnectSecond });
+    let mut service = direct_service(root.path(), factory);
+    activate_direct(&mut service);
+    let request_id = service.try_submit(UiCommand::ProjectWorkSubmit { project_id: id.clone() }).unwrap();
+    let interrupted = wait_for(&mut service, request_id).result.unwrap();
+    assert_eq!(interrupted["status"], "unknown");
+    let run_id = interrupted["run_id"].as_str().unwrap().to_owned();
+    abandon_unknown_run(&mut service, &run_id);
+    // ProjectImport refuses to replace a document while a step is active, so
+    // the mid-flight change lands here: the submission is paused at a step
+    // boundary with two steps still owed, exactly the §6.4 case.
+    let v2 = root.path().join("design-v2.md");
+    std::fs::write(&v2, "# Library v2\n\n| 文件 | 职责 |\n| --- | --- |\n| other.md | 其他 |\n").unwrap();
+    let imported = service.try_submit(UiCommand::ProjectImport { project_id: id.clone(), path: v2 }).unwrap();
+    wait_for(&mut service, imported).result.unwrap();
+    let snapshot = service.snapshot();
+    let document = snapshot.projects.iter().find(|p| p.id == id).unwrap().document.clone().unwrap();
+    assert_eq!(document.version, 2);
+    let confirmed = service.try_submit(UiCommand::ProjectConfirm { project_id: id.clone(), version: document.version, sha256: document.sha256 }).unwrap();
+    wait_for(&mut service, confirmed).result.unwrap();
+    // The published snapshot refreshes at the loop tail, after the receipt;
+    // poll like every other cross-thread assertion in this file.
+    let hint_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let snapshot = service.snapshot();
+        if snapshot.projects.iter().find(|p| p.id == id).is_some_and(|p| p.newer_document) { break; }
+        assert!(Instant::now() < hint_deadline, "the project page must report the newer confirmed version");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // §6.6: the old run's child may still hold the Worker lock; rewind its
+    // assignment time so the wait has elapsed (precedent: the §6.6 wait test).
+    let ledger = agentranch::core::provision_ledger::ProvisionLedger::load(&state).unwrap().unwrap();
+    let db = rusqlite::Connection::open(ledger.output_dir.unwrap().join("controller-state/controller.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(2)).unwrap();
+    let body: String = db.query_row("SELECT body FROM runs WHERE id=?1", [&run_id], |row| row.get(0)).unwrap();
+    let mut value: Value = serde_json::from_str(&body).unwrap();
+    value["detail"]["assigned_at"] = json!(0);
+    db.execute("UPDATE runs SET body=?1 WHERE id=?2", rusqlite::params![serde_json::to_string(&value).unwrap(), run_id]).unwrap();
+    drop(db);
+    let request_id = service.try_submit(UiCommand::ProjectWorkSubmit { project_id: id.clone() }).unwrap();
+    let result = wait_for(&mut service, request_id).result.unwrap();
+    assert_eq!(result["status"], "done");
+    assert_eq!(result["document_version"], interrupted["document_version"], "the submission stays on its pinned document version");
+    assert_eq!(calls.load(Ordering::SeqCst), 4, "only the two remaining v1 steps may reach transport");
+    let dir = Path::new(result["artifact_dir"].as_str().unwrap());
+    for name in ["index.html", "css/style.css", "js/app.js"] {
+        assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"fixture artifact");
+    }
+    assert!(!dir.join("other.md").exists(), "the pinned submission must not produce the newer version's files");
+    service.stop();
+}
+
 // Observed 2026-12-14 12:11: a run was abandoned (slot released) and every
 // later "准备 Worker" in that session was still refused with
 // "当前 Worker 仍占用任务名额" until the workbench was restarted.

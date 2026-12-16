@@ -155,6 +155,13 @@ impl SshManager {
     pub(super) fn slot_held(&self, run: &Run) -> Result<bool> {
         Ok(!self.store.assignment(&run.id,run.attempt)?.context("missing direct assignment")?.released)
     }
+    /// §6.4 派发前落盘, case 5: `Some(released)` when the dispatch has an
+    /// assignment record, `None` when the ledger has none (crash between the
+    /// run-row insert and the assignment insert). A start frame requires the
+    /// assignment, so `None` proves no start ever left this controller.
+    pub(super) fn assignment_record(&self, run: &Run) -> Result<Option<bool>> {
+        Ok(self.store.assignment(&run.id,run.attempt)?.map(|assignment| assignment.released))
+    }
     pub(super) fn action_run(&self, action:&str) -> Result<Option<Run>> {
         self.store.action_run(action)
     }

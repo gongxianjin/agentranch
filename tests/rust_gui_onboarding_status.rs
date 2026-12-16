@@ -1005,6 +1005,7 @@ fn project_snapshot(id: &str, confirmed: bool) -> ProjectSnapshot {
         can_split: confirmed,
         can_start: false,
         can_test: false,
+        newer_document: false,
         can_repair: false,
         can_accept: false,
     }

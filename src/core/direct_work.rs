@@ -95,6 +95,11 @@ pub struct Progress {
     pub project_requests: u32,
     #[serde(default)]
     pub contract_version: u32,
+    /// §6.4 文档中途被改: the document this submission runs on, pinned at the
+    /// first dispatch so a newer confirmed version cannot hijack an unfinished
+    /// submission. `None` on legacy checkpoints written before the pin.
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub document: Option<super::project_work::ConfirmedDocument>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -355,7 +360,16 @@ impl Progress {
             previous_failure_code: None,
             project_requests: 0,
             contract_version: CONTRACT_VERSION,
+            document: Some(document.clone()),
         }
+    }
+
+    /// §6.4 文档中途被改: a submission that still owes work — a step in
+    /// flight, an admitted step unmaterialized, a failure awaiting its retry,
+    /// or remaining steps to dispatch — stays pinned to its document version.
+    pub fn unfinished_submission(&self) -> bool {
+        self.active.is_some() || self.pending_save.is_some() || self.failed.is_some()
+            || (!self.completed.is_empty() && !self.finished())
     }
 
     pub(super) fn load(projects: &Projects, id: &str, doc: &ConfirmedDocument) -> Result<Self> {
@@ -363,19 +377,41 @@ impl Progress {
         let plan = if p.plan.is_empty() { propose_plan(&doc.text) } else { p.plan.clone() };
         validate_plan(&plan)?;
         if let Some(progress) = &p.direct {
-            ensure!(
-                progress.version == doc.version && progress.sha256 == doc.sha256,
-                "开发进度与文档版本不匹配，停止派工"
-            );
-            if progress.contract_version != CONTRACT_VERSION || progress.plan != plan {
-                // §8: an old checkpoint shape, a changed plan, or a new step
-                // contract invalidates prior steps instead of mixing products.
-                // Never discard a step that may still be in flight.
-                ensure!(progress.active.is_none() && progress.pending_save.is_none(),
-                    "文件清单或步骤契约已变化；先核实执行中的任务，再导入并确认新的文档版本");
+            if progress.version == doc.version && progress.sha256 == doc.sha256 {
+                // §6.4 文档中途被改: for an unfinished submission the
+                // checkpoint's own plan is the authority. A re-import replaces
+                // the project row's plan with the newer version's proposal
+                // without touching the pinned submission; an explicit plan edit
+                // is impossible while a submission is unfinished (projects.rs).
+                let authoritative = if progress.unfinished_submission() && progress.contract_version == CONTRACT_VERSION {
+                    progress.plan.clone()
+                } else {
+                    plan.clone()
+                };
+                if progress.contract_version != CONTRACT_VERSION || progress.plan != authoritative {
+                    // §8: an old checkpoint shape, a changed plan, or a new step
+                    // contract invalidates prior steps instead of mixing products.
+                    // Never discard a step that may still be in flight.
+                    ensure!(progress.active.is_none() && progress.pending_save.is_none(),
+                        "文件清单或步骤契约已变化；先核实执行中的任务，再导入并确认新的文档版本");
+                    return Ok(Self::fresh(doc, plan));
+                }
+                ensure!(progress.completed.len() <= progress.plan.len(), "开发进度损坏，停止派工");
+                return Ok(progress.clone());
+            }
+            // §6.4 文档中途被改: an unfinished submission keeps running on the
+            // document version it was submitted with (§6.6: the new run after
+            // abandoning also continues on the same document version); the
+            // newer confirmed version only affects a new submission. A finished
+            // or empty checkpoint starts afresh on the new version, without
+            // mixing old artifacts (§6.4 检查点失效).
+            if !progress.unfinished_submission() {
                 return Ok(Self::fresh(doc, plan));
             }
-            ensure!(progress.completed.len() <= progress.plan.len(), "开发进度损坏，停止派工");
+            // Legacy checkpoints carry no pinned document text, so the old
+            // version cannot be rebuilt; keep the explicit stop.
+            ensure!(progress.document.is_some(), "开发进度与文档版本不匹配，停止派工");
+            validate_plan(&progress.plan)?;
             return Ok(progress.clone());
         }
         Ok(Self::fresh(doc, plan))
@@ -391,7 +427,7 @@ impl Progress {
                 params![p.id, self.version, self.sha256, i as i64, serde_json::to_string(step)?], |row| row.get(0))?;
             ensure!(hex::encode(Sha256::digest(raw.as_bytes())) == step.package_sha256,
                 "已准入产物包发生变化，停止恢复");
-            let verified = verify_package(&serde_json::from_str(&raw)?, p, &step.action_id)?;
+            let verified = verify_package(&serde_json::from_str(&raw)?, &p.id, &step.action_id, self.version, &self.sha256)?;
             let expected = self.plan.get(i).map(|plan| plan.path.as_str())
                 .context("已完成步骤超出文件清单")?;
             ensure!(verified.len() == 1 && verified[0].0 == expected,
@@ -562,8 +598,11 @@ impl Progress {
         let expected_titles: Vec<String> = self.plan.iter().map(|plan| {
             if plan.responsibility.trim().is_empty() { format!("实现 {}", plan.path) } else { plan.responsibility.clone() }
         }).collect();
+        // §6.4 文档中途被改: the admitted run carries the pinned submission
+        // document, not necessarily the currently confirmed one.
+        let submission_document = self.document.clone().unwrap_or(projects.confirmed_document(&p.id)?);
         ensure!(self.active.as_ref() == Some(&work.action_id) && work.stage == ProjectStage::Develop
-            && work.document == projects.confirmed_document(&p.id)?
+            && work.document == submission_document
             && work.target_task == Some(format!("step-{}", i + 1))
             && work.target_path.as_deref() == Some(target.path.as_str())
             && work.tasks.iter().map(|t| t.title.as_str()).eq(expected_titles.iter().map(String::as_str)),
@@ -574,7 +613,7 @@ impl Progress {
             && proof.epoch == run.epoch && proof.session == run.session && proof.empty && proof.observer_alive && !proof.not_started,
             "缺少与本次执行匹配的准入或退出证据");
         let package = &run.detail["report"]["artifact"];
-        let verified = verify_package(package, p, &work.action_id)?;
+        let verified = verify_package(package, &p.id, &work.action_id, self.version, &self.sha256)?;
         ensure!(verified.len() == 1 && verified[0].0 == target.path,
             "单文件步骤必须恰好交付清单中的目标文件");
         let completed_bytes: usize = self.files(projects, projects.direct_project(&work.project_id)?)?
@@ -754,7 +793,7 @@ mod tests {
             }],
             active: None, pending_save: None, artifact_dir: None, artifact_files: vec![],
             failed: None, step_attempts: BTreeMap::new(), previous_failure_code: None,
-            project_requests: 0, contract_version: 0,
+            project_requests: 0, contract_version: 0, document: None,
         };
         projects.save_direct(&id, old).unwrap();
         let loaded = Progress::load(&projects, &id, &confirmed).unwrap();
