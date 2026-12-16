@@ -133,7 +133,7 @@ mod linux {
                 "project-work-v1" => std::path::Path::new(&args[2]).is_absolute(),
                 _ => false,
             }, "fixed owner argv required");
-            ensure!((1..=300).contains(&timeout_secs), "invalid owner timeout");
+            ensure!((1..=crate::core::protocol::WORKER_TIMEOUT_SECS).contains(&timeout_secs), "invalid owner timeout");
             let root = match mode {
                 CgroupRootMode::Explicit => { validate_root(&root)?; root }
                 CgroupRootMode::CurrentUnit => { super::unit::current_root(&root)?.0 }

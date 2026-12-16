@@ -28,6 +28,7 @@ fn command_samples() -> Vec<Value> {
         json!({"kind":"project_create","args":{"name":"demo"}}),
         json!({"kind":"project_import","args":{"project_id":"00000000-0000-4000-8000-000000000001","path":"design.md"}}),
         json!({"kind":"project_confirm","args":{"project_id":"00000000-0000-4000-8000-000000000001","version":1,"sha256":"abc"}}),
+        json!({"kind":"project_plan_set","args":{"project_id":"00000000-0000-4000-8000-000000000001","paths":["index.html","js/app.js"]}}),
         json!({"kind":"project_split","args":{"project_id":"00000000-0000-4000-8000-000000000001"}}),
         json!({"kind":"task_review","args":{"project_id":"00000000-0000-4000-8000-000000000001","task_id":"task-1","approve":true,"reason":""}}),
         json!({"kind":"task_redo","args":{"project_id":"00000000-0000-4000-8000-000000000001","task_id":"task-1"}}),
@@ -43,7 +44,7 @@ fn command_samples() -> Vec<Value> {
 #[test]
 fn all_v1_commands_round_trip_with_canonical_args() {
     let samples = command_samples();
-    assert_eq!(samples.len(), 28);
+    assert_eq!(samples.len(), 29);
     let mut kinds = std::collections::BTreeSet::new();
     for sample in samples {
         let command = decode_command(&serde_json::to_vec(&sample).unwrap()).unwrap();
@@ -51,7 +52,7 @@ fn all_v1_commands_round_trip_with_canonical_args() {
         kinds.insert(sample["kind"].as_str().unwrap().to_owned());
         assert_eq!(encoded, sample, "wire round-trip changed {}", sample["kind"]);
     }
-    assert_eq!(kinds.len(), 28);
+    assert_eq!(kinds.len(), 29);
 }
 
 #[test]

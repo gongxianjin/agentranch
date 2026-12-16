@@ -58,18 +58,16 @@ fn trusted_endpoint_bounds_model_and_timeout() {
     config.model = "m".repeat(129);
     assert!(config.validate().is_err(), "oversized model rejected");
 
-    // Upper bound raised 120 -> 240 (linux221 run c0277b6f): a real
-    // generation observed at ~117 s left only 3 s of headroom, and the
-    // next run exceeded 120 s and failed with "operation timed out".
-    // 240 s stays inside the 270 s gateway exchange window (240 + ~10 s
-    // owner overhead < 270 s), so a slower model call still returns a
-    // terminal verdict instead of the run going transport-unknown.
-    for timeout_secs in [0_u64, 4, 29, 241, 999] {
+    // Upper bound raised 240 -> 600 (P3-L; G1 showed a single-file step
+    // still writing at 462.9 s). 600 s stays inside the 630 s worker and
+    // 660 s gateway window, so a slower model call still returns a terminal
+    // verdict instead of the run going transport-unknown.
+    for timeout_secs in [0_u64, 4, 29, 601, 999] {
         let mut config = endpoint();
         config.timeout_secs = timeout_secs;
         assert!(config.validate().is_err(), "timeout rejected: {timeout_secs}");
     }
-    for timeout_secs in [30_u64, 90, 120, 240] {
+    for timeout_secs in [30_u64, 90, 120, 240, 600] {
         let mut config = endpoint();
         config.timeout_secs = timeout_secs;
         assert!(config.validate().is_ok(), "timeout accepted: {timeout_secs}");

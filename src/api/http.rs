@@ -1000,6 +1000,7 @@ fn command_policy(command: &UiCommand, mode: &Mode, has_state_dir: bool) -> Comm
     match command {
         UiCommand::ProjectCreate { .. }
         | UiCommand::ProjectConfirm { .. }
+        | UiCommand::ProjectPlanSet { .. }
         | UiCommand::ProjectRefresh { .. }
         | UiCommand::StartLocal => CommandPolicy::Allowed,
         UiCommand::ProjectImport { .. } => {

@@ -19,6 +19,7 @@ fn work() -> ProjectWork {
             acceptance: "Inventory remains nonnegative".into(), depends_on: vec![], review: "approved".into(), reason: None,
         }],
         target_task: None, repair_reason: None, repair_round: 0, test_spec: None, artifact: None,
+        target_path: None, target_bytes: None, completed_files: vec![],
     }
 }
 

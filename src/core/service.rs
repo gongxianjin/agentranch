@@ -66,13 +66,100 @@ pub fn classify_windows_resource_notice(_reason: &str) -> &'static str {
 /// cause visible; this only adds guidance for the cases we have evidence for.
 pub fn unknown_next_step(cause: &str) -> Option<&'static str> {
     let lower = cause.to_ascii_lowercase();
-    if lower.contains("model_stream") && lower.contains("timed out") {
-        Some("检查 Worker 到模型网关的网络或 ACL：Worker 侧 TLS 可通但 HTTP 无响应")
-    } else if lower.contains("model_stream") {
-        Some("检查 Worker 到模型网关的连通性、模型名与凭据")
+    if lower.contains("model_http") && (lower.contains("first byte") || lower.contains("no response byte")) {
+        Some("模型网关在首字节超时内没有任何 HTTP 响应：检查 Worker 到网关的 L7/ACL（TLS 可通但 HTTP 被丢弃）")
     } else {
-        None
+        // A stream failure follows an accepted HTTP 200, so the gateway has
+        // already let the request past the network, the ACL and the credential.
+        classify_stream_failure(&lower).map(stream_failure_hint)
     }
+}
+
+/// One next step per [`StreamFailure`]. Every step names controls the project
+/// page really has: “放弃任务并释放名额”, then “重新准备 Worker”.
+fn stream_failure_hint(failure: StreamFailure) -> &'static str {
+    match failure {
+        StreamFailure::Idle { output_started: false } => "模型连接已建立（HTTP 200），但网关在空闲上限内没有送来任何输出：多为网关上游排队、限流或该模型不可用，不是 ACL 问题；可点“放弃任务并释放名额”，重新准备 Worker 后再提交，反复出现请更换模型或网关",
+        StreamFailure::Idle { output_started: true } => "模型已开始输出，但中途停止，在空闲上限内没有新内容：多为网关上游断流；可点“放弃任务并释放名额”，重新准备 Worker 后再提交，反复出现请更换模型或网关",
+        StreamFailure::NoOutput => "模型连接已建立（HTTP 200），但直到超时都没有输出任何内容：多为网关上游排队、限流或该模型不可用，不是 ACL 问题；可点“放弃任务并释放名额”，重新准备 Worker 后再提交，反复出现请更换模型或网关",
+        StreamFailure::ReasoningOnly => "模型连接已建立（HTTP 200），到超时为止只收到推理内容，正文一个字都没开始写：这次输入对所选模型可能太重；可点“放弃任务并释放名额”并重新准备 Worker，提交前请缩小设计文档或换推理更快的模型",
+        StreamFailure::Stalled => "模型连接已建立（HTTP 200）并已写出部分正文，但最后 60 秒以上没有新内容直到超时：可能中途停止；可点“放弃任务并释放名额”，重新准备 Worker 后再提交，反复出现请更换模型或网关",
+        StreamFailure::OverBudget => "模型连接已建立（HTTP 200），到超时前不久还在输出，但这次生成超出了超时预算、正文多半没写完：原样重试很可能再次超时；请先拆小设计文档或缩小任务范围，再点“放弃任务并释放名额”并重新准备 Worker 后提交",
+        StreamFailure::FinishedWithoutDone => "模型已发出结束标记，但网关没有正常收尾（未收到结束帧）：多为网关兼容问题；可点“放弃任务并释放名额”，重新准备 Worker 后再提交，并把原因反馈给网关方",
+        StreamFailure::Unrecorded => "模型连接已建立（HTTP 200），但响应流没能在超时预算内读完；这次运行没有记录输出进度，无法判断是模型没有输出、中途停止还是没有写完；可点“放弃任务并释放名额”，重新准备 Worker 后再提交",
+        StreamFailure::Malformed => "模型连接已建立（HTTP 200），但响应流没有正常结束，具体原因见上（finish_reason=length 表示达到模型单次输出上限）；可点“放弃任务并释放名额”，重新准备 Worker 后再提交",
+    }
+}
+
+/// Why a `model_stream` failure ended the stream, as far as its reason can
+/// tell. The Worker reaches the decoder only after the gateway answered
+/// HTTP 200 (`owner_project_child.rs`), so the first-byte/ACL direction never
+/// applies here. On 2026-12-14 four runs shared one reason, "operation timed
+/// out", and the guidance sent the user to look at the network.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StreamFailure {
+    /// The body went silent past the idle bound. `output_started` separates a
+    /// gateway that never delivered a delta from one that stopped midway.
+    Idle { output_started: bool },
+    /// The budget ran out before the first delta.
+    NoOutput,
+    /// The budget ran out while only reasoning had arrived.
+    ReasoningOnly,
+    /// Output had started, then nothing new for the last minute of the budget.
+    Stalled,
+    /// Output was still arriving shortly before the budget ran out.
+    OverBudget,
+    /// The stop frame arrived but the stream never closed with `[DONE]`.
+    FinishedWithoutDone,
+    /// A budget timeout whose reason carries no stream progress: the Worker
+    /// predates the decoder's progress note.
+    Unrecorded,
+    /// Anything else: a bad frame, another `finish_reason`, a bound, an early close.
+    Malformed,
+}
+
+/// No delta for at least this long right before the budget ran out. The bar
+/// is a judgement, not a measurement of this gateway. The one slow start the
+/// repo records (`live_output.rs`, run b242a25d) is not silence: a reasoning
+/// model's frames kept arriving for 58 s with no content extracted yet. Such
+/// a run keeps this timer fresh and is read from its counters
+/// (`ReasoningOnly`); only a stream that stops delivering is a stall.
+const STALLED_AFTER_MS: u64 = 60_000;
+
+/// Classify a run reason that carries `code=model_stream`; `None` for any
+/// other failure. The counters come from the note `model_stream` appends to
+/// every failure (`（stream progress: deltas=… content_bytes=… ）`).
+pub fn classify_stream_failure(cause: &str) -> Option<StreamFailure> {
+    let lower = cause.to_ascii_lowercase();
+    if !lower.contains("model_stream") {
+        return None;
+    }
+    let note = lower.split_once("（stream progress: ").map(|(_, rest)| rest.split('）').next().unwrap_or("").to_owned());
+    let field = |key: &str| note.as_deref().and_then(|note| note.split_whitespace().find_map(|pair| pair.strip_prefix(key)?.strip_prefix('=').map(str::trim)));
+    let number = |key: &str| field(key).and_then(|value| value.parse::<u64>().ok());
+    let deltas = number("deltas");
+    let content_bytes = number("content_bytes");
+    let delta_idle_ms = number("delta_idle_ms");
+    let stop_seen = field("stop_seen") == Some("true");
+    if lower.contains("model stream idle timeout") {
+        return Some(StreamFailure::Idle { output_started: deltas.is_some_and(|deltas| deltas > 0) });
+    }
+    let timed_out = lower.contains("timed out") || lower.contains("total deadline");
+    // Only a seen stop frame makes an unclosed stream a finished answer; a
+    // close before it cut the answer short.
+    if stop_seen && (lower.contains("ended before done") || timed_out) {
+        return Some(StreamFailure::FinishedWithoutDone);
+    }
+    if !timed_out {
+        return Some(StreamFailure::Malformed);
+    }
+    Some(match deltas {
+        None => StreamFailure::Unrecorded,
+        Some(0) => StreamFailure::NoOutput,
+        Some(_) if content_bytes == Some(0) => StreamFailure::ReasoningOnly,
+        Some(_) if delta_idle_ms.is_some_and(|ms| ms >= STALLED_AFTER_MS) => StreamFailure::Stalled,
+        Some(_) => StreamFailure::OverBudget,
+    })
 }
 
 pub struct ServiceOptions {pub mode:Mode,pub state_dir:PathBuf,pub worker_exe:PathBuf,pub gateway_key:Option<Vec<u8>>,pub gateway_model_token:Option<Vec<u8>>}
@@ -100,7 +187,7 @@ pub enum UiCommand {
  // are the two explicit human actions; both carry the `query_message_id` that
  // makes takeover idempotent, and `RunAbandon` carries the human's reason.
  RunQuery{run_id:String},RunTakeover{run_id:String,query_message_id:String},RunAbandon{run_id:String,reason:String,force:bool,query_message_id:Option<String>},
- ProjectCreate{name:String},ProjectImport{project_id:String,path:PathBuf},ProjectConfirm{project_id:String,version:u32,sha256:String},ProjectSplit{project_id:String},TaskReview{project_id:String,task_id:String,approve:bool,reason:String},TaskRedo{project_id:String,task_id:String},ProjectStart{project_id:String},ProjectTest{project_id:String},ProjectRepair{project_id:String,reason:String},ProjectAccept{project_id:String},ProjectRefresh{project_id:String},ProjectConfigure{config_path:PathBuf},
+ ProjectCreate{name:String},ProjectImport{project_id:String,path:PathBuf},ProjectConfirm{project_id:String,version:u32,sha256:String},ProjectPlanSet{project_id:String,paths:Vec<String>},ProjectSplit{project_id:String},TaskReview{project_id:String,task_id:String,approve:bool,reason:String},TaskRedo{project_id:String,task_id:String},ProjectStart{project_id:String},ProjectTest{project_id:String},ProjectRepair{project_id:String,reason:String},ProjectAccept{project_id:String},ProjectRefresh{project_id:String},ProjectConfigure{config_path:PathBuf},
  // Manager-local only: skill input is an upload-only HTTP surface and these
  // never cross the daemon bridge (see `api::contract::encode_command`).
  SkillsList,SkillDetail{id:String},SkillImport{path:PathBuf},SkillDelete{id:String},ProjectSkills{project_id:String},ProjectSkillsBind{project_id:String,skills:Vec<(String,bool)>},
@@ -141,6 +228,20 @@ impl LiveMailbox {
   }
   event.received_bytes=self.received_bytes;
   event.truncated=self.truncated;
+  // Stage markers are a timeline, not a coalescible state: keep every one so
+  // the UI can show where a run stopped. Heartbeats are bounded by the same
+  // cap and are filtered for display.
+  if matches!(event.output, LiveOutput::Stage(_)) {
+   self.events.push(event);
+   const MAX_STAGE_EVENTS: usize = 512;
+   let stages = self.events.iter().filter(|item|matches!(item.output, LiveOutput::Stage(_))).count();
+   if stages > MAX_STAGE_EVENTS {
+    if let Some(index)=self.events.iter().position(|item|matches!(item.output, LiveOutput::Stage(_))) {
+     self.events.remove(index);
+    }
+   }
+   return;
+  }
   if let Some(previous)=self.events.iter_mut().find(|previous|previous.request_id==event.request_id&&previous.project_id==event.project_id&&std::mem::discriminant(&previous.output)==std::mem::discriminant(&event.output)) {
    if let (LiveOutput::Delta(old),LiveOutput::Delta(text))=(&mut previous.output,&event.output){old.push_str(text);}
    else {previous.output=event.output;}
@@ -184,12 +285,21 @@ use std::{sync::{Condvar,Mutex,atomic::{AtomicBool,AtomicUsize,Ordering},mpsc::{
 use anyhow::{Result,Context,ensure};
 use serde_json::{Value,json};
 use crate::{config::{Config,NodeSpec,ServiceLock,valid_id},adapters::local::{LocalAo,pump_local}};
-use super::{controller::ControlService,provision_ledger::{LedgerState, ProvisionLedger, ProvisionLedgerFacts},runner::Runner,session_credentials::SessionCredentials,store::Store};
+use super::{controller::ControlService,provision_ledger::{LedgerState, ProgressFact, ProvisionLedger, ProvisionLedgerFacts, RemoteFileFact},runner::Runner,session_credentials::SessionCredentials,store::Store};
 #[cfg(test)]
 mod activity_mailbox_tests {
  use super::*;
- use super::super::live_output::{LiveOutput, MAX_TEXT_BYTES};
+ use super::super::live_output::{LiveOutput, StageEvent, MAX_TEXT_BYTES};
  fn event(output:LiveOutput)->LiveOutputEvent { LiveOutputEvent{request_id:1,project_id:"p".into(),output,received_at:std::time::Instant::now(),received_bytes:0,truncated:false} }
+ #[test]
+ fn stage_events_form_a_timeline_instead_of_a_single_state() {
+  let mut mailbox=LiveMailbox::default();
+  for stage in ["binding_loaded","model_connecting","model_first_byte"] {
+   mailbox.push(event(LiveOutput::Stage(StageEvent{stage:stage.into(),elapsed_ms:0,detail:String::new()})));
+  }
+  let stages:Vec<&str>=mailbox.events.iter().filter_map(|event|match &event.output {LiveOutput::Stage(stage)=>Some(stage.stage.as_str()),_=>None}).collect();
+  assert_eq!(stages,["binding_loaded","model_connecting","model_first_byte"]);
+ }
  #[test]
  fn activity_mailbox_preserves_utf8_prefix_when_limit_crosses_delta() {
   let mut mailbox=LiveMailbox::default();
@@ -250,7 +360,7 @@ const BOUND:usize=32;
 struct Accepted {id:u64,command:UiCommand}
 struct Gate {next:u64,closed:bool}
 struct Cleanup { in_flight:usize, closing:bool }
-struct Shared {live:Mutex<LiveMailbox>,gate:Mutex<Gate>,credits:AtomicUsize,stop:Arc<AtomicBool>,snapshot:Mutex<Arc<AppSnapshot>>,credentials:Mutex<SessionCredentials>,cleanup:(Mutex<Cleanup>,Condvar),before_work_registration:Arc<dyn Fn()+Send+Sync>,before_publication:Arc<dyn Fn()+Send+Sync>}
+struct Shared {live:Mutex<LiveMailbox>,gate:Mutex<Gate>,credits:AtomicUsize,stop:Arc<AtomicBool>,snapshot:Mutex<Arc<AppSnapshot>>,credentials:Mutex<SessionCredentials>,cleanup:(Mutex<Cleanup>,Condvar),before_work_registration:Arc<dyn Fn()+Send+Sync>,before_publication:Arc<dyn Fn()+Send+Sync>,dispatch_cancel:Mutex<Option<(String,u64,Arc<AtomicBool>)>>}
 struct InFlightGuard<'a> { shared:&'a Shared }
 struct PublicationGuard<'a> { shared:&'a Shared, _cleanup:std::sync::MutexGuard<'a, Cleanup> }
 impl<'a> InFlightGuard<'a> {
@@ -305,7 +415,7 @@ impl ServiceHandle {
  pub fn spawn_with_test_publication_hook(options:ServiceOptions,repaint:Arc<dyn Fn()+Send+Sync>,provisioner:Box<dyn super::provision::Provisioner>,factory:Arc<dyn GatewayTransportFactory>,before_publication:Arc<dyn Fn()+Send+Sync>)->Result<Self> { Self::spawn_inner(options,repaint,provisioner,Arc::new(clock),factory,Arc::new(||{}),before_publication) }
  fn spawn_inner(options:ServiceOptions,repaint:Arc<dyn Fn()+Send+Sync>,provisioner:Box<dyn super::provision::Provisioner>,clock:Arc<dyn Fn()->u64+Send+Sync>,factory:Arc<dyn GatewayTransportFactory>,before_work_registration:Arc<dyn Fn()+Send+Sync>,before_publication:Arc<dyn Fn()+Send+Sync>)->Result<Self> {
   let cached=Arc::new(initial(options.mode.clone()));
-  let shared=Arc::new(Shared{live:Mutex::new(LiveMailbox::default()),gate:Mutex::new(Gate{next:1,closed:false}),credits:AtomicUsize::new(0),stop:Arc::new(AtomicBool::new(false)),snapshot:Mutex::new(cached.clone()),credentials:Mutex::new(SessionCredentials::default()),cleanup:(Mutex::new(Cleanup{in_flight:0,closing:false}),Condvar::new()),before_work_registration,before_publication});
+  let shared=Arc::new(Shared{live:Mutex::new(LiveMailbox::default()),gate:Mutex::new(Gate{next:1,closed:false}),credits:AtomicUsize::new(0),stop:Arc::new(AtomicBool::new(false)),snapshot:Mutex::new(cached.clone()),credentials:Mutex::new(SessionCredentials::default()),cleanup:(Mutex::new(Cleanup{in_flight:0,closing:false}),Condvar::new()),before_work_registration,before_publication,dispatch_cancel:Mutex::new(None)});
   let(commands,rx)=mpsc::sync_channel(BOUND);let(tx,results)=mpsc::sync_channel(BOUND);
   let state=shared.clone();std::thread::Builder::new().name("native-core-service".into()).spawn(move||worker(options,state,rx,tx,repaint,provisioner,clock,factory))?;
   Ok(Self{commands,results,shared,cached})
@@ -344,6 +454,25 @@ impl ServiceHandle {
   self.shared.stop.store(true,Ordering::Release);
   if let Ok(mut cleanup)=self.shared.cleanup.0.lock(){cleanup.closing=true;}
  }
+ /// Stop the live project dispatch by project id. This does NOT go through the
+ /// command loop, which is blocked inside the SSH exchange: it flips the
+ /// transport's cancel flag directly. The transport loop polls it every 10 ms,
+ /// kills the local helper, and the dispatch path records a user cancel without
+ /// claiming an exit proof.
+ pub fn request_cancel(&self,project_id:&str)->bool {
+  let target=self.shared.dispatch_cancel.lock().ok().and_then(|slot|slot.as_ref()
+      .filter(|(id,_,_)|id==project_id)
+      .map(|(_,request_id,flag)|(*request_id,Arc::clone(flag))));
+  let Some((request_id,flag))=target else { return false; };
+  flag.store(true,Ordering::Release);
+  if let Ok(mut live)=self.shared.live.lock() {
+   live.push(LiveOutputEvent{request_id,project_id:project_id.to_owned(),
+    output:super::live_output::LiveOutput::Stage(super::live_output::StageEvent{
+     stage:"cancel_requested".into(),elapsed_ms:0,detail:"用户请求取消；正在停止本次运行".into()}),
+    received_at:std::time::Instant::now(),received_bytes:0,truncated:false});
+  }
+  true
+ }
 }
 impl Drop for ServiceHandle {fn drop(&mut self){self.disconnect();}}
 
@@ -359,6 +488,7 @@ mod snapshot_tests {
    credits:AtomicUsize::new(0),stop:Arc::new(AtomicBool::new(false)),snapshot:Mutex::new(cached.clone()),
    credentials:Mutex::new(SessionCredentials::default()),cleanup:(Mutex::new(Cleanup{in_flight:0,closing:false}),Condvar::new()),
    before_work_registration:Arc::new(||{}),before_publication:Arc::new(||{}),
+   dispatch_cancel:Mutex::new(None),
   });
   let (commands,_)=mpsc::sync_channel(BOUND);
   let (_,results)=mpsc::sync_channel(BOUND);
@@ -479,6 +609,63 @@ fn publish(shared:&Shared,snapshot:&AppSnapshot,repaint:&Arc<dyn Fn()+Send+Sync>
  let mut compared=snapshot.clone();compared.observed_at=0;let fingerprint=format!("{compared:?}");
  if *last!=fingerprint{*last=fingerprint;publish_snapshot(shared,snapshot);repaint_safely(repaint);}
 }
+// Restart may recover local evidence, never credentials or transport authority.
+fn restore_direct_history(snapshot:&mut AppSnapshot, projects:Option<&mut super::projects::Projects>)->Result<()> {
+ let Some(ledger)=snapshot.provision_ledger.as_ref().filter(|l|l.gateway_path.is_some()) else {
+  ensure!(!snapshot.projects.iter().any(|p|p.direct.as_ref().is_some_and(|d|d.active.is_some())),"未找到上次执行的 Worker 账本，无法确认名额");
+  return Ok(());
+ };
+ let store=Store::history(ledger,false)?;
+ let held=store.held_runs()?;
+ snapshot.unfinished+=held.len();
+ snapshot.runs=held.into_iter().map(|mut run|{
+  if !matches!(run.status.as_str(),"unknown"|"cancel_pending"|"failed"|"cancelled") {
+   run.detail["interrupted_status"]=json!(run.status);
+   run.status="unknown".into();
+   run.detail["reason"]=json!("工作台上次执行中断，远端状态未确认；名额保留");
+  }
+  RunView{run:redacted_run(run),read_only:true,can_status:false,can_approvals:false,can_decide:false,can_report:false,
+   can_retry:false,can_cancel:false,can_query:false,can_takeover:false,can_abandon:true,
+   disabled_reason:Some("上次会话已关闭；没有旧连接的授权。放弃只释放本机名额，不会停止远端任务。".into())}
+ }).collect();
+ if let Some(projects)=projects {
+  for p in projects.snapshots() {
+   let Some(mut progress)=p.direct else{continue};
+   let Some(action)=progress.active.as_deref() else{continue};
+   if let Some(run)=store.action_run(action)? {
+    if let Some(assignment)=store.assignment(&run.id,run.attempt)? {
+     reconcile_direct(projects,&run,assignment.released)?;
+     continue;
+    }
+    ensure!(run.status=="queued", "上次任务缺失分配记录");
+   }
+   // No assignment means no start could have left this controller. Do not
+   // clear a reservation while another Manager may still be creating it.
+   let dir=ledger.output_dir.as_ref().context("missing output")?.join("controller-state");
+   let lock=std::fs::File::open(dir.join("controller.lock"))?;
+   lock.try_lock()?;
+   ensure!(store.action_run(action)?.is_none_or(|r|r.status=="queued"),"上次执行状态已改变，请刷新");
+   progress.active=None;
+   projects.save_direct(&p.id,progress)?;
+  }
+  snapshot.projects=projects.snapshots();
+ }
+ Ok(())
+}
+
+fn abandon_history(state:&Path,snapshot:&AppSnapshot,id:&str,reason:&str,force:bool,message:Option<&str>,now:u64)->Result<Run>{
+ let view=snapshot.runs.iter().find(|r|r.run.id==id && r.can_abandon).context("上次会话没有相符的占位任务")?;
+ let ledger=ProvisionLedger::load(state)?.context("历史账本不可用")?;
+ ensure!(Some(&ledger)==snapshot.provision_ledger.as_ref(),"准备记录已改变，未释放任务");
+ let dir=ledger.output_dir.as_ref().context("missing historical attempt")?.join("controller-state");
+ super::provision::ensure_no_reparse_ancestors(&dir.join("controller.lock"))?;
+ let _lock=ServiceLock::acquire(&dir,"controller")?;
+ let mut store=Store::history(&ledger,true)?;
+ let run=store.run(id)?;
+ ensure!(run.attempt==view.run.attempt && run.epoch==view.run.epoch && run.session==view.run.session,"历史任务身份已改变");
+ store.abandon_interrupted(&run,reason,force,message,now)
+}
+
 fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx:SyncSender<CommandResult>,repaint:Arc<dyn Fn()+Send+Sync>,provisioner:Box<dyn super::provision::Provisioner>,clock:Arc<dyn Fn()->u64+Send+Sync>,factory:Arc<dyn GatewayTransportFactory>){
  if let Ok(cleanup)=shared.cleanup.0.lock(){
   if !cleanup.closing&&!shared.stop.load(Ordering::Acquire) {
@@ -494,9 +681,16 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
   Ok(None) => None,
   Err(error) => Some(error),
  };
+ let mut recovery_blocked=recovery.is_some();
  if let Some(ledger_error) = recovery { push_error(&mut snapshot, error("ledger_recovery", &ledger_error.to_string(), "修复或移除无效的本地 provisioning 账本后重新认证；未恢复 Gateway")); }
  let mut runtime:Option<LocalRuntime>=None;let mut gateway:Option<super::ssh_manager::SshManager>=None;let mut preflight_passed=false;let mut projects:Option<super::projects::Projects>=None;let mut last=String::new();
  if options.state_dir.join("project-workflow/controller.sqlite").is_file(){match super::projects::Projects::open(&options.state_dir){Ok(p)=>{snapshot.projects=p.snapshots();snapshot.unfinished=p.unfinished();projects=Some(p)},Err(_)=>push_error(&mut snapshot,error("project_state_unavailable","已有项目账本读取失败；未创建新项目或覆盖旧状态","保留状态目录并检查访问权限及数据库版本"))}}
+ if options.mode==Mode::Real && !recovery_blocked {
+  if let Err(e)=restore_direct_history(&mut snapshot,projects.as_mut()) {
+   recovery_blocked=true;
+   push_error(&mut snapshot,error("ledger_recovery",&format!("{e:#}"),"保留上一次运行账本，检查本机文件及是否已打开另一工作台；未恢复连接"));
+  }
+ }
  loop {
   if shared.stop.load(Ordering::Acquire){
    // Serialize closure with try_submit, so no accepted command can arrive after this drain.
@@ -511,17 +705,36 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
    Ok(request)=>{
     // Hoisted for the pre-receipt publish gate below: only GatewayConfigure's
     // effects are fully projected inside the request branch.
+    let project_receipt=options.mode==Mode::Real && matches!(request.command,UiCommand::ProjectWorkSubmit{..}|UiCommand::Retry{..}|UiCommand::RunAbandon{..}|UiCommand::RunTakeover{..}|UiCommand::RunQuery{..});
     let is_configure=matches!(request.command,UiCommand::GatewayConfigure{..}|UiCommand::ProvisionWorker{..});
     let result=if shared.stop.load(Ordering::Acquire){Err(stopped())}else if let UiCommand::ProvisionWorker{request}=&request.command {
      // Provisioning is not dispatch. Reject replacement before any remote side effect.
      if options.mode!=Mode::Real {Err(error("blocked","Worker 自动准备只适用于真实模式；未启动 Helper","切换真实模式后重新提交六项输入"))}
      else {
-      if gateway.as_ref().is_some_and(|_| preflight_passed && !shared.credentials.lock().map(|credentials| credentials.is_available()).unwrap_or(false)) {
-       gateway.take();
-       preflight_passed = false;
-       snapshot.gateway = None;
+      let credentials_available=shared.credentials.lock().is_ok_and(|mut credentials|{credentials.clear_if_expired(clock()); credentials.is_available()});
+      let session_expired=gateway.is_some() && preflight_passed && !credentials_available;
+      let project_idle=projects.as_ref().is_none_or(|p|p.unfinished()==0 && !p.snapshots().iter().any(|p|p.direct.as_ref().is_some_and(|d|d.active.is_some())));
+      let ledger_idle=project_idle && snapshot.runs.iter().all(|view|super::store::is_terminal_status(&view.run.status) && !view.can_abandon)
+       && gateway.as_ref().is_none_or(|m|matches!(m.used_slots(),Ok(0)));
+      if ledger_idle && preflight_passed && (session_expired || !snapshot.runs.is_empty()) {
+       drop(gateway.take());
+       if let Ok(mut credentials)=shared.credentials.lock(){credentials.clear();}
+       preflight_passed=false;
+       snapshot.gateway=None;
+       let _=append_diag(&options.state_dir,"gateway_replaced",&format!("session_expired={session_expired} ledger_idle={ledger_idle}"));
       }
-      if gateway.is_some(){Err(error("provision_error","当前 Worker 已固定；未重新准备或替换现有连接","保留现有任务；更换 Worker 前关闭并重新打开 Manager"))}
+      if recovery_blocked {
+       Err(error("provision_error","上次 Worker 账本未能完整读取；未替换现有连接","保留原账本，检查本地文件和其他工作台后重新打开"))
+      } else if ledger_idle && gateway.is_some() {
+       Err(error("provision_error",if preflight_passed{"当前 Worker 已准备，可直接提交项目"}else{"已有显式 Worker 配置；未替换当前连接"},if preflight_passed{"在项目页继续，无需重复准备"}else{"请关闭显式配置会话，再使用自动准备"}))
+      } else if !ledger_idle {
+       // A refused replacement is Manager-local and used to leave no trace, so
+       // the log could not tell "refused, a slot is held" from "never asked".
+       let held:Vec<String>=snapshot.runs.iter().filter(|view|!super::store::is_terminal_status(&view.run.status))
+        .map(|view|format!("{}:{}",view.run.id.chars().take(8).collect::<String>(),view.run.status)).collect();
+       let _=append_diag(&options.state_dir,"provision_refused",&format!("unfinished={} used_slots={} held={} session_expired={session_expired} ledger_idle={ledger_idle}",snapshot.unfinished,snapshot.gateway.as_ref().map_or(0,|gateway|gateway.used_slots),held.join(",")));
+       Err(error("provision_error","当前 Worker 仍占用任务名额；未替换现有连接","先在项目页取消或放弃占用名额的任务，再重新准备 Worker；无需重启工作台"))
+      }
       else if validate_provision_input(request).is_err(){
        if options.state_dir.is_dir() { let _ = ProvisionLedger::write_new(&options.state_dir, ProvisionLedgerFacts::failure("input_invalid", clock(), clock(), None)); }
        Err(error("provision_error","六项准备输入无效；未启动 Helper","核对 IP、root 用户、HTTPS 地址、模型与两项秘密后重试"))
@@ -530,7 +743,10 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
       match InFlightGuard::try_new(&shared) {
        Ok(_in_flight)=>match super::provision::ProvisioningContext::from_state_dir(&options.state_dir) {
        Ok(context)=>{
-        if options.state_dir.is_dir() { let _ = ProvisionLedger::write_new(&options.state_dir, ProvisionLedgerFacts { state: LedgerState::Pending, output_dir: Some(context.output_dir().to_path_buf()), gateway_path: None, worker_id: None, host: None, artifact_sha256: None, artifact_bytes: None, created_at: clock(), updated_at: clock(), failure_code: None, failure_next_step: None, attempt_id: Some(context.attempt_id().to_owned()), remote_root: None, remote_side_effects: None }); }
+        let reuse=super::provision_ledger::reuse_candidates(&options.state_dir,context.attempt_id());
+        let fallback=context.clone();
+        let context=context.with_reuse(reuse.resume_roots,reuse.cleanup_roots).unwrap_or(fallback);
+        if options.state_dir.is_dir() { let _ = ProvisionLedger::write_new(&options.state_dir, ProvisionLedgerFacts { state: LedgerState::Pending, output_dir: Some(context.output_dir().to_path_buf()), gateway_path: None, worker_id: None, host: None, artifact_sha256: None, artifact_bytes: None, created_at: clock(), updated_at: clock(), failure_code: None, failure_next_step: None, attempt_id: Some(context.attempt_id().to_owned()), remote_root: None, remote_side_effects: None, files: None, progress: None }); }
         match provisioner.provision_with_context(request, &context) {
         Ok(result) if result.metadata["status"]=="PASS_WORKER_PROVISION"=>{
          let activated=(||->Result<Value>{
@@ -539,7 +755,16 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
           let manager=super::ssh_manager::SshManager::open(&path)?;
           let mut projected=snapshot.clone();project_gateway(&manager,&mut projected,true,true)?;
           let config=manager.config();
-          let facts=ProvisionLedgerFacts::preflight_with_attempt(path.parent().context("gateway output parent missing")?.to_path_buf(),path.clone(),config.worker_id.clone(),config.host.clone(),config.artifact_sha256.clone(),config.artifact_bytes,clock(),Some(context.attempt_id().to_owned()));
+          let mut facts=ProvisionLedgerFacts::preflight_with_attempt(path.parent().context("gateway output parent missing")?.to_path_buf(),path.clone(),config.worker_id.clone(),config.host.clone(),config.artifact_sha256.clone(),config.artifact_bytes,clock(),Some(context.attempt_id().to_owned()));
+          if let Some(progress)=super::provision::read_progress(context.output_dir()) {
+           facts.remote_root=progress.remote_root.clone();
+           if facts.remote_root.is_some(){facts.remote_side_effects=Some("present".into());}
+           facts.progress=Some(ProgressFact{
+            stage:progress.stage,file:progress.file,bytes:progress.bytes,total:progress.total,
+            elapsed_ms:progress.elapsed_ms,remote_root:progress.remote_root,
+           });
+          }
+          facts.files=Some(provisioning_file_facts(context.output_dir(),config));
           (shared.before_publication)();
           let publication=PublicationGuard::try_new(&shared)?;
           ProvisionLedger::write_new(&options.state_dir,facts).map_err(|error|anyhow::anyhow!("ledger write failed: {error}"))?;
@@ -576,22 +801,73 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
          }
         },
         Ok(result)=>{
+         let progress=super::provision::read_progress(context.output_dir());
          if options.state_dir.is_dir() {
           let code=result.metadata["reason_code"].as_str()
            .or_else(||result.metadata["error_type"].as_str())
            .unwrap_or("provision_error");
           let remote_root=result.metadata["remote_root"].as_str().map(str::to_owned);
           let remote_side_effects=result.metadata["remote_side_effects"].as_str().map(str::to_owned);
-          let facts=ProvisionLedgerFacts::failure_with_remote(
+          let mut facts=ProvisionLedgerFacts::failure_with_remote(
            code,clock(),clock(),Some(context.output_dir().to_path_buf()),
            result.metadata["attempt_id"].as_str().map(str::to_owned),
            remote_root,remote_side_effects,
           );
+          if let Some(progress)=&progress {
+           if facts.remote_root.is_none(){facts.remote_root=progress.remote_root.clone();}
+           if facts.remote_root.is_some(){facts.remote_side_effects=Some("present".into());}
+           facts.progress=Some(ProgressFact{
+            stage:progress.stage.clone(),file:progress.file.clone(),bytes:progress.bytes,total:progress.total,
+            elapsed_ms:progress.elapsed_ms,remote_root:progress.remote_root.clone(),
+           });
+           let _=append_diag(&options.state_dir,"provision_failed",&format!(
+            "code={} stage={} file={} bytes={}/{} elapsed_ms={} remote_root={}",
+            code,progress.stage,progress.file.as_deref().unwrap_or("-"),
+            progress.bytes.map_or_else(|| "-".to_string(),|value|value.to_string()),
+            progress.total.map_or_else(|| "-".to_string(),|value|value.to_string()),
+            progress.elapsed_ms.map_or_else(|| "-".to_string(),|value|value.to_string()),
+            progress.remote_root.as_deref().unwrap_or("-"),
+           ));
+          }
           let _=ProvisionLedger::write_new(&options.state_dir,facts);
          }
-         Err(super::provision::service_error_from_result(&result.metadata))
+         Err({
+          let mut service_error=super::provision::service_error_from_result(&result.metadata);
+          if let Some(progress)=&progress {
+           service_error.message.push_str(&format!("；{}",super::provision::progress_detail(progress)));
+          }
+          service_error
+         })
         },
-        Err(failure)=>{ if options.state_dir.is_dir() { let _ = ProvisionLedger::write_new(&options.state_dir, ProvisionLedgerFacts::failure_with_attempt("provision_error", clock(), clock(), Some(context.output_dir().to_path_buf()), Some(context.attempt_id().to_owned()))); } Err(failure.service_error()) },
+        Err(failure)=>{
+         let progress=failure.progress().cloned();
+         let code=failure.kind();
+         if options.state_dir.is_dir() {
+          let mut facts=ProvisionLedgerFacts::failure_with_attempt(code, clock(), clock(), Some(context.output_dir().to_path_buf()), Some(context.attempt_id().to_owned()));
+          if let Some(progress)=&progress {
+           facts.remote_root=progress.remote_root.clone();
+           if facts.remote_root.is_some(){facts.remote_side_effects=Some("present".into());}
+           facts.progress=Some(ProgressFact{
+            stage:progress.stage.clone(),file:progress.file.clone(),bytes:progress.bytes,
+            total:progress.total,elapsed_ms:progress.elapsed_ms,remote_root:progress.remote_root.clone(),
+           });
+          }
+          let _=ProvisionLedger::write_new(&options.state_dir,facts);
+          if let Some(progress)=&progress {
+           let _=append_diag(&options.state_dir,"provision_failed",&format!(
+            "code={} stage={} file={} bytes={}/{} elapsed_ms={} remote_root={}",
+            code,progress.stage,progress.file.as_deref().unwrap_or("-"),
+            progress.bytes.map_or_else(|| "-".to_string(),|value|value.to_string()),
+            progress.total.map_or_else(|| "-".to_string(),|value|value.to_string()),
+            progress.elapsed_ms.map_or_else(|| "-".to_string(),|value|value.to_string()),
+            progress.remote_root.as_deref().unwrap_or("-"),
+           ));
+          } else {
+           let _=append_diag(&options.state_dir,"provision_failed",&format!("code={code} stage=unknown"));
+          }
+         }
+         Err(failure.service_error())
+        },
        }
        },
        Err(provisioning_error)=>{ if options.state_dir.is_dir() { let _ = ProvisionLedger::write_new(&options.state_dir, ProvisionLedgerFacts::failure("provision_error", clock(), clock(), None)); } Err(error("provision_error", &provisioning_error.to_string(), "检查受控 provisioning 目录、六项输入及前置条件后重试；未更改 Gateway 或释放任务名额")) },
@@ -608,7 +884,20 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
      action.map_err(|e|error("skill_action_rejected",&format!("{e:#}"),"核对所选 ZIP 内容、技能标识与项目绑定；被拒绝的操作没有写入技能库或绑定"))
     }else if matches!(&request.command,UiCommand::GatewayConfigure{..}|UiCommand::GatewayDispatch{..}|UiCommand::GatewayDispatchProject{..}|UiCommand::RunQuery{..}|UiCommand::RunTakeover{..}) {
      if let Ok(mut credentials)=shared.credentials.lock(){credentials.clear_if_expired(clock());}
-     let configured=gateway_command(&mut options,&shared,&mut gateway,&mut snapshot,request.command,&*factory);
+     let takeover=matches!(request.command,UiCommand::RunTakeover{..});
+     let configured=gateway_command(&mut options,&shared,&mut gateway,&mut snapshot,request.command,&*factory).and_then(|mut value|{
+      if takeover && let (Some(p),Some(m))=(projects.as_mut(),gateway.as_mut()) {
+       let run=m.run(value["id"].as_str().context("missing recovered run")?)?;
+       reconcile_direct(p,&run,!m.slot_held(&run)?)?;
+       if run.status=="done" && let Some(id)=run.detail["project_work"]["project_id"].as_str()
+        && let Some(mut progress)=p.snapshots().into_iter().find(|p|p.id==id).and_then(|p|p.direct)
+        && progress.pending_save.as_ref().is_some_and(|step|step.run_id==run.id){
+        publish_files(&options.state_dir,p,id,&mut progress,Some(m))?;
+        value=serde_json::to_value(m.run(&run.id)?)?;
+       }
+      }
+      Ok(value)
+     });
      // A configure success must be visible in the snapshot before its receipt
      // is delivered: the UI polls the snapshot right after draining the
      // result, and the loop-tail projection can lag by up to one iteration.
@@ -620,33 +909,59 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
      // A purely local decision: record the human's abandonment, release the slot
      // without exit proof, keep every piece of evidence. No transport.
      let action=(||->Result<Value>{
-      let manager=gateway.as_mut().context("explicit SSH worker configuration required")?;
       let UiCommand::RunAbandon{run_id,reason,force,query_message_id}=request.command else {unreachable!()};
-      let run=manager.abandon(&run_id,&reason,force,query_message_id.as_deref(),clock())?;
+      let run=if let Some(manager)=gateway.as_mut(){
+       manager.abandon(&run_id,&reason,force,query_message_id.as_deref(),clock())?
+      }else{
+       let run=abandon_history(&options.state_dir,&snapshot,&run_id,&reason,force,query_message_id.as_deref(),clock())?;
+       if let Some(view)=snapshot.runs.iter_mut().find(|view|view.run.id==run.id){view.run=redacted_run(run.clone());view.can_abandon=false;}
+       snapshot.unfinished=snapshot.runs.iter().filter(|view|view.can_abandon).count();
+       run
+      };
+      if let Some(p)=projects.as_mut(){reconcile_direct(p,&run,true)?;}
       let _=append_diag(&options.state_dir,"run_abandon",&format!("run_id={} status={}",run_id,run.status));
       Ok(serde_json::to_value(&run)?)
      })();
      action.map_err(|e|error("run_abandon_rejected",&format!("{e:#}"),"只有结果未知或取消未决、或无可证明的重试安全的终态任务可以放弃；执行中任务需先取消"))
-    }else if matches!(&request.command,UiCommand::ProjectWorkSubmit{..}) {
+    }else if matches!(&request.command,UiCommand::ProjectWorkSubmit{..}|UiCommand::Retry{..}) && options.mode==Mode::Real {
+     let retrying=matches!(request.command,UiCommand::Retry{..});
      if let Ok(mut credentials)=shared.credentials.lock(){credentials.clear_if_expired(clock());}
      let action=(||->Result<Value>{
-      let project_id=match request.command { UiCommand::ProjectWorkSubmit{project_id}=>project_id,_=>unreachable!() };
+      let (project_id,retry)=match request.command {
+       UiCommand::ProjectWorkSubmit{project_id}=>(project_id,None),
+       UiCommand::Retry{run_id,attempt}=>{
+        let run=gateway.as_ref().context("重新准备 Worker 后在原项目继续开发")?.run(&run_id)?;
+        let id=run.detail["project_work"]["project_id"].as_str().context("not a direct project")?.to_owned();
+        (id,Some((run_id,attempt)))
+       },_=>unreachable!()
+      };
       if projects.is_none(){projects=Some(super::projects::Projects::open(&options.state_dir)?);}
       let projects=projects.as_mut().context("project state unavailable")?;
       if let Ok(mut live)=shared.live.lock(){*live=LiveMailbox::default();}
+      let stage_state_dir=options.state_dir.clone();
       let mut emit=|output| {
+       if let super::live_output::LiveOutput::Stage(stage)=&output {
+        if stage.stage!="heartbeat" {
+         let _=append_diag(&stage_state_dir,"project_stage",&format!("project={} stage={} elapsed_ms={} detail={}",project_id,stage.stage,stage.elapsed_ms,stage.detail));
+        }
+       }
        if let Ok(mut live)=shared.live.lock(){live.push(LiveOutputEvent{request_id:request.id,project_id:project_id.clone(),output,received_at:std::time::Instant::now(),received_bytes:0,truncated:false});}
        repaint_safely(&repaint);
       };
-      let result=submit_confirmed_project_work(&mut options,&shared,&mut gateway,&mut snapshot,&mut preflight_passed,projects,&project_id,&*factory,&mut emit);
+      let result=submit_confirmed_project_work(&mut options,&shared,&mut gateway,&mut snapshot,&mut preflight_passed,projects,&project_id,request.id,&*factory,&mut emit,&*clock,retry);
       match &result {
-       Ok(value) if value["status"]!="done"=>emit(super::live_output::LiveOutput::Error("任务尚无可准入的终态；保留已有输出，不会自动重跑。".into())),
+       Ok(value) if value["status"]=="failed"=>emit(super::live_output::LiveOutput::Error(format!("已确认本步失败，名额已释放；可重试本步。{}",value["reason"].as_str().unwrap_or_default()))),
+       Ok(value) if value["status"]=="unknown"=>emit(super::live_output::LiveOutput::Error("任务尚无可准入的终态；保留已有输出，不会自动重跑。".into())),
+       Err(e) if e.to_string().contains("物化")=>emit(super::live_output::LiveOutput::Error(format!("{}：{e:#}。检查磁盘后恢复本机产物，无需重新生成。", if retrying { "retry_rejected" } else { "project_work_blocked" }))),
        Err(_)=>emit(super::live_output::LiveOutput::Error("项目提交或输出连接失败；保留已有输出，请查看操作回执。".into())),
        _=>{},
       }
       result
      })();
-     action.map_err(|e|error("project_work_blocked",&e.to_string(),"先完成当前会话的 Worker 自动准备，并确认项目中的上传文档版本后再提交"))
+     action.map_err(|e|error(if retrying{"retry_rejected"}else{"project_work_blocked"},&format!("{e:#}"),
+      if e.to_string().contains("物化"){"检查本机产物目录和磁盘空间，恢复产物即可，无需重跑模型"}
+      else if retrying{"仅可重试有退出证明且已释放名额的当前步骤；UNKNOWN 不自动重跑"}
+      else {"核对 Worker 会话和文档版本；结果未知时先查询或明确放弃，不会自动重跑"}))
     }else if super::projects::is_project_command(&request.command){
      let action=(||->Result<Value>{if projects.is_none(){projects=Some(super::projects::Projects::open(&options.state_dir)?);}projects.as_mut().context("project state unavailable")?.command(request.command)})();
      action.map_err(|e|error("project_action_rejected",&e.to_string(),"核对上传版本/审核门槛与项目阻塞原因；未执行的阶段不会标为成功"))
@@ -678,7 +993,14 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
     // publish would expose Ready without the actor (proven by the rust_service
     // reopen failure); project commands rely on receipt-carried contracts with a
     // deliberately stale published snapshot (rust_projects negative control).
-    if is_configure && result.is_ok() {
+    if project_receipt {
+        if let Some(p)=projects.as_ref(){snapshot.projects=p.snapshots();}
+        if let Some(m)=gateway.as_ref(){
+            let available=shared.credentials.lock().is_ok_and(|c|c.is_available());
+            if let Err(e)=project_gateway(m,&mut snapshot,preflight_passed,available){push_error(&mut snapshot,error("gateway_snapshot_failed",&e.to_string(),"请核对本地账本"));}
+        }
+        publish(&shared,&snapshot,&repaint,&mut last);
+    } else if is_configure && result.is_ok() {
         publish(&shared,&snapshot,&repaint,&mut last);
     }
     // A result credit was reserved before acceptance. At most BOUND results can be outstanding.
@@ -707,7 +1029,7 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
     Ok(approvals)=>snapshot.approvals.extend(approvals),
     Err(_)=>push_error(&mut snapshot,error("project_approvals_unavailable","项目审批读取失败；已移除上次项目审批卡片","保留账本并刷新对应主机；未读取到审批不代表任务完成"))
    }
-   snapshot.projects=p.snapshots();if snapshot.readiness!=Readiness::Ready{for project in &mut snapshot.projects{let blocker="真实节点未通过当前签名 readiness probe/ready；配置有效不等于可派工";if !project.blockers.iter().any(|existing|existing==blocker){project.blockers.push(blocker.into());}project.can_split=false;project.can_start=false;project.can_test=false;project.can_repair=false;}}snapshot.unfinished=runtime.as_ref().map_or(0,|_|snapshot.unfinished)+p.unfinished();
+   snapshot.projects=p.snapshots();if snapshot.readiness!=Readiness::Ready{for project in &mut snapshot.projects{let blocker="真实节点未通过当前签名 readiness probe/ready；配置有效不等于可派工";if !project.blockers.iter().any(|existing|existing==blocker){project.blockers.push(blocker.into());}project.can_split=false;project.can_start=false;project.can_test=false;project.can_repair=false;}}snapshot.unfinished=runtime.as_ref().map_or_else(||snapshot.runs.iter().filter(|r|r.can_abandon).count(),|_|snapshot.unfinished)+p.unfinished();
   }
   if let Some(manager)=gateway.as_ref() {
    if let Err(e)=project_gateway(manager,&mut snapshot,preflight_passed,shared.credentials.lock().map(|credentials| credentials.is_available()).unwrap_or(false)) {push_error(&mut snapshot,error("gateway_snapshot_failed",&e.to_string(),"保留账本并检查实际执行证据"));}
@@ -796,6 +1118,7 @@ fn gateway_command(options:&mut ServiceOptions,shared:&Shared,gateway:&mut Optio
  ensure!(options.mode==Mode::Real,"direct SSH requires explicit real mode");
  match command {
   UiCommand::GatewayConfigure{config_path}=>{
+   ensure!(!snapshot.runs.iter().any(|v|v.can_abandon),"上次会话仍有占位任务");
    ensure!(gateway.is_none(),"gateway already configured; restart before changing pinned configuration");
    let manager=super::ssh_manager::SshManager::open(&config_path)?;
    (shared.before_publication)();
@@ -857,7 +1180,7 @@ fn gateway_command(options:&mut ServiceOptions,shared:&Shared,gateway:&mut Optio
    ensure!(lease.has_model_token(),"model token unavailable; launch with framed --gateway-key-stdin (key + token)");
    let document=super::project_work::ConfirmedDocument{version:1,sha256:encode_sha256(text.as_bytes()),text};
    let tasks=vec![super::project_work::WorkTask{id:"impl-page".into(),title:"实现设计静态页".into(),description:"按设计文档生成静态文件（index.html、css/style.css、js/data.js、js/app.js）".into(),acceptance:"产物包含设计文档要求的稳定选择器与交互；总大小 ≤16KB".into(),depends_on:vec![],review:"approved".into(),reason:None}];
-   let work=super::project_work::ProjectWork{schema:"project-work/1".into(),project_id:"doc-project".into(),action_id:"a1".into(),stage:super::project_work::ProjectStage::Develop,document,tasks,target_task:Some("impl-page".into()),repair_reason:None,repair_round:0,test_spec:None,artifact:None};
+   let work=super::project_work::ProjectWork{schema:"project-work/1".into(),project_id:"doc-project".into(),action_id:"a1".into(),stage:super::project_work::ProjectStage::Develop,document,tasks,target_task:Some("impl-page".into()),repair_reason:None,repair_round:0,test_spec:None,artifact:None,target_path:None,target_bytes:None,completed_files:vec![]};
    let mut transport=factory.project_transport(manager.config().clone(),lease,shared.stop.clone())?;
    let result=manager.dispatch_project_with_transport(&Actor::Local("direct-ssh-manager".into()),&work,&mut transport,clock())?;
    let _=append_diag(&options.state_dir,"dispatch_result",&format!("run_id={} status={} project=doc-project",result.run_id,result.status));
@@ -883,6 +1206,88 @@ fn gateway_command(options:&mut ServiceOptions,shared:&Shared,gateway:&mut Optio
 
 fn encode_sha256(bytes:&[u8])->String { use sha2::Digest; hex::encode(sha2::Sha256::digest(bytes)) }
 
+fn provisioning_file_facts(output_dir:&std::path::Path,config:&super::ssh_gateway::SshGatewayConfig)->Vec<RemoteFileFact> {
+ let mut files=vec![RemoteFileFact{name:"aw-cli".into(),bytes:config.artifact_bytes,sha256:config.artifact_sha256.clone()}];
+ if let (Some(sha256),Some(bytes))=(config.remote_library_sha256.clone(),config.remote_library_bytes) {
+  files.push(RemoteFileFact{name:"libsqlite3.so.0".into(),bytes,sha256});
+ }
+ for name in ["worker.json","model-endpoint.json","protocol.key"] {
+  if let Ok(bytes)=std::fs::read(output_dir.join(name)) {
+   files.push(RemoteFileFact{name:name.into(),bytes:bytes.len() as u64,sha256:encode_sha256(&bytes)});
+  }
+ }
+ files
+}
+
+struct DispatchRegistration<'a>(&'a Shared);
+impl Drop for DispatchRegistration<'_> {
+ fn drop(&mut self){ if let Ok(mut slot)=self.0.dispatch_cancel.lock(){*slot=None;} }
+}
+
+fn publish_files(state:&Path, projects:&mut super::projects::Projects, project_id:&str,
+ progress:&mut super::direct_work::Progress, manager:Option<&mut super::ssh_manager::SshManager>) -> Result<Value> {
+ let saved=progress.materialize(projects,state,project_id).inspect_err(|e|{
+  let _=append_diag(state,"artifact_error",&format!("project={project_id} error={}",e.root_cause()));
+ }).context("已准入，产物尚未物化；可从本机恢复")?;
+ let run_id=saved["run_id"].as_str().context("missing completed run")?;
+ if let Some(manager)=manager.filter(|m|m.run(run_id).is_ok()) {
+  for key in ["artifact_files","artifact_dir"] {manager.annotate_run(run_id,key,saved[key].clone())?;}
+ }
+ let _=append_diag(state,"artifact_materialized",&format!("run_id={run_id} files={}",progress.artifact_files.len()));
+ Ok(saved)
+}
+
+fn reconcile_direct(projects:&mut super::projects::Projects,run:&Run,released:bool)->Result<()> {
+ let work=&run.detail["project_work"];
+ let Some(id)=work["project_id"].as_str() else{return Ok(())};
+ let Some(mut progress)=projects.snapshots().into_iter().find(|p|p.id==id).and_then(|p|p.direct) else{return Ok(())};
+ if !progress.active.as_ref().is_some_and(|a|work["action_id"]==*a) {return Ok(());}
+ // §8: a pre-P3 checkpoint cannot be reconciled against the single-file plan.
+ // Release the local cursor only; the next submit starts the new plan afresh.
+ if progress.contract_version!=super::direct_work::CONTRACT_VERSION {
+  if released {
+   progress.active=None;
+   projects.save_direct(id,progress)?;
+  }
+  return Ok(());
+ }
+ if released {
+  match run.status.as_str(){
+   "done"=>progress.admit(projects,run)?,
+   "abandoned"|"cancelled"=>{
+    progress.active=None;
+    if progress.failed.as_ref().is_some_and(|failure|failure.run_id==run.id){
+     progress.failed=None;
+    }
+    projects.save_direct(id,progress)?;
+   },
+   "failed"=>{
+    // §6.4/§6.9: a failure with exit proof is a finished step (step_failed),
+    // not an unknown slot holder. `owner_admission` only exists on admitted
+    // artifact reports, so requiring it here stranded every failed model call.
+    ensure!(run.detail["retry_safe"]==true,"失败缺少退出证明；只能放弃任务");
+    progress.fail(projects,run)?;
+   },
+   _=>anyhow::bail!("任务状态与名额释放记录不一致"),
+  }
+ }
+ Ok(())
+}
+
+/// §6.3-A automatic retry: only a proven, classified-retryable failure of the
+/// current step, and only while that step still has a non-human attempt left.
+fn auto_retry_allowed(progress:&super::direct_work::Progress,run:&Run)->bool{
+ let Some(failure)=&progress.failed else{return false};
+ let step=progress.completed.len()+1;
+ let attempts=progress.step_attempts.get(&format!("step-{step}")).copied().unwrap_or(0);
+ if attempts>=super::direct_work::MAX_STEP_ATTEMPTS
+  || progress.project_requests>=super::direct_work::MAX_PROJECT_REQUESTS {return false}
+ let code=failure.code.as_deref().unwrap_or("internal");
+ let detail=run.detail["reason"].as_str().unwrap_or_default();
+ matches!(super::child_failure::classify_retry(code,detail,progress.previous_failure_code.as_deref()),
+  super::child_failure::RetryClass::Retryable)
+}
+
 fn submit_confirmed_project_work(
  options:&mut ServiceOptions,
  shared:&Shared,
@@ -891,68 +1296,178 @@ fn submit_confirmed_project_work(
  preflight_passed:&mut bool,
  projects:&mut super::projects::Projects,
  project_id:&str,
+ request_id:u64,
  factory:&dyn GatewayTransportFactory,
  emit:&mut dyn FnMut(super::live_output::LiveOutput),
+ now:&dyn Fn()->u64,
+ retry:Option<(String,u32)>,
 )->Result<Value> {
+ use super::live_output::{LiveOutput,StageEvent};
  ensure!(options.mode==Mode::Real,"真实模式才支持直接提交项目");
+ let document=projects.confirmed_document(project_id)?;
+ let mut progress=super::direct_work::Progress::load(projects,project_id,&document)?;
+ let state=&options.state_dir;
+ if retry.is_none() && (progress.pending_save.is_some() || progress.finished()) {
+  return publish_files(state,projects,project_id,&mut progress,gateway.as_mut());
+ }
  ensure!(*preflight_passed,"当前会话尚未完成 Worker 自动准备；配置 Worker 不等于可提交");
  let manager=gateway.as_mut().context("当前没有活动 Worker；先完成 Worker 自动准备")?;
  ensure!(snapshot.gateway.as_ref().is_some_and(|view|view.preflight_passed),"当前 Worker 尚未通过本会话准备门禁；请重新准备 Worker");
- let document=projects.confirmed_document(project_id)?;
+ ensure!(manager.used_slots()?==0,"configured worker has no available slot；请先查询或处理占位任务");
+ if let Some(action)=progress.active.as_deref() {
+  let run=manager.action_run(action)?.context("上一步仍待核实，未重新派工")?;
+  reconcile_direct(projects,&run,!manager.slot_held(&run)?)?;
+  progress=super::direct_work::Progress::load(projects,project_id,&document)?;
+  if progress.pending_save.is_some(){return publish_files(state,projects,project_id,&mut progress,Some(manager));}
+ }
+ ensure!(!progress.finished() && progress.pending_save.is_none() && progress.active.is_none(),"请先核实上一任务，未重新派工");
+ // §6.1: prove the signed envelope can still carry the largest completed-file
+ // block before the first step, instead of failing at step k on dispatch.
+ progress.preflight(projects,project_id,&document)?;
+ let mut latest:Option<Run>=None;
+ for run in manager.runs()?.into_iter().filter(|run| {
+  let w=&run.detail["project_work"];
+  w["project_id"]==project_id && w["document"]["version"]==document.version && w["document"]["sha256"]==document.sha256
+ }) {
+  // `runs()` is newest-first by ledger sequence; on equal second-resolution
+  // timestamps (two attempts in one second) keep the newest dispatch.
+  let key=|run:&Run| run.detail["assigned_at"].as_u64().or_else(||run.detail["created_at"].as_u64()).unwrap_or(0);
+  if latest.as_ref().is_none_or(|best|key(&run)>key(best)){latest=Some(run);}
+ }
+ let latest=latest;
+ // A failed step in the current ledger needs its explicit retry entry. After a
+ // re-provision the old run is not in the new ledger, so resuming from the
+ // checkpoint is the only path and the proven failure is retried directly.
+ if retry.is_none() && progress.failed.is_some() && latest.is_some() {
+  anyhow::bail!("本步已有失败记录；请点击重试本步，不会自动重跑");
+ }
+ let fresh_failure = retry.is_none() && progress.failed.is_some() && latest.is_none();
+ if let Some((run_id,attempt))=&retry {
+  let run=latest.as_ref().context("不是本版当前任务")?;
+  ensure!(run.id==*run_id && run.attempt==*attempt && run.detail["project_work"]["target_task"]==format!("step-{}",progress.completed.len()+1)
+   && run.detail["retry_safe"]==true && run.status=="failed" && !manager.slot_held(run)?,"仅可重试当前版本中有退出证明的失败步骤");
+  let action=run.detail["project_work"]["action_id"].as_str();
+  if let Some(failure)=&progress.failed {
+   ensure!(failure.run_id==*run_id && Some(failure.action_id.as_str())==action,
+    "失败记录与当前步骤不符；刷新项目状态后再重试");
+   ensure!(!(failure.code.as_deref()==Some("model_length")
+     && progress.previous_failure_code.as_deref()==Some("model_length")),
+    "连续两次因 token 上限停止；请缩小任务，不再重试");
+  }
+ } else if let Some(run)=latest {
+  match run.status.as_str() {
+   "failed"=>anyhow::bail!("请点击重试本步，不会自动重跑失败任务"),
+   "abandoned"|"cancelled"=>{
+    ensure!(!manager.slot_held(&run)?,"旧任务名额尚未释放；先查询或放弃");
+    // §6.6: abandoning is only a local decision; the Worker child may still
+    // hold the runner lock. Wait gateway timeout + 30s from the old run's
+    // assigned_at (gateway timeout + 30s; 690s with the P3-L 660s window)
+    // before dispatching a new run.
+    let wait=manager.config().timeout_secs.saturating_add(30);
+    if let Some(assigned)=run.detail["assigned_at"].as_u64() {
+     let elapsed=now().saturating_sub(assigned);
+     ensure!(elapsed>=wait,"等待 Worker 上的旧任务结束（最多 {} 秒）",wait.saturating_sub(elapsed));
+    }
+   },
+   "done"=>ensure!(progress.completed.last().is_some_and(|s|s.run_id==run.id),"请重新准备 Worker 后继续本项目，旧账本不会重复派工"),
+   "unknown"=>anyhow::bail!("任务结果未知；先查询/接管或放弃，不能直接重派"),
+   _=>anyhow::bail!("任务仍在执行；等待终态后再继续"),
+  }
+ }
  (shared.before_work_registration)();
  let _in_flight=InFlightGuard::try_new(shared)?;
- let lease=shared.credentials.lock().map_err(|_|anyhow::anyhow!("session credentials unavailable"))?.take_for_dispatch().context("当前 Worker 凭据不可用；请重新准备 Worker")?;
- ensure!(lease.has_model_token(),"当前 Worker 的模型凭据不可用；请重新准备 Worker");
- let action_id=uuid::Uuid::new_v4().to_string();
- let work=super::project_work::ProjectWork{
-  schema:"project-work/1".into(),project_id:project_id.into(),action_id,
-  stage:super::project_work::ProjectStage::Develop,document:document.clone(),
-  tasks:vec![super::project_work::WorkTask{id:"impl-page".into(),title:"实现已确认设计文档".into(),description:"按已确认设计文档生成项目产物".into(),acceptance:"产物应对应已确认设计文档并通过独立 Store 终态证据".into(),depends_on:vec![],review:"approved".into(),reason:None}],
-  target_task:Some("impl-page".into()),repair_reason:None,repair_round:0,test_spec:None,artifact:None,
- };
- let mut transport=factory.project_transport(manager.config().clone(),lease,shared.stop.clone())?;
- let result=manager.dispatch_project_stream(&Actor::Local("direct-ssh-manager".into()),&work,&mut transport,clock(),emit)?;
- let mut value=serde_json::to_value(&result)?;
- value["project_id"]=json!(project_id);
- value["document_version"]=json!(document.version);
- value["document_sha256"]=json!(document.sha256);
- if result.status=="done" {
-  let run=manager.run(&result.run_id)?;
-  let package=run.detail.get("report").and_then(|report|report.get("artifact")).context("admitted project result missing artifact package")?;
-  let target=options.state_dir.join("artifacts").join(&result.run_id);
-  let written=match super::owner_project::materialize_artifact_package(package,&target) {
-   Ok(written)=>written,
-   Err(error)=>{
-    let _=append_diag(&options.state_dir,"artifact_error",&format!("run_id={} error={}",result.run_id,error.root_cause()));
-    return Err(error.into());
+ let cancel=Arc::new(AtomicBool::new(false));
+ *shared.dispatch_cancel.lock().map_err(|_|anyhow::anyhow!("取消通道不可用"))?=Some((project_id.to_owned(),request_id,Arc::clone(&cancel)));
+ let _registration=DispatchRegistration(shared);
+ let actor=Actor::Local("direct-ssh-manager".into());
+ loop {
+  ensure!(!shared.stop.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire),"队列已停止，已保存此前成果");
+  let lease={
+   let mut credentials=shared.credentials.lock().map_err(|_|anyhow::anyhow!("session credentials unavailable"))?;
+   credentials.clear_if_expired(now());
+   credentials.take_for_dispatch().context("当前 Worker 凭据不可用；请重新准备 Worker 后继续")?
+  };
+  ensure!(lease.has_model_token(),"当前 Worker 的模型凭据不可用；请重新准备 Worker");
+  // §6.3/§6.9: a retry is a new run (new run_id, attempt 1, new action_id).
+  // The Worker's Retry primitive requires the previous attempt to be finished
+  // in its ledger, which a failed execution never is.
+  let work=progress.work(projects,project_id,document.clone())?;
+  let mut transport=factory.project_transport(manager.config().clone(),lease,Arc::clone(&cancel))?;
+  ensure!(!shared.stop.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire),"队列已停止，未派工");
+  progress.begin_step(retry.is_some() || fresh_failure)?;
+  progress.active=Some(work.action_id.clone());
+  projects.save_direct(project_id,progress.clone())?;
+  snapshot.projects=projects.snapshots();
+  publish_snapshot(shared,snapshot);
+  let index=progress.completed.len();
+  emit(LiveOutput::Stage(StageEvent{stage:"step_started".into(),elapsed_ms:0,detail:format!("{}/{} {}",index+1,progress.plan.len(),progress.plan[index].path)}));
+  let outcome=manager.dispatch_project_stream(&actor,&work,&mut transport,now(),emit);
+  let result=match outcome {
+   Ok(result)=>result,
+   Err(e)=>{
+    match manager.action_run(&work.action_id)? {
+     Some(run) if run.status=="failed" && run.detail["retry_safe"]==true => reconcile_direct(projects,&run,true)?,
+     Some(run) if run.status!="queued" => {},
+     _=>{
+      progress.active=None;
+      projects.save_direct(project_id,progress)?;
+     }
+    }
+    return Err(e);
    }
   };
-  manager.annotate_run(&result.run_id,"artifact_dir",json!(target.display().to_string()))?;
-  // The committed write log is what the result page lists for the user; it is
-  // the core's own record of what it materialized, not a client-side scan.
-  manager.annotate_run(&result.run_id,"artifact_files",json!(written))?;
-  value["artifact_dir"]=json!(target.display().to_string());
-  value["artifact_files"]=json!(written);
-  let _=append_diag(&options.state_dir,"artifact_materialized",&format!("run_id={} files={}",result.run_id,written.len()));
+  let stopped=cancel.load(Ordering::Acquire);
+  let mut value=serde_json::to_value(&result)?;
+  let run=if stopped && result.status=="unknown" {
+   let run=manager.user_cancel(&result.run_id,"用户请求取消：Manager 已停止本次传输；远端退出证据未取得",now())?;
+   value["cancel"]=json!(true);value["slot_reserved"]=json!(false);value["status"]=json!(run.status);
+   emit(LiveOutput::Stage(StageEvent{stage:"cancelled".into(),elapsed_ms:0,detail:"已取消传输；未取得远端退出证据".into()}));
+   run
+  } else {manager.run(&result.run_id)?};
+  value["project_id"]=json!(project_id);value["document_version"]=json!(document.version);value["document_sha256"]=json!(document.sha256);
+  let _=append_diag(state,if retry.is_some(){"retry_result"}else{"dispatch_result"},&format!("run_id={} status={} project={project_id}",run.id,run.status));
+  reconcile_direct(projects,&run,!manager.slot_held(&run)?)?;
+  if run.status!="done" {
+   // §6.3-A: one non-human retry for proven, retryable failures. A new run
+   // carries a new action_id; the step's attempt counter bounds the chain.
+   if run.status=="failed" && run.detail["retry_safe"]==true && retry.is_none() {
+    let failed=super::direct_work::Progress::load(projects,project_id,&document)?;
+    if auto_retry_allowed(&failed,&run) {
+     let step=failed.completed.len()+1;
+     let code=failed.failed.as_ref().and_then(|failure|failure.code.as_deref()).unwrap_or("internal");
+     emit(LiveOutput::Stage(StageEvent{stage:"step_retry".into(),elapsed_ms:0,
+      detail:format!("第 {step} 步失败（{code}），自动重试一次")}));
+     progress=failed;
+     continue;
+    }
+   }
+   return Ok(value);
+  }
+  progress=super::direct_work::Progress::load(projects,project_id,&document)?;
+  ensure!(progress.pending_save.as_ref().is_some_and(|s|s.run_id==run.id),"未取得相符的步骤产物");
+  let saved=publish_files(state,projects,project_id,&mut progress,Some(manager))?;
+  value["artifact_dir"]=saved["artifact_dir"].clone();value["artifact_files"]=saved["artifact_files"].clone();
+  value["steps_completed"]=json!(progress.completed.len());value["steps_total"]=json!(progress.plan.len());
+  emit(LiveOutput::Stage(StageEvent{stage:"step_saved".into(),elapsed_ms:0,detail:format!("{}/{}",progress.completed.len(),progress.plan.len())}));
+  if progress.finished() || stopped || shared.stop.load(Ordering::Acquire) || retry.is_some(){return Ok(value);}
+  project_gateway(manager,snapshot,*preflight_passed,true)?;
  }
- let _=append_diag(&options.state_dir,"dispatch_result",&format!("run_id={} status={} project={}",result.run_id,result.status,project_id));
- if let Err(e)=project_gateway(manager,snapshot,*preflight_passed,shared.credentials.lock().map(|credentials| credentials.is_available()).unwrap_or(false)){push_error(snapshot,error("gateway_snapshot_failed",&e.to_string(),"保留账本并检查实际执行证据"));}
- Ok(value)
 }
 
 fn project_gateway(manager:&super::ssh_manager::SshManager,snapshot:&mut AppSnapshot,preflight_passed:bool,credentials_available:bool)->Result<()> { let config=manager.config();let used=manager.used_slots()?;
- snapshot.gateway=Some(GatewayView{worker_id:config.worker_id.clone(),host:config.host.clone(),remote_verified:false,preflight_passed: preflight_passed && credentials_available,credentials_available,used_slots:used,artifact_sha256:config.artifact_sha256.clone()});
+ snapshot.gateway=Some(GatewayView{worker_id:config.worker_id.clone(),host:config.host.clone(),remote_verified:false,preflight_passed,credentials_available,used_slots:used,artifact_sha256:config.artifact_sha256.clone()});
  snapshot.role="direct SSH Manager; config-only, remote not verified".into();
  snapshot.runs=manager.runs()?.into_iter().map(|run|{
-   let terminal=matches!(run.status.as_str(),"done"|"failed"|"cancelled"|"abandoned");
+   let terminal=super::store::is_terminal_status(&run.status);
    let retry_safe=run.detail.get("retry_safe")==Some(&json!(true));
-   let can_query=!terminal&&!matches!(run.status.as_str(),"queued"|"accepted");
-   let can_takeover=matches!(run.status.as_str(),"unknown"|"cancel_pending");
-   let can_abandon=matches!(run.status.as_str(),"unknown"|"cancel_pending")||(matches!(run.status.as_str(),"failed"|"cancelled")&&!retry_safe);
-   RunView{run:redacted_run(run),read_only:true,can_status:false,can_approvals:false,can_decide:false,can_report:false,can_retry:false,can_cancel:false,
+   let can_query=credentials_available&&!terminal&&!matches!(run.status.as_str(),"queued"|"accepted");
+   let can_takeover=can_query && (matches!(run.status.as_str(),"unknown"|"cancel_pending") || run.detail["reattach"]["generation"].as_u64().unwrap_or(0)>0);
+   let can_abandon=matches!(run.status.as_str(),"unknown"|"cancel_pending")||(matches!(run.status.as_str(),"failed"|"cancelled")&&!retry_safe&&manager.slot_held(&run).unwrap_or(false));
+   let can_retry=credentials_available&&matches!(run.status.as_str(),"failed")&&retry_safe&&run.detail.get("project_work").is_some();
+   RunView{run:redacted_run(run),read_only:true,can_status:false,can_approvals:false,can_decide:false,can_report:false,can_retry,can_cancel:false,
      can_query,can_takeover,can_abandon,
      disabled_reason:Some("SSH执行证据来自同一账本；未确认终态保留名额，不自动重跑".into())}
  }).collect();
- snapshot.unfinished=snapshot.runs.iter().filter(|view|!matches!(view.run.status.as_str(),"done"|"failed"|"cancelled")).count().max(used as usize);
+ snapshot.unfinished=snapshot.runs.iter().filter(|view|!super::store::is_terminal_status(&view.run.status)).count().max(used as usize);
  Ok(())
 }

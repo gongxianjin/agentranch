@@ -13,6 +13,9 @@ pub trait Backend: Send {
     /// Non-blocking stop request. The core keeps draining until it publishes
     /// its stopped snapshot; `disconnect` waits for cleanup.
     fn request_stop(&self) {}
+    /// Stop the live project dispatch by project id without waiting for the
+    /// blocked command loop. Default: no live dispatch is reachable.
+    fn request_cancel(&self, _project_id: &str) -> bool { false }
     fn disconnect(&self);
     /// Whether the UI close flow must wait for the backend to publish a stopped
     /// snapshot before the window may close. The in-process engine owns the core
@@ -37,6 +40,10 @@ impl Backend for ServiceHandle {
 
     fn request_stop(&self) {
         ServiceHandle::stop(self);
+    }
+
+    fn request_cancel(&self, project_id: &str) -> bool {
+        ServiceHandle::request_cancel(self, project_id)
     }
 
     fn disconnect(&self) {

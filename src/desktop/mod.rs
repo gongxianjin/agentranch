@@ -11,6 +11,7 @@ pub mod worker_settings;
 pub mod settings_wizard;
 mod worker_submit;
 pub mod theme;
+pub mod components;
 use worker_submit::WorkerSubmitGate;
 #[cfg(test)]
 #[path = "../../tests/support/settings_vault.rs"]
@@ -319,17 +320,7 @@ impl Workbench {
     fn from_backend(mut service: Box<dyn Backend>, ctx: &egui::Context, state_dir: String) -> Self {
         let template = if service.snapshot().mode == Mode::Local { "sum-native-v1" } else { "sum-v1" }.into();
         let wait_for_stop_on_close = service.waits_for_stop_on_close();
-        let mut visuals = egui::Visuals::light();
-        visuals.override_text_color = Some(egui::Color32::from_rgb(34, 50, 71));
-        visuals.panel_fill = egui::Color32::from_rgb(245, 247, 250);
-        ctx.set_theme(egui::ThemePreference::Light);
-        ctx.set_visuals_of(egui::Theme::Light, visuals);
-        let mut style = (*ctx.style_of(egui::Theme::Light)).clone();
-        style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(16.));
-        style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(16.));
-        style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(22.));
-        style.spacing.item_spacing = egui::vec2(10., 8.);
-        ctx.set_style_of(egui::Theme::Light, style);
+        theme::apply(ctx);
         #[cfg(not(test))]
         let settings_store = worker_settings::SettingsStore::new(std::path::Path::new(&state_dir));
         #[cfg(test)]
@@ -485,8 +476,30 @@ impl Workbench {
         for event in live { self.projects.apply_live(event); }
         for result in results {
             self.projects.finish_live(result.request_id, &result.result);
+            // An accepted abandon is the ledger's word that the slot is free. It
+            // also reopens that project's session-local submit barrier, which
+            // only the `unknown` receipt of the same run had closed.
+            let abandoned_project = match &result.result {
+                Ok(value) if value["status"] == "abandoned" => value["detail"]["project_work"]["project_id"].as_str().map(str::to_owned),
+                _ => None,
+            };
+            if let Some(project_id) = &abandoned_project { self.projects.release_live(project_id); }
             let action = self.pending.complete(result.request_id).unwrap_or_else(|| "未关联请求".into());
             self.record_result(result.request_id, action, result.result);
+            // That receipt is a run and selects its run id, which is no
+            // project: the page would fall back to the first project right when
+            // the user is told to re-prepare and submit this one again.
+            if let Some(project_id) = abandoned_project { self.projects.selected = Some(project_id); }
+        }
+    }
+    /// Stop the live project dispatch without waiting for the blocked command
+    /// loop. The backend flips the transport cancel flag directly.
+    fn apply_project_cancel_request(&mut self) {
+        let Some(project_id) = self.projects.take_cancel_request() else { return; };
+        if self.service.request_cancel(&project_id) {
+            self.notice = Some("已请求取消当前运行：停止 Manager 侧传输并释放名额；未取得远端退出证据时不标记成功。".into());
+        } else {
+            self.notice = Some("当前没有正在执行的运行可取消；请以最新状态为准。".into());
         }
     }
 
@@ -555,7 +568,13 @@ impl Workbench {
 
     pub fn send(&mut self, key: String, command: UiCommand) {
         if self.closing || self.pending.contains(&key) { return; }
-        let project_id = match &command {UiCommand::ProjectWorkSubmit {project_id} => Some(project_id.clone()), _ => None};
+        let project_id = match &command {
+            UiCommand::ProjectWorkSubmit { project_id } => Some(project_id.clone()),
+            // A retry belongs to the currently selected project's work run; its
+            // live stage stream is a new request id and needs a fresh activity.
+            UiCommand::Retry { .. } => self.projects.selected.clone(),
+            _ => None,
+        };
         match self.service.try_submit(command) {
             Ok(id) => {
                 if let Some(project_id) = project_id {self.projects.begin_live(id, project_id);}
@@ -649,28 +668,37 @@ impl Workbench {
             }
             return;
         }
-        egui::Panel::top("mode-toolbar").show(ui, |ui| {
-            ui.heading(RichText::new("agentranch 工作台").color(theme::BRAND));
-            ui.strong(RichText::new(if !self.diagnostics { "项目工作流 · 新建项目 → 确认设计 → 提交 → 查看结果" } else if snapshot.mode == Mode::Local { "本地体验 · 无真实 AO/Reason/模型" } else { "真实模式 · 直接 SSH Worker；配置不等于远端已验证" }).color(theme::BRAND));
-            ui.horizontal_wrapped(|ui| {
-                ui.label(format!("服务：{}", if self.diagnostics { readiness(&snapshot.readiness) } else if snapshot.running { "后台运行；执行依赖见项目阻塞" } else { "后台已停止" }));
-                ui.label(format!("等待回执：{}", self.pending_count()));
-                if ui.button("项目工作流").clicked() { self.diagnostics = false; self.project_diagnostics = false; }
-                if ui.button(if self.skills.open { "收起技能" } else { "技能" }).clicked() {
-                    self.skills.open = !self.skills.open;
-                    if self.skills.open {
-                        self.skills.set_projects(&snapshot.projects);
-                        self.send("skills:list".into(), UiCommand::SkillsList);
+        egui::Panel::top("mode-toolbar").frame(egui::Frame::new().fill(theme::CARD_BG).stroke(egui::Stroke::new(1., theme::CARD_STROKE)).inner_margin(egui::Margin::symmetric(18, 12))).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                egui::Frame::new().fill(theme::BRAND).corner_radius(egui::CornerRadius::same(8)).inner_margin(egui::Margin::symmetric(9, 5)).show(ui, |ui| {
+                    ui.label(RichText::new("A").color(egui::Color32::WHITE).size(18.).strong());
+                });
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("agentranch 工作台").color(theme::TEXT).size(18.).strong());
+                    ui.label(RichText::new(if !self.diagnostics { "项目工作流 · 新建 → 确认 → 提交 → 结果" } else { "本地诊断 · 工程细节" }).color(theme::MUTED).size(12.));
+                });
+                ui.add_space(10.);
+                theme::pill(ui, if snapshot.mode == Mode::Local { "本地体验" } else { "真实模式" }, if snapshot.mode == Mode::Local { theme::WARN } else { theme::OK_GREEN });
+                theme::pill(ui, &format!("服务：{}", if self.diagnostics { readiness(&snapshot.readiness) } else if snapshot.running { "后台运行" } else { "已停止" }), if snapshot.running { theme::OK_GREEN } else { theme::MUTED });
+                theme::pill(ui, &format!("等待回执：{}", self.pending_count()), if self.pending_count() > 0 { theme::WARN } else { theme::MUTED });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("关闭工作台").clicked() {
+                        if snapshot.unfinished > 0 || self.pending_count() > 0 { self.request_close_confirmation(snapshot.unfinished); }
+                        else { self.begin_close(exit_status::CloseReason::Normal, snapshot.unfinished); }
                     }
-                }
-                if ui.button("高级 · 本地诊断").clicked() { self.diagnostics = true; self.project_diagnostics = false; }
-                if self.diagnostics && snapshot.mode == Mode::Local {
-                    self.button(ui, "启动本地体验", matches!(snapshot.readiness, Readiness::NotStarted | Readiness::NotReady), "start".into(), UiCommand::StartLocal);
-                }
-                if ui.button("关闭工作台").clicked() {
-                    if snapshot.unfinished > 0 || self.pending_count() > 0 { self.request_close_confirmation(snapshot.unfinished); }
-                    else { self.begin_close(exit_status::CloseReason::Normal, snapshot.unfinished); }
-                }
+                    if ui.button("高级 · 本地诊断").clicked() { self.diagnostics = true; self.project_diagnostics = false; }
+                    if ui.button(if self.skills.open { "收起技能" } else { "技能" }).clicked() {
+                        self.skills.open = !self.skills.open;
+                        if self.skills.open {
+                            self.skills.set_projects(&snapshot.projects);
+                            self.send("skills:list".into(), UiCommand::SkillsList);
+                        }
+                    }
+                    if ui.button("项目工作流").clicked() { self.diagnostics = false; self.project_diagnostics = false; }
+                    if self.diagnostics && snapshot.mode == Mode::Local {
+                        self.button(ui, "启动本地体验", matches!(snapshot.readiness, Readiness::NotStarted | Readiness::NotReady), "start".into(), UiCommand::StartLocal);
+                    }
+                });
             });
             if !self.diagnostics && snapshot.mode == Mode::Local { ui.small("本地体验仅用于可选诊断；项目真实执行不会回退到模拟 AO / Reason / 模型。"); }
             if self.diagnostics { ui.small(format!("状态目录：{}", self.state_dir)); }
@@ -720,6 +748,7 @@ impl Workbench {
                 for (key, command) in skill_commands { self.send(key, command); }
             }
             for (key, command) in self.projects.show(ui, &snapshot, &self.pending, &receipts, self.diagnostics) { self.send(key, command); }
+            self.apply_project_cancel_request();
         } else if self.project_diagnostics {
             egui::Panel::top("advanced-kind").show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -729,6 +758,7 @@ impl Workbench {
             });
             let receipts: Vec<_> = self.receipts.iter().map(|r| (format!("#{} {} · {}", r.id, r.action, if r.failed { "失败" } else { "核心已返回" }), r.diagnostic_detail.clone())).collect();
             for (key, command) in self.projects.show(ui, &snapshot, &self.pending, &receipts, true) { self.send(key, command); }
+            self.apply_project_cancel_request();
         } else {
             egui::Panel::top("advanced-kind").show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -897,7 +927,7 @@ impl Workbench {
             if let Some(notice) = &self.settings_notice { ui.label(notice); }
             if let Some(error) = &self.onboarding_input_error { ui.colored_label(theme::WARN, error); }
             if let Some((code, next)) = &self.onboarding_failure { ui.label(format!("准备失败：{code}；下一步：{next}")); }
-            if snapshot.gateway.as_ref().is_some_and(|gateway| gateway.credentials_available) { ui.small("已连接的 Worker 不会被替换；如需更换，请关闭并重新打开工作台。"); }
+            if snapshot.gateway.as_ref().is_some_and(|gateway| gateway.credentials_available) { ui.small("重新准备会替换当前连接并创建新的隔离输出；若仍有任务占用名额，需先在项目页取消或放弃，无需重启工作台。"); }
             if snapshot.gateway.as_ref().is_some_and(|gateway| !gateway.credentials_available) { ui.small("会话已超时；本次重新准备会创建新的隔离输出，不会删除旧远端残留。"); }
             ui.small("支持 Ctrl+C/Ctrl+V：可从记事本复制内容后粘贴到任意输入框。");
             ui.small("当前版本只连接并执行列表中的第一台 Worker；其余角色仅保存配置，尚不参与调度。");

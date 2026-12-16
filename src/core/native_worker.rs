@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{io::{BufRead, Read, Write}, path::{Path, PathBuf}};
 use sha2::{Digest, Sha256};
-use super::protocol::Envelope;
+use super::protocol::{Envelope, ENVELOPE_TTL_SECS};
 #[cfg(target_os = "linux")]
 use super::runner::Runner;
 
@@ -68,7 +68,7 @@ impl NativeWorkerConfig {
         ensure!(self.schema == "native-worker-config/1", "unsupported worker config schema");
         ensure!(crate::config::valid_id(&self.deployment) && crate::config::valid_id(&self.worker_id), "invalid worker identity");
         ensure!(self.artifact_sha256.len() == 64 && self.artifact_sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "invalid worker artifact SHA256");
-        ensure!((1..=300).contains(&self.timeout_secs), "worker timeout must be 1..300 seconds");
+        ensure!((1..=crate::core::protocol::WORKER_TIMEOUT_SECS).contains(&self.timeout_secs), "worker timeout must be 1..630 seconds");
         ensure!(!self.key_file.as_os_str().is_empty() && self.cgroup_root.is_absolute(), "explicit key file and absolute cgroup root required");
         Ok(())
     }
@@ -205,6 +205,20 @@ mod token_tests {
     }
 
     #[test]
+    fn pending_frames_are_filtered_by_run_identity() {
+        let frame = serde_json::to_vec(&serde_json::json!({
+            "schema":"ao-reason-native/1","message_id":"m","deployment":"d","from":"worker","to":"A",
+            "run_id":"run-a","attempt":1,"epoch":"epoch-a","kind":"status","sent_at":1,"expires_at":2,
+            "payload":{},"mac":""
+        })).unwrap();
+        assert!(super::pending_frame_matches(&frame, "run-a", 1, "epoch-a"));
+        assert!(!super::pending_frame_matches(&frame, "run-b", 1, "epoch-a"));
+        assert!(!super::pending_frame_matches(&frame, "run-a", 2, "epoch-a"));
+        assert!(!super::pending_frame_matches(&frame, "run-a", 1, "epoch-b"));
+        assert!(!super::pending_frame_matches(b"not-json", "run-a", 1, "epoch-a"));
+    }
+
+    #[test]
     fn model_token_round_trips_after_start_frame() {
         let token = b"sk-secret-69-chars".to_vec();
         let mut input = frame(&token);
@@ -231,12 +245,17 @@ mod token_tests {
 }
 
 #[cfg(target_os = "linux")]
-fn output_pending(runner: &mut Runner) -> Result<()> {
+fn output_pending(runner: &mut Runner, run_id: &str, attempt: u32, epoch: &str) -> Result<()> {
     for (id, frame) in runner.pending_outbox_raw(100)? {
         // Raised with ARTIFACT_TOTAL_BUDGET (run bc1cf37d): the terminal
         // project report envelope carries the artifact package as content_hex
         // (report bound 73728 + bundle + evidence ≈ up to ~192KiB line).
         ensure!(frame.len() <= 196608, "worker output frame exceeds 192KiB");
+        // P1 §6.6: an earlier run's terminal frame can survive here when the
+        // Manager disconnected first. Keep it queued; never mix it into the
+        // next run's stream (the Manager rejects the whole exchange on an
+        // identity mismatch and would mark the new run unknown).
+        if !pending_frame_matches(&frame, run_id, attempt, epoch) { continue; }
         let mut out = std::io::stdout().lock();
         out.write_all(&frame)?;
         out.write_all(b"\n")?;
@@ -244,6 +263,12 @@ fn output_pending(runner: &mut Runner) -> Result<()> {
         runner.acknowledge_outbox(&id)?;
     }
     Ok(())
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn pending_frame_matches(frame: &[u8], run_id: &str, attempt: u32, epoch: &str) -> bool {
+    serde_json::from_slice::<Envelope>(frame)
+        .is_ok_and(|envelope| envelope.run_id == run_id && envelope.attempt == attempt && envelope.epoch == epoch)
 }
 
 #[cfg(target_os = "linux")]
@@ -302,7 +327,7 @@ fn run_linux(config_path: &Path, cfg: NativeWorkerConfig) -> Result<()> {
     let mut runner = Runner::open(&state.join("runner.sqlite"), &cfg.deployment, node)?;
     runner.accept(&m, now)?;
     let Some(identity) = runner.claim_native(&m, now)? else {
-        output_pending(&mut runner)?;
+        output_pending(&mut runner, &m.run_id, m.attempt, &m.epoch)?;
         anyhow::bail!("duplicate start retained; no second child was launched");
     };
     let plan = OwnerLaunchPlan { execution:identity.clone(), node_id:cfg.worker_id,
@@ -338,14 +363,14 @@ fn run_linux(config_path: &Path, cfg: NativeWorkerConfig) -> Result<()> {
         let facts = port.launch(&plan)?;
         let binding = complete_binding(&plan, &owner, &facts)?;
         runner.native_launch(&binding, clock())?;
-        output_pending(&mut runner)?;
+        output_pending(&mut runner, &identity.run_id, identity.attempt, &identity.epoch)?;
         let production = finish_owner_evidence(&mut port, &plan, &owner, &facts)?;
         runner.native_terminal_for(&production, files_workspace.as_deref(), clock())?;
-        output_pending(&mut runner)
+        output_pending(&mut runner, &identity.run_id, identity.attempt, &identity.epoch)
     })();
     if let Err(error) = outcome {
         runner.native_unknown(&identity, &format!("native owner UNKNOWN: {error:#}"), clock())?;
-        output_pending(&mut runner)?;
+        output_pending(&mut runner, &identity.run_id, identity.attempt, &identity.epoch)?;
         return Err(error);
     }
     Ok(())
@@ -356,7 +381,7 @@ fn run_linux(config_path: &Path, cfg: NativeWorkerConfig) -> Result<()> {
 /// which would write), verify the identity pin, and read the requested facts.
 /// A missing ledger is `absent`; any open/read failure is `unreadable` and never
 /// returns a partial ledger. The reply is signed with the node key and carries
-/// `expires_at = now+300`, exactly like a worker-written frame.
+/// `expires_at = now + ENVELOPE_TTL_SECS`, exactly like a worker-written frame.
 #[cfg(target_os = "linux")]
 fn answer_read_only_query(m:&Envelope, state:&std::path::Path, cfg:&NativeWorkerConfig, key_hex:&str, now:u64) -> Result<Envelope> {
     use rusqlite::OptionalExtension;
@@ -368,7 +393,7 @@ fn answer_read_only_query(m:&Envelope, state:&std::path::Path, cfg:&NativeWorker
         schema: crate::core::protocol::PROTOCOL.into(), message_id: uuid::Uuid::new_v4().to_string(),
         deployment: cfg.deployment.clone(), from: cfg.worker_id.clone(), to: "A".into(),
         run_id: m.run_id.clone(), attempt: m.attempt, epoch: m.epoch.clone(),
-        kind: String::new(), sent_at: now, expires_at: now.saturating_add(300),
+        kind: String::new(), sent_at: now, expires_at: now.saturating_add(ENVELOPE_TTL_SECS),
         payload: serde_json::Value::Null, mac: String::new(),
     };
     if m.kind == "fetch" {

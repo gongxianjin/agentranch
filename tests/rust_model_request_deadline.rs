@@ -3,7 +3,7 @@
 //! bound (it recomputes `Instant::now() + duration` on every read), so a
 //! server that keeps dribbling bytes can hold a call open indefinitely.
 //! These tests pin the total-budget behavior over real loopback TCP.
-use agentranch::core::model_request::{DeadlineStream, send_chat_request};
+use agentranch::core::model_request::{DeadlineStream, send_chat_request, send_chat_request_with_first_byte};
 use agentranch::core::model_stream::read_chat_stream;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -118,9 +118,27 @@ fn drip_fed_stream_over_the_total_budget_fails_instead_of_completing_slowly() {
         BUDGET,
     )
     .unwrap();
-    let _failure = read_chat_stream(stream, &mut |_| {}).err().expect("over-budget stream must fail");
+    let failure = read_chat_stream(stream, &mut |_| {}).err().expect("over-budget stream must fail");
     let elapsed = started.elapsed();
     server.join().unwrap();
+    // The model was still writing when the budget ran out. The reason must say
+    // so: on 2026-12-14 four real runs ended `unknown` with only `operation
+    // timed out`, which cannot be told from a model that never wrote a byte.
+    let text = format!("{failure:#}");
+    assert!(text.contains("（stream progress: "), "an over-budget stream must report its progress: {text}");
+    let number = |key: &str| text.split_once(&format!("{key}=")).and_then(|(_, rest)| rest.split_whitespace().next()).unwrap_or_default().parse::<u64>().unwrap_or(u64::MAX);
+    assert!(number("deltas") >= 1, "a drip-fed stream had delivered content: {text}");
+    assert!(number("content_bytes") > 0, "{text}");
+    assert_eq!(text.split("stop_seen=").nth(1), Some("false）"), "{text}");
+    assert!(number("idle_ms") < 290, "bytes were still arriving at the deadline: {text}");
+    // The manager reads that same note back: through the real transport, not a
+    // hand-typed string, the run classifies as "still writing when time ran out".
+    use agentranch::core::service::{StreamFailure, classify_stream_failure};
+    assert_eq!(
+        classify_stream_failure(&format!("native owner failed: code=model_stream detail={text}")),
+        Some(StreamFailure::OverBudget),
+        "{text}"
+    );
     assert!(
         elapsed < Duration::from_millis(700),
         "a drip-fed stream past its total budget must fail promptly, took {elapsed:?}"
@@ -131,7 +149,8 @@ fn drip_fed_stream_over_the_total_budget_fails_instead_of_completing_slowly() {
 }
 
 /// Headers arrive, then the server goes silent for a full second while holding
-/// the socket open. The budget, not reqwest's 30 s blocking default, must end it.
+/// the socket open. The first-byte gate (bounded by the total budget) must end
+/// it instead of reqwest's 30 s blocking default.
 #[test]
 fn stream_that_goes_silent_after_headers_fails_within_the_budget() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -142,20 +161,57 @@ fn stream_that_goes_silent_after_headers_fails_within_the_budget() {
         std::thread::sleep(Duration::from_millis(1000));
     });
     let started = Instant::now();
-    let stream = send_chat_request(
+    let failure = match send_chat_request_with_first_byte(
         &client(),
         &format!("http://{address}/v1/chat/completions"),
         "synthetic-token",
         &body(),
+        Duration::from_secs(5),
         BUDGET,
-    )
-    .unwrap();
-    assert!(read_chat_stream(stream, &mut |_| {}).is_err());
+    ) {
+        Ok(stream) => read_chat_stream(stream, &mut |_| {}).err().map(|error| format!("{error:#}")),
+        Err(error) => Some(format!("{error:#}")),
+    };
     let elapsed = started.elapsed();
     server.join().unwrap();
+    assert!(failure.is_some(), "a silent stream must fail within the budget");
+    assert!(failure.unwrap().contains("first byte"), "silence must be reported by the first-byte gate");
     assert!(
         elapsed < Duration::from_millis(700),
         "a silent stream must fail within the budget, took {elapsed:?}"
+    );
+}
+
+/// No headers and no body: the gateway-side L7/ACL case. The failure must
+/// name the first-byte bound and point at the Worker→gateway ACL instead of
+/// waiting for the 240 s total budget.
+#[test]
+fn no_response_byte_fails_with_a_gateway_acl_hint() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let server = serve_once(listener, Arc::clone(&requests), |_stream| {
+        std::thread::sleep(Duration::from_millis(1000));
+    });
+    let started = Instant::now();
+    let failure = send_chat_request_with_first_byte(
+        &client(),
+        &format!("http://{address}/v1/chat/completions"),
+        "synthetic-token",
+        &body(),
+        Duration::from_secs(5),
+        BUDGET,
+    )
+    .err()
+    .expect("a response with no first byte must fail");
+    let elapsed = started.elapsed();
+    server.join().unwrap();
+    let text = format!("{failure:#}");
+    assert!(text.contains("first byte"), "failure must name the first-byte gate: {text}");
+    assert!(text.contains("ACL"), "failure must point at the gateway ACL: {text}");
+    assert!(
+        elapsed < Duration::from_millis(700),
+        "first-byte gate must not wait for the total budget, took {elapsed:?}"
     );
 }
 
@@ -216,8 +272,13 @@ fn closing_after_content_without_done_is_rejected() {
     .unwrap();
     let failure = read_chat_stream(stream, &mut |_| {}).err().expect("over-budget stream must fail");
     server.join().unwrap();
-    assert!(
-        format!("{failure:#}").contains("DONE"),
-        "a stream closed before DONE must be rejected, got: {failure:#}"
+    let text = format!("{failure:#}");
+    assert!(text.contains("DONE"), "a stream closed before DONE must be rejected, got: {text}");
+    // No stop frame was seen, so this is a cut-short answer, not a finished one.
+    use agentranch::core::service::{StreamFailure, classify_stream_failure};
+    assert_eq!(
+        classify_stream_failure(&format!("native owner failed: code=model_stream detail={text}")),
+        Some(StreamFailure::Malformed),
+        "{text}"
     );
 }

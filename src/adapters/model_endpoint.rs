@@ -29,13 +29,11 @@ pub struct ModelEndpoint {
 
 impl ModelEndpoint {
     pub const MIN_TIMEOUT_SECS: u64 = 30;
-    /// Upper bound for the total model-call timeout. Raised 120 -> 240 for
-    /// linux221 run c0277b6f: a real generation observed at ~117 s left 3 s
-    /// of headroom and the next run exceeded the cap ("operation timed
-    /// out"). 240 s stays inside the 270 s gateway exchange window
-    /// (240 s + ~10 s owner overhead < 270 s), so a slow call still yields
-    /// a terminal verdict rather than a transport-unknown run.
-    pub const MAX_TIMEOUT_SECS: u64 = 240;
+    /// Upper bound for the total model-call timeout. P3-L: raised 240 -> 600
+    /// after G1 showed a single-file step (js/app.js) still writing at 462.9 s
+    /// and hitting the former 32k token ceiling. 600 s stays inside the 630 s
+    /// worker window and 660 s gateway exchange window.
+    pub const MAX_TIMEOUT_SECS: u64 = 600;
 
     pub fn load(path: &std::path::Path) -> Result<Self> {
         use std::io::Read;
@@ -60,7 +58,7 @@ impl ModelEndpoint {
         ensure!(!self.model.is_empty() && self.model.len() <= 128, "invalid model name");
         ensure!(
             (Self::MIN_TIMEOUT_SECS..=Self::MAX_TIMEOUT_SECS).contains(&self.timeout_secs),
-            "model endpoint timeout must be 30..240 seconds"
+            "model endpoint timeout must be {}..{} seconds", Self::MIN_TIMEOUT_SECS, Self::MAX_TIMEOUT_SECS
         );
         ensure!(
             self.certificate_pem.starts_with("-----BEGIN CERTIFICATE-----")

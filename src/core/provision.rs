@@ -12,10 +12,27 @@ const MAX_PRIVATE_KEY: usize = 64 * 1024;
 const MAX_RESULT: usize = MAX_METADATA + MAX_PRIVATE_KEY + 64;
 const MAX_STDERR: usize = 16 * 1024;
 // The Helper envelope must cover the bounded SSH/upload/preflight stage
-// window. Each stage keeps its own timeout and still propagates failures; this
-// outer budget only prevents the Manager from killing a valid slow attempt
-// before those stages can report their result.
-const HELPER_TIMEOUT: Duration = Duration::from_secs(120);
+// window. P0 §6.5: connect 30s + upload 437s (13.1MB at 30KB/s) + verify 30s +
+// preflight 60s ≈ 560s. A shorter operator override is allowed but never below
+// the documented 300s floor; the cap only stops an unbounded override.
+const DEFAULT_HELPER_TIMEOUT_SECS: u64 = 560;
+// The outer budget must cover the sum of the stage budgets, otherwise the
+// per-stage deadlines can never fire; the documented 300s is only the absolute
+// floor for older notes, while the current stage sum is ≈557s.
+const MIN_HELPER_TIMEOUT_SECS: u64 = 560;
+const MAX_HELPER_TIMEOUT_SECS: u64 = 1800;
+
+pub fn helper_timeout_from(value: Option<&str>) -> Duration {
+    let seconds = value
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|seconds| (MIN_HELPER_TIMEOUT_SECS..=MAX_HELPER_TIMEOUT_SECS).contains(seconds))
+        .unwrap_or(DEFAULT_HELPER_TIMEOUT_SECS);
+    Duration::from_secs(seconds)
+}
+
+pub fn helper_timeout() -> Duration {
+    helper_timeout_from(std::env::var("AGENTRANCH_PROVISION_HELPER_TIMEOUT_SECS").ok().as_deref())
+}
 
 /// Owned secret storage, deliberately opaque to Debug and cleared on all exits.
 pub struct SecretBytes(Vec<u8>);
@@ -41,18 +58,34 @@ impl ProvisionResult {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProvisioningContext { output_dir: PathBuf, attempt_id: String }
+pub struct ProvisioningContext { output_dir: PathBuf, attempt_id: String, resume_roots: Vec<String>, cleanup_roots: Vec<String> }
 impl ProvisioningContext {
     pub fn new(output_dir: PathBuf) -> Result<Self> {
+        Self::from_output(output_dir, Vec::new(), Vec::new())
+    }
+    fn from_output(output_dir: PathBuf, resume_roots: Vec<String>, cleanup_roots: Vec<String>) -> Result<Self> {
         ensure!(output_dir.is_absolute(), "provisioning output directory must be absolute");
         ensure!(output_dir.components().all(|component| {
             !matches!(component, Component::CurDir | Component::ParentDir)
         }), "provisioning output directory must not contain traversal components");
         ensure!(!output_dir.exists(), "provisioning output directory already exists");
         ensure_no_reparse_ancestors(&output_dir)?;
+        for root in resume_roots.iter().chain(cleanup_roots.iter()) {
+            ensure!(valid_remote_root(root), "provisioning reuse root is invalid");
+        }
         let attempt_id = attempt_id_for_output(&output_dir);
-        Ok(Self { output_dir, attempt_id })
+        Ok(Self { output_dir, attempt_id, resume_roots, cleanup_roots })
     }
+    pub fn with_reuse(mut self, resume_roots: Vec<String>, cleanup_roots: Vec<String>) -> Result<Self> {
+        for root in resume_roots.iter().chain(cleanup_roots.iter()) {
+            ensure!(valid_remote_root(root), "provisioning reuse root is invalid");
+        }
+        self.resume_roots = resume_roots;
+        self.cleanup_roots = cleanup_roots;
+        Ok(self)
+    }
+    pub fn resume_roots(&self) -> &[String] { &self.resume_roots }
+    pub fn cleanup_roots(&self) -> &[String] { &self.cleanup_roots }
 
     pub fn from_state_dir(state_dir: &Path) -> Result<Self> {
         let state = if state_dir.is_absolute() {
@@ -84,6 +117,18 @@ fn attempt_id_for_output(output: &Path) -> String {
         .unwrap_or_else(|| format!("attempt-{}", uuid::Uuid::new_v4().simple()))
 }
 
+fn valid_remote_root(value: &str) -> bool {
+    let mut parts = value.split('/');
+    matches!(parts.next(), Some(""))
+        && matches!(parts.next(), Some("home"))
+        && matches!(parts.next(), Some(user) if !user.is_empty() && user != "." && user != ".."
+            && user.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')))
+        && matches!(parts.next(), Some(runtime) if runtime.starts_with("cross-runtime-")
+            && runtime.len() > "cross-runtime-".len()
+            && runtime.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'))
+        && parts.next().is_none()
+}
+
 pub(crate) fn ensure_no_reparse_ancestors(path: &Path) -> Result<()> {
     let mut current = Some(path);
     while let Some(candidate) = current {
@@ -108,18 +153,36 @@ pub(crate) fn ensure_no_reparse_ancestors(path: &Path) -> Result<()> {
 }
 
 #[derive(Debug)]
-pub struct ProvisionFailure { kind: &'static str, diagnostic: Option<String> }
+pub struct ProvisionFailure { kind: &'static str, diagnostic: Option<String>, progress: Option<ProgressSummary> }
 impl ProvisionFailure {
-    pub fn new(kind: &'static str) -> Self { Self { kind, diagnostic: None } }
+    pub fn new(kind: &'static str) -> Self { Self { kind, diagnostic: None, progress: None } }
     pub fn from_stderr(kind: &'static str, stderr: &[u8], secrets: &[&[u8]]) -> Self {
-        Self { kind, diagnostic: safe_diagnostic(stderr, secrets) }
+        Self { kind, diagnostic: safe_diagnostic(stderr, secrets), progress: None }
     }
+    pub fn with_progress(mut self, progress: Option<ProgressSummary>) -> Self { self.progress = progress; self }
     pub fn diagnostic(&self) -> Option<&str> { self.diagnostic.as_deref() }
+    pub fn progress(&self) -> Option<&ProgressSummary> { self.progress.as_ref() }
+    pub fn kind(&self) -> &'static str { self.kind }
     pub fn service_error(&self) -> ServiceError {
-        let detail = self.diagnostic.as_deref().unwrap_or("无可安全展示的 Helper 诊断");
+        let detail = match (&self.diagnostic, &self.progress) {
+            (Some(text), _) => text.clone(),
+            (None, Some(progress)) => progress_detail(progress),
+            (None, None) => "无可安全展示的 Helper 诊断".into(),
+        };
         ServiceError { code: "provision_error".into(), message: format!("Worker 自动准备受阻（{}）：{}；未更改 Gateway 或释放任务名额", self.kind, detail),
             next_step: "检查六项输入、同版内置 Helper/运行时与 Windows 本地资源；保留账本后重试，勿重派 UNKNOWN 任务".into() }
     }
+}
+pub fn progress_detail(progress: &ProgressSummary) -> String {
+    let mut text = format!("最后阶段：{}", progress.stage);
+    if let Some(file) = &progress.file { text.push_str(&format!("，文件 {file}")); }
+    if let (Some(bytes), Some(total)) = (progress.bytes, progress.total) {
+        text.push_str(&format!("，已传 {bytes}/{total} 字节"));
+    } else if let Some(bytes) = progress.bytes {
+        text.push_str(&format!("，已传 {bytes} 字节"));
+    }
+    if let Some(elapsed) = progress.elapsed_ms { text.push_str(&format!("，已耗时 {} ms", elapsed)); }
+    text
 }
 fn safe_diagnostic(stderr: &[u8], secrets: &[&[u8]]) -> Option<String> {
     let mut text = String::from_utf8_lossy(&stderr[..stderr.len().min(MAX_STDERR)]).into_owned();
@@ -132,6 +195,56 @@ fn safe_diagnostic(stderr: &[u8], secrets: &[&[u8]]) -> Option<String> {
     }
     let text: String = text.chars().filter(|c|!c.is_control() || *c == '\n' || *c == '\t').take(1024).collect();
     (!text.trim().is_empty()).then_some(text)
+}
+
+/// Last valid line of `<output_dir>/progress.jsonl`. The Helper may be
+/// SIGKILLed, so the Manager reads this after the process exits; it never
+/// trusts the file for authorization, only for diagnosis.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProgressSummary {
+    pub stage: String,
+    pub file: Option<String>,
+    pub bytes: Option<u64>,
+    pub total: Option<u64>,
+    pub elapsed_ms: Option<u64>,
+    pub remote_root: Option<String>,
+}
+
+const PROGRESS_SCHEMA: &str = "ao-provision-progress/1";
+const PROGRESS_STAGES: &[&str] = &["connect", "root", "upload", "verify", "preflight", "cleanup"];
+const PROGRESS_FILES: &[&str] = &["aw-cli", "libsqlite3.so.0", "worker.json", "model-endpoint.json", "protocol.key"];
+const PROGRESS_MAX_TAIL: u64 = 256 * 1024;
+
+pub fn read_progress(output_dir: &Path) -> Option<ProgressSummary> {
+    let path = output_dir.join("progress.jsonl");
+    let mut file = std::fs::File::open(&path).ok()?;
+    let length = file.metadata().ok()?.len();
+    if length > PROGRESS_MAX_TAIL {
+        use std::io::Seek;
+        file.seek(std::io::SeekFrom::End(-(PROGRESS_MAX_TAIL as i64))).ok()?;
+    }
+    let mut raw = Vec::new();
+    file.take(PROGRESS_MAX_TAIL).read_to_end(&mut raw).ok()?;
+    let text = String::from_utf8_lossy(&raw);
+    let mut last = None;
+    for line in text.lines() {
+        let Ok(value) = serde_json::from_str::<Value>(line.trim()) else { continue };
+        if value["schema"] != PROGRESS_SCHEMA { continue; }
+        let Some(stage) = value["stage"].as_str().filter(|stage| PROGRESS_STAGES.contains(stage)) else { continue };
+        let file = value["file"].as_str().map(str::to_owned);
+        if file.as_deref().is_some_and(|name| !PROGRESS_FILES.contains(&name)) { continue; }
+        let bytes = value["bytes"].as_u64();
+        let total = value["total"].as_u64();
+        let elapsed_ms = value["elapsed_ms"].as_u64().filter(|value| *value <= 24 * 60 * 60 * 1000);
+        let remote_root = value["remote_root"].as_str().map(str::to_owned);
+        if let (Some(bytes), Some(total)) = (bytes, total) {
+            if bytes > total { continue; }
+        }
+        last = Some(ProgressSummary {
+            stage: stage.to_owned(), file, bytes, total, elapsed_ms, remote_root,
+        });
+    }
+    last
 }
 pub trait Provisioner: Send {
     fn provision(&self, request: &ProvisionRequest) -> std::result::Result<ProvisionResult, ProvisionFailure>;
@@ -204,13 +317,14 @@ impl ProvisionBridge {
             None => encode_request_frame(request),
         }.map_err(|_| ProvisionFailure::new("input_invalid"))?;
         let mut command = self.command().map_err(|_| ProvisionFailure::new("helper_unavailable"))?;
-        let output = exchange_process(&mut command, &frame, HELPER_TIMEOUT).map_err(|_| ProvisionFailure::new("helper_process_error"))?;
+        let output = exchange_process(&mut command, &frame, helper_timeout()).map_err(|_| ProvisionFailure::new("helper_process_error"))?;
+        let progress = context.and_then(|context| read_progress(context.output_dir()));
         let secrets = [&request.root_password[..], &request.model_token[..]];
-        if let Some(kind) = output.failure { return Err(ProvisionFailure::from_stderr(kind, &output.stderr, &secrets)); }
+        if let Some(kind) = output.failure { return Err(ProvisionFailure::from_stderr(kind, &output.stderr, &secrets).with_progress(progress)); }
         let result = match context {
             Some(context) => decode_result_frame_in_dir_with_attempt(&output.stdout, &request.root_password, &request.model_token, context),
             None => decode_result_frame(&output.stdout, &request.root_password, &request.model_token),
-        }.map_err(|_| ProvisionFailure::from_stderr("helper_result_invalid", &output.stderr, &secrets))?;
+        }.map_err(|_| ProvisionFailure::from_stderr("helper_result_invalid", &output.stderr, &secrets).with_progress(progress))?;
         if result.metadata["status"] == "PASS_WORKER_PROVISION" && output.exit_code != Some(0) {
             return Err(ProvisionFailure::new("helper_exit_error"));
         }
@@ -219,7 +333,7 @@ impl ProvisionBridge {
 }
 
 pub fn encode_request_frame(request: &ProvisionRequest) -> Result<SecretBytes> {
-    encode_request_frame_inner(request, None, None)
+    encode_request_frame_inner(request, None, None, &[], &[])
 }
 
 /// Derive the worker's TCP connect override from the Manager host's view.
@@ -257,11 +371,18 @@ pub fn resolve_connect_addr(base_url: &str) -> Option<String> {
 }
 
 pub fn encode_request_frame_with_output_dir(request: &ProvisionRequest, context: &ProvisioningContext) -> Result<SecretBytes> {
-    encode_request_frame_inner(request, Some(context.output_dir()), Some(context.attempt_id()))
+    encode_request_frame_inner(
+        request,
+        Some(context.output_dir()),
+        Some(context.attempt_id()),
+        context.resume_roots(),
+        context.cleanup_roots(),
+    )
 }
 
 fn encode_request_frame_inner(
     request: &ProvisionRequest, output_dir: Option<&Path>, attempt_id: Option<&str>,
+    resume_roots: &[String], cleanup_roots: &[String],
 ) -> Result<SecretBytes> {
     validate_provision_input(request)?;
     let mut metadata_value = json!({"schema":"worker-provision/1", "host":request.host.trim(),
@@ -275,6 +396,12 @@ fn encode_request_frame_inner(
     }
     if let Some(attempt_id) = attempt_id {
         metadata_value["attempt_id"] = json!(attempt_id);
+    }
+    if !resume_roots.is_empty() {
+        metadata_value["resume_roots"] = json!(resume_roots);
+    }
+    if !cleanup_roots.is_empty() {
+        metadata_value["cleanup_roots"] = json!(cleanup_roots);
     }
     ensure!(!contains_secret(&metadata_value, &[&request.root_password, &request.model_token]), "provision metadata echoes a secret");
     let metadata = serde_json::to_vec(&metadata_value)?;
@@ -395,7 +522,18 @@ pub fn service_error_from_result(metadata: &Value) -> ServiceError {
     let next_step = if metadata["status"] == "BLOCKED_OR_FAILED" {
         metadata["next_step"].as_str().unwrap_or("补齐可信配置后重试")
     } else { "完整 Gateway 配置的可信校验与激活尚未实现；保留现有配置和任务名额，完成后再提交" };
-    ServiceError { code: "blocked".into(), message: "Worker 自动准备尚未闭环；未报告就绪、未更改 Gateway 或释放任务名额".into(), next_step: next_step.into() }
+    // The Helper's stage code is the only clue that separates a packaging or
+    // runtime failure from a real credential/host-key rejection. Keep it in the
+    // user-visible message; the fixed "blocked" code alone hides it.
+    let kind = metadata["error_type"].as_str().filter(|kind| {
+        !kind.is_empty() && kind.len() <= 64
+            && kind.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+    });
+    let message = match kind {
+        Some(kind) => format!("Worker 自动准备尚未闭环（{kind}）；未报告就绪、未更改 Gateway 或释放任务名额"),
+        None => "Worker 自动准备尚未闭环；未报告就绪、未更改 Gateway 或释放任务名额".into(),
+    };
+    ServiceError { code: "blocked".into(), message, next_step: next_step.into() }
 }
 
 /// Captures are secret-bearing until validated: Debug only renders byte counts.
@@ -442,7 +580,7 @@ fn collect(reader: Reader, deadline: Instant) -> (Vec<u8>, bool) {
 
 pub fn exchange_process(command: &mut Command, frame: &[u8], timeout: Duration) -> Result<HelperOutput> {
     ensure!(frame.len() <= MAX_REQUEST, "provision stdin bound exceeded");
-    ensure!(!timeout.is_zero() && timeout <= HELPER_TIMEOUT, "invalid provision timeout");
+    ensure!(!timeout.is_zero() && timeout <= Duration::from_secs(MAX_HELPER_TIMEOUT_SECS), "invalid provision timeout");
     let deadline = Instant::now() + timeout;
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
         .map_err(|_|anyhow::anyhow!("provision helper spawn failed"))?;

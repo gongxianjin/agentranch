@@ -18,6 +18,8 @@ fn pending_facts(output_dir: Option<PathBuf>) -> ProvisionLedgerFacts {
         attempt_id: None,
         remote_root: None,
         remote_side_effects: None,
+        files: None,
+        progress: None,
     }
 }
 
@@ -156,6 +158,131 @@ fn service_startup_recovers_non_secret_ledger_without_claiming_live_connection()
     assert_eq!(ledger.state, LedgerState::Failed);
     assert!(snapshot.gateway.is_none(), "historical ledger must not claim live connection");
     service.stop();
+}
+
+#[test]
+fn reuse_candidates_split_resume_and_cleanup_from_attempt_history() {
+    fn controller_db(output: &Path, statuses: &[&str]) {
+        let directory = output.join("controller-state");
+        std::fs::create_dir_all(&directory).unwrap();
+        let connection = rusqlite::Connection::open(directory.join("controller.sqlite")).unwrap();
+        connection.execute_batch("CREATE TABLE runs(seq INTEGER PRIMARY KEY, id TEXT, body TEXT, status TEXT, attempt INTEGER);").unwrap();
+        for (index, status) in statuses.iter().enumerate() {
+            connection.execute("INSERT INTO runs(id,status) VALUES(?1,?2)", rusqlite::params![format!("run-{index}"), status]).unwrap();
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let provisioning = root.path().join("provisioning");
+    std::fs::create_dir_all(&provisioning).unwrap();
+    let cases = [
+        ("attempt-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "/home/operator/cross-runtime-aaa", Vec::<&str>::new()),
+        ("attempt-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "/home/operator/cross-runtime-bbb", vec!["unknown"]),
+        ("attempt-cccccccccccccccccccccccccccccccc", "/home/operator/cross-runtime-ccc", vec!["done"]),
+    ];
+    for (attempt, remote_root, statuses) in cases {
+        let output = provisioning.join(format!("worker-{}", &attempt["attempt-".len()..]));
+        controller_db(&output, &statuses);
+        let mut facts = pending_facts(Some(output));
+        facts.attempt_id = Some(attempt.into());
+        facts.state = LedgerState::Failed;
+        facts.failure_code = Some("upload_stalled".into());
+        facts.failure_next_step = Some(agentranch::core::provision_ledger::safe_failure_next_step().into());
+        facts.remote_root = Some(remote_root.into());
+        facts.updated_at = 200;
+        ProvisionLedger::write_new(root.path(), facts).unwrap();
+    }
+    let candidates = agentranch::core::provision_ledger::reuse_candidates(root.path(), "attempt-current");
+    assert_eq!(candidates.resume_roots, vec!["/home/operator/cross-runtime-aaa"]);
+    assert_eq!(candidates.cleanup_roots, vec!["/home/operator/cross-runtime-ccc"]);
+}
+
+#[test]
+fn ledger_persists_remote_file_and_progress_facts_without_secrets() {
+    let root = tempfile::tempdir().unwrap();
+    let output = root.path().join("provisioning").join("worker-current");
+    std::fs::create_dir_all(&output).unwrap();
+    let mut facts = pending_facts(Some(output));
+    facts.state = LedgerState::Failed;
+    facts.failure_code = Some("upload_stalled".into());
+    facts.failure_next_step = Some(agentranch::core::provision_ledger::safe_failure_next_step().into());
+    facts.remote_root = Some("/home/operator/cross-runtime-abc123".into());
+    facts.remote_side_effects = Some("present".into());
+    facts.files = Some(vec![
+        agentranch::core::provision_ledger::RemoteFileFact { name: "aw-cli".into(), bytes: 7431784, sha256: "a".repeat(64) },
+    ]);
+    facts.progress = Some(agentranch::core::provision_ledger::ProgressFact {
+        stage: "upload".into(), file: Some("aw-cli".into()), bytes: Some(5_668_864),
+        total: Some(7_431_784), elapsed_ms: Some(95_000), remote_root: Some("/home/operator/cross-runtime-abc123".into()),
+    });
+    let path = ProvisionLedger::write_new(root.path(), facts).unwrap();
+    let loaded = ProvisionLedger::load(root.path()).unwrap().unwrap();
+    assert_eq!(loaded.files.as_ref().unwrap()[0].name, "aw-cli");
+    assert_eq!(loaded.progress.as_ref().unwrap().bytes, Some(5_668_864));
+    let raw = std::fs::read_to_string(path).unwrap();
+    for secret in ["root-password", "model-token", "private-key-bytes"] {
+        assert!(!raw.contains(secret));
+    }
+}
+
+#[test]
+fn reuse_candidates_treat_a_missing_controller_ledger_as_resume_only() {
+    let root = tempfile::tempdir().unwrap();
+    let output = root.path().join("provisioning").join("worker-attempt");
+    std::fs::create_dir_all(&output).unwrap();
+    let mut facts = pending_facts(Some(output));
+    facts.attempt_id = Some("attempt-dddddddddddddddddddddddddddddddd".into());
+    facts.state = LedgerState::Failed;
+    facts.failure_code = Some("connect_timeout".into());
+    facts.failure_next_step = Some(agentranch::core::provision_ledger::safe_failure_next_step().into());
+    facts.remote_root = Some("/home/operator/cross-runtime-ddd".into());
+    ProvisionLedger::write_new(root.path(), facts).unwrap();
+    let candidates = agentranch::core::provision_ledger::reuse_candidates(root.path(), "attempt-current");
+    assert_eq!(candidates.resume_roots, vec!["/home/operator/cross-runtime-ddd"], "no controller ledger means no run was dispatched");
+    assert!(candidates.cleanup_roots.is_empty(), "without a controller ledger the directory must never be deleted");
+}
+
+#[test]
+fn reuse_candidates_use_the_newest_record_for_each_root() {
+    let root = tempfile::tempdir().unwrap();
+    let provisioning = root.path().join("provisioning");
+    std::fs::create_dir_all(&provisioning).unwrap();
+    let old_output = provisioning.join("worker-old");
+    std::fs::create_dir_all(&old_output).unwrap();
+    let mut failed = pending_facts(Some(old_output));
+    failed.attempt_id = Some("attempt-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".into());
+    failed.state = LedgerState::Failed;
+    failed.failure_code = Some("connect_timeout".into());
+    failed.failure_next_step = Some(agentranch::core::provision_ledger::safe_failure_next_step().into());
+    failed.remote_root = Some("/home/operator/cross-runtime-eee".into());
+    failed.created_at = 100;
+    failed.updated_at = 100;
+    ProvisionLedger::write_new(root.path(), failed).unwrap();
+
+    let new_output = provisioning.join("worker-new");
+    std::fs::create_dir_all(&new_output).unwrap();
+    let mut later = pending_facts(Some(new_output));
+    later.attempt_id = Some("attempt-ffffffffffffffffffffffffffffffff".into());
+    later.remote_root = Some("/home/operator/cross-runtime-eee".into());
+    later.created_at = 200;
+    later.updated_at = 200;
+    ProvisionLedger::write_new(root.path(), later).unwrap();
+
+    let candidates = agentranch::core::provision_ledger::reuse_candidates(root.path(), "attempt-current");
+    assert!(candidates.resume_roots.is_empty(), "a newer non-failed record must block resume");
+    assert!(candidates.cleanup_roots.is_empty(), "a newer non-failed record must block cleanup");
+}
+
+#[test]
+fn ledger_preserves_helper_runtime_failure_code() {
+    let root = tempfile::tempdir().unwrap();
+    let facts = ProvisionLedgerFacts::failure("helper_runtime_unavailable", 100, 101, None);
+    let path = ProvisionLedger::write_new(root.path(), facts).unwrap();
+    let loaded = ProvisionLedger::load(root.path()).unwrap().unwrap();
+    assert_eq!(loaded.state, LedgerState::Failed);
+    assert_eq!(loaded.failure_code.as_deref(), Some("helper_runtime_unavailable"));
+    let raw = std::fs::read_to_string(path).unwrap();
+    assert!(!raw.contains("root-password"));
+    assert!(!raw.contains("api-secret"));
 }
 
 #[test]

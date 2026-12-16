@@ -6,7 +6,7 @@ use serde_json::{Value,json};
 use std::path::Path;
 use sha2::{Digest,Sha256};
 use crate::{config::NodeSpec,adapters::{AoPort,Observation,WorkRequest}};
-use super::{observer::{ObserverEvent,RunnerObserver},protocol::{Envelope,ExecutionIdentity,PROTOCOL},relay::RelayBridge,store::ExitProof};
+use super::{observer::{ObserverEvent,RunnerObserver},protocol::{Envelope,ExecutionIdentity,PROTOCOL,ENVELOPE_TTL_SECS},relay::RelayBridge,store::ExitProof};
 #[derive(Clone,Debug,Serialize,Deserialize)]
 struct Execution {
  run_id:String,attempt:u32,epoch:String,template:String,deadline:u64,
@@ -22,7 +22,7 @@ pub struct Runner {db:Connection,deployment:String,node:NodeSpec}
 fn read(db:&Connection,id:&str,attempt:u32)->Result<Execution>{let raw:String=db.query_row("SELECT body FROM executions WHERE run=?1 AND attempt=?2",params![id,attempt],|r|r.get(0))?;Ok(serde_json::from_str(&raw)?)}
 fn save(db:&Connection,e:&Execution)->Result<()>{db.execute("UPDATE executions SET body=?1 WHERE run=?2 AND attempt=?3",params![serde_json::to_string(e)?,e.run_id,e.attempt])?;Ok(())}
 fn emit(db:&Connection,deployment:&str,node:&NodeSpec,e:&Execution,kind:&str,payload:Value,now:u64)->Result<()>{
- let mut m=Envelope{schema:PROTOCOL.into(),message_id:uuid::Uuid::new_v4().to_string(),deployment:deployment.into(),from:node.id.clone(),to:"A".into(),run_id:e.run_id.clone(),attempt:e.attempt,epoch:e.epoch.clone(),kind:kind.into(),sent_at:now,expires_at:now.saturating_add(300),payload,mac:String::new()};m.sign(&hex::decode(&node.key_hex)?)?;db.execute("INSERT INTO outbox(id,body) VALUES(?1,?2)",params![m.message_id,serde_json::to_string(&m)?])?;Ok(())
+ let mut m=Envelope{schema:PROTOCOL.into(),message_id:uuid::Uuid::new_v4().to_string(),deployment:deployment.into(),from:node.id.clone(),to:"A".into(),run_id:e.run_id.clone(),attempt:e.attempt,epoch:e.epoch.clone(),kind:kind.into(),sent_at:now,expires_at:now.saturating_add(ENVELOPE_TTL_SECS),payload,mac:String::new()};m.sign(&hex::decode(&node.key_hex)?)?;db.execute("INSERT INTO outbox(id,body) VALUES(?1,?2)",params![m.message_id,serde_json::to_string(&m)?])?;Ok(())
 }
 fn matches_exit_proof(e:&Execution,session:&str,proof:&ExitProof)->bool {
  proof.run_id==e.run_id && proof.attempt==e.attempt && proof.epoch==e.epoch
@@ -79,7 +79,7 @@ impl Runner {
  pub fn native_launch(&mut self,binding:&crate::core::worker_owner::ExpectedOwnerBinding,now:u64)->Result<()> {
   let e=read(&self.db,&binding.execution.run_id,binding.execution.attempt)?;
   ensure!(e.identity.as_ref()==Some(&binding.execution),"native launch identity mismatch");
-  let mut m=Envelope{schema:PROTOCOL.into(),message_id:uuid::Uuid::new_v4().to_string(),deployment:self.deployment.clone(),from:self.node.id.clone(),to:"A".into(),run_id:e.run_id.clone(),attempt:e.attempt,epoch:e.epoch.clone(),kind:"report".into(),sent_at:now,expires_at:now.saturating_add(300),payload:serde_json::json!({"schema":"owner-evidence-launch/1","phase":"launch","session":binding.execution.session,"binding":binding}),mac:String::new()};m.sign(&hex::decode(&self.node.key_hex)?)?;self.db.execute("INSERT INTO outbox(id,body) VALUES(?1,?2)",params![m.message_id,serde_json::to_string(&m)?])?;Ok(())
+  let mut m=Envelope{schema:PROTOCOL.into(),message_id:uuid::Uuid::new_v4().to_string(),deployment:self.deployment.clone(),from:self.node.id.clone(),to:"A".into(),run_id:e.run_id.clone(),attempt:e.attempt,epoch:e.epoch.clone(),kind:"report".into(),sent_at:now,expires_at:now.saturating_add(ENVELOPE_TTL_SECS),payload:serde_json::json!({"schema":"owner-evidence-launch/1","phase":"launch","session":binding.execution.session,"binding":binding}),mac:String::new()};m.sign(&hex::decode(&self.node.key_hex)?)?;self.db.execute("INSERT INTO outbox(id,body) VALUES(?1,?2)",params![m.message_id,serde_json::to_string(&m)?])?;Ok(())
  }
  pub fn native_terminal(&mut self,production:&crate::core::owner_producer::OwnerProduction,now:u64)->Result<()> {
   self.native_terminal_for(production,None,now)
@@ -104,16 +104,22 @@ impl Runner {
       format!("owner stdout is not a JSON report (child stderr: {trimmed})")
     })
   })?;
-  // A classified child failure (native-project-failure/1) is a typed reason,
-  // not a parse error: run 02 d6f25077 could not tell a truncated model
-  // stream from an artifact-parse failure. Parsed before the exit-code gate
-  // because a failed child always exits non-zero by design.
-  if let Some((code,detail))=crate::core::child_failure::parse_envelope(&report){
-   let code=if crate::core::child_failure::CODES.contains(&code){code}else{"internal"};
-   anyhow::bail!("native owner failed: code={code} detail={}",crate::core::child_failure::bound(detail));
-  }
   let template=read(&self.db,&execution.run_id,execution.attempt)?.template;
+  let record=&production.bundle.record;
   let (report,verification)=match template.as_str() {
+   _ if report["schema"]==super::child_failure::FAILURE_SCHEMA=>{
+    // aw-cli exits 2 on a classified error. An arbitrary exit, a signal or
+    // an incomplete diagnostic must not unlock the next attempt.
+    let (code,detail)=super::child_failure::parse_envelope(&report).context("invalid child failure")?;
+    ensure!(template=="project-work-v1" && super::child_failure::CODES.contains(&code)
+        && report==super::child_failure::envelope(code,detail,&template)
+        && record.stdout.total_read_bytes==raw.len() as u64
+        && record.direct_wait.exit_code==Some(2) && record.direct_wait.termination_signal.is_none(),
+        "native owner failed: code={code} detail={}",super::child_failure::bound(detail));
+    let work=self.project_work(execution)?;
+    (report.clone(),json!({"passed":false,"state":"failed","details":{
+        "source":"native-project-verifier","document_sha256":work.document.sha256,"code":code}}))
+   }
    "sum-v1"=>{
     ensure!(report["schema"]=="native-sum/1"&&report["session"]==execution.session.clone().unwrap_or_default(),"owner business report identity mismatch");
     ensure!(report["inputs"]==json!([1,2,3])&&report["sum"]==6,"owner sum-v1 report failed independent verification");
@@ -127,6 +133,15 @@ impl Runner {
     ensure!(report["project_id"]==work.project_id&&report["document_sha256"]==work.document.sha256,"owner project report document binding mismatch");
     let manifest=&report["files"];
     let package=super::owner_project::package_workspace_files(manifest,workspace,&work)?;
+    // §6.1 single-file step contract, re-checked on the Worker's independent
+    // verifier: one file, exactly the signed target path, within its budget.
+    if let Some(target)=work.target_path.as_deref() {
+     let files=package["files"].as_array().context("artifact package files missing")?;
+     ensure!(files.len()==1&&files[0]["path"].as_str()==Some(target),"owner project artifact does not match the single-file target");
+     if let Some(budget)=work.target_bytes {
+      ensure!(files[0]["size"].as_u64().is_some_and(|size|size<=budget as u64),"owner project artifact exceeds the step byte budget");
+     }
+    }
     let files_verified=package["files"].as_array().map(|f|f.len()).unwrap_or(0);
     let mut enriched=report.clone();
     enriched["artifact"]=package;
@@ -134,13 +149,15 @@ impl Runner {
    }
    other=>anyhow::bail!("unsupported native template {other}"),
   };
-  ensure!(production.bundle.record.direct_wait.exit_code==Some(0)&&production.bundle.record.direct_wait.termination_signal.is_none(),"owner terminal exit is not successful");
   let typed_verification:crate::core::worker_owner::OwnerVerification=serde_json::from_value(verification.clone())?;
+  if typed_verification.passed {
+   ensure!(record.direct_wait.exit_code==Some(0)&&record.direct_wait.termination_signal.is_none(),"owner terminal exit is not successful");
+  }
   let reference=crate::core::worker_owner::OwnerEvidenceReference{schema:"owner-evidence-reference/1".into(),binding_sha256:crate::core::worker_owner::owner_binding_sha256(&production.binding)?,bundle_sha256:crate::core::worker_owner::owner_bundle_sha256(&production.bundle)?,record_sha256:production.bundle.record_sha256.clone(),report_sha256:crate::core::worker_owner::owner_report_sha256(execution,&report,&typed_verification)?};
   let proof=crate::core::store::ExitProof{run_id:execution.run_id.clone(),attempt:execution.attempt,epoch:execution.epoch.clone(),session:execution.session.clone(),empty:true,observer_alive:true,not_started:false,owner_evidence:Some(reference.clone())};
   let payload=serde_json::json!({"schema":"owner-evidence-report/1","phase":"terminal","session":execution.session,"report":report,"verification":verification,"owner_evidence":{"reference":reference,"bundle_json":String::from_utf8(production.bundle_bytes().to_vec())?},"exit_proof":proof});
-  let mut m=Envelope{schema:PROTOCOL.into(),message_id:uuid::Uuid::new_v4().to_string(),deployment:self.deployment.clone(),from:self.node.id.clone(),to:"A".into(),run_id:execution.run_id.clone(),attempt:execution.attempt,epoch:execution.epoch.clone(),kind:"report".into(),sent_at:now,expires_at:now.saturating_add(300),payload,mac:String::new()};m.sign(&hex::decode(&self.node.key_hex)?)?;
-  let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;let mut e=read(&tx,&execution.run_id,execution.attempt)?;ensure!(e.identity.as_ref()==Some(execution)&&!e.finished,"native terminal execution fence mismatch");e.finished=true;e.state="done".into();save(&tx,&e)?;tx.execute("INSERT INTO outbox(id,body) VALUES(?1,?2)",params![m.message_id,serde_json::to_string(&m)?])?;tx.commit()?;Ok(())
+  let mut m=Envelope{schema:PROTOCOL.into(),message_id:uuid::Uuid::new_v4().to_string(),deployment:self.deployment.clone(),from:self.node.id.clone(),to:"A".into(),run_id:execution.run_id.clone(),attempt:execution.attempt,epoch:execution.epoch.clone(),kind:"report".into(),sent_at:now,expires_at:now.saturating_add(ENVELOPE_TTL_SECS),payload,mac:String::new()};m.sign(&hex::decode(&self.node.key_hex)?)?;
+  let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;let mut e=read(&tx,&execution.run_id,execution.attempt)?;ensure!(e.identity.as_ref()==Some(execution)&&!e.finished,"native terminal execution fence mismatch");e.finished=true;e.state=if typed_verification.passed{"done"}else{"failed"}.into();save(&tx,&e)?;tx.execute("INSERT INTO outbox(id,body) VALUES(?1,?2)",params![m.message_id,serde_json::to_string(&m)?])?;tx.commit()?;Ok(())
  }
  pub fn native_unknown(&mut self,identity:&ExecutionIdentity,reason:&str,now:u64)->Result<()> {let mut e=read(&self.db,&identity.run_id,identity.attempt)?;ensure!(e.identity.as_ref()==Some(identity),"native unknown identity mismatch");if e.finished{return Ok(())}e.state="unknown".into();e.reason=Some(reason.into());self.status(&e,None,now)}
  pub fn relay_bridge(&self)->Result<RelayBridge>{RelayBridge::new(&self.deployment,&self.node.id,hex::decode(&self.node.key_hex)?.try_into().map_err(|_|anyhow::anyhow!("node key must be 32 bytes"))?)}

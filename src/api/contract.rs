@@ -88,6 +88,10 @@ struct ProjectConfirmArgs { project_id: String, version: u32, sha256: String }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ProjectPlanArgs { project_id: String, paths: Vec<String> }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TaskReviewArgs { project_id: String, task_id: String, approve: bool, reason: String }
 
 #[derive(Deserialize)]
@@ -158,6 +162,7 @@ pub fn decode_command(bytes: &[u8]) -> Result<UiCommand, ServiceError> {
         "project_create" => { let args: ProjectNameArgs = parse_args(&raw.args)?; UiCommand::ProjectCreate { name: args.name } }
         "project_import" => { let args: ProjectImportArgs = parse_args(&raw.args)?; UiCommand::ProjectImport { project_id: args.project_id, path: path(args.path) } }
         "project_confirm" => { let args: ProjectConfirmArgs = parse_args(&raw.args)?; UiCommand::ProjectConfirm { project_id: args.project_id, version: args.version, sha256: args.sha256 } }
+        "project_plan_set" => { let args: ProjectPlanArgs = parse_args(&raw.args)?; UiCommand::ProjectPlanSet { project_id: args.project_id, paths: args.paths } }
         "project_split" => { let args: ProjectArgs = parse_args(&raw.args)?; UiCommand::ProjectSplit { project_id: args.project_id } }
         "task_review" => { let args: TaskReviewArgs = parse_args(&raw.args)?; UiCommand::TaskReview { project_id: args.project_id, task_id: args.task_id, approve: args.approve, reason: args.reason } }
         "task_redo" => { let args: TaskArgs = parse_args(&raw.args)?; UiCommand::TaskRedo { project_id: args.project_id, task_id: args.task_id } }
@@ -201,6 +206,7 @@ pub fn encode_command(command: &UiCommand) -> Result<Vec<u8>, ServiceError> {
         UiCommand::ProjectCreate { name } => envelope("project_create", json!({"name": name})),
         UiCommand::ProjectImport { project_id, path } => envelope("project_import", json!({"project_id": project_id, "path": path.to_str().ok_or_else(bad_request)?})),
         UiCommand::ProjectConfirm { project_id, version, sha256 } => envelope("project_confirm", json!({"project_id": project_id, "version": version, "sha256": sha256})),
+        UiCommand::ProjectPlanSet { project_id, paths } => envelope("project_plan_set", json!({"project_id": project_id, "paths": paths})),
         UiCommand::ProjectSplit { project_id } => envelope("project_split", json!({"project_id": project_id})),
         UiCommand::TaskReview { project_id, task_id, approve, reason } => envelope("task_review", json!({"project_id": project_id, "task_id": task_id, "approve": approve, "reason": reason})),
         UiCommand::TaskRedo { project_id, task_id } => envelope("task_redo", json!({"project_id": project_id, "task_id": task_id})),

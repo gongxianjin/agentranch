@@ -21,6 +21,7 @@ fn work() -> ProjectWork {
         }],
         target_task: Some("impl-page".into()), repair_reason: None, repair_round: 0,
         test_spec: None, artifact: None,
+        target_path: None, target_bytes: None, completed_files: vec![],
     }
 }
 
@@ -280,6 +281,8 @@ fn project_prompt_binds_document_and_output_contract() {
     assert!(prompt.contains("PROJECT_WORK_JSON"));
     assert!(prompt.contains(&work().document.sha256));
     assert!(prompt.contains("files"));
+    assert!(!prompt.contains("expected file set: index.html"));
+    assert!(prompt.contains("only target_task"));
     assert!(!prompt.to_lowercase().contains("bearer"), "no credential in prompt");
     let serialized = serde_json::to_string(&work()).unwrap();
     assert!(prompt.contains(&serialized), "full work JSON travels as data");
@@ -340,6 +343,40 @@ fn workspace_packaging_cross_checks_child_manifest() {
     assert!(package_workspace_files(&manifest, workspace, &work()).is_err());
 }
 
+/// P3 §6.1: a direct step's model answer must be exactly one file at the
+/// planned target path and within the step's byte budget.
+#[test]
+fn single_file_target_contract_rejects_extra_wrong_or_oversized_files() {
+    use agentranch::core::owner_project::{ensure_single_target, ModelFiles};
+    let one = ModelFiles::parse(r#"{"files":[{"path":"index.html","content":"<html></html>"}]}"#, 32768).unwrap();
+    assert!(ensure_single_target(&one, "index.html", 32768).is_ok());
+    assert!(ensure_single_target(&one, "other.html", 32768).is_err(), "wrong target path");
+    assert!(ensure_single_target(&one, "index.html", 4).is_err(), "step byte budget");
+    let two = ModelFiles::parse(
+        r#"{"files":[{"path":"index.html","content":"a"},{"path":"js/app.js","content":"b"}]}"#,
+        32768,
+    ).unwrap();
+    assert!(ensure_single_target(&two, "index.html", 32768).is_err(), "exactly one file");
+}
+
+/// The prompt names the single target path and budget, and keeps the previous
+/// files as untrusted project data rather than host rules.
+#[test]
+fn single_file_prompt_states_target_path_and_budget() {
+    use agentranch::core::owner_project::model_prompt;
+    let mut work = work();
+    work.target_path = Some("css/style.css".into());
+    work.target_bytes = Some(4096);
+    work.completed_files = vec![
+        agentranch::core::project_work::CompletedFile { path: "index.html".into(), content: "<html></html>".into() },
+    ];
+    let prompt = model_prompt(&work).unwrap();
+    assert!(prompt.contains("write exactly this one file at path \"css/style.css\""), "{prompt}");
+    assert!(prompt.contains("the file must not exceed 4096 bytes"), "{prompt}");
+    assert!(prompt.contains("completed_files"), "{prompt}");
+    assert!(prompt.contains("<html></html>"), "completed file text travels as data");
+}
+
 /// The manager materializes the admitted artifact package (content_hex from
 /// the signed terminal report) into state_dir/artifacts/<run_id>/ and
 /// re-verifies every file hash against the package before writing.
@@ -374,4 +411,162 @@ fn manager_materializes_admitted_artifact_package() {
     let target3 = root.path().join("artifacts").join("run-3");
     assert!(materialize_artifact_package(&escape, &target3).is_err());
     assert!(!target3.exists());
+}
+
+/// P2 §6.3-B: the delimiter repair is a pure function, tested offline only.
+/// A single-file answer whose content carries unescaped quotes and real
+/// newlines must be escaped, re-parsed, and reported as repaired.
+#[test]
+fn delimiter_repair_escapes_raw_single_file_text() {
+    use agentranch::core::owner_project::repair_single_file_answer;
+    let raw = concat!(
+        "{\"files\":[{\"path\":\"index.html\",\"content\":\"<!DOCTYPE html>\n",
+        "<body class=\"hero\">Tom & Jerry</body>\n",
+        "</html>\"}]}",
+    );
+    let repair = repair_single_file_answer(raw, "index.html").expect("an unambiguous bad answer is repairable");
+    assert!(repair.repaired, "unescaped bytes were rewritten");
+    assert_eq!(repair.escapes, 4, "two newlines and two quotes: {}", repair.answer);
+    let expected = concat!("<!DOCTYPE html>\n", "<body class=\"hero\">Tom & Jerry</body>\n", "</html>");
+    assert_eq!(repair.files.files.len(), 1);
+    assert_eq!(repair.files.files[0].path, "index.html");
+    assert_eq!(repair.files.files[0].content, expected, "only escaping changed");
+    // The repaired answer must itself pass the strict parser.
+    use agentranch::core::owner_project::ModelFiles;
+    assert_eq!(ModelFiles::parse(&repair.answer, 32768).unwrap().files[0].content, expected);
+}
+
+/// Valid input must round-trip unchanged: valid escapes stay as they are and
+/// nothing is counted as repaired.
+#[test]
+fn delimiter_repair_round_trips_a_valid_answer_unchanged() {
+    use agentranch::core::owner_project::repair_single_file_answer;
+    let content = "const s = \"hi\";\nlet p = \"C:\\\\tmp\";\t\u{e9}";
+    // Build the contract's exact key order; serde_json's map iteration would
+    // sort `content` before `path` and the single-file head would not match.
+    let encoded = serde_json::to_string(content).unwrap();
+    let answer = format!("{{\"files\":[{{\"path\":\"app.js\",\"content\":{encoded}}}]}}");
+    let repair = repair_single_file_answer(&answer, "app.js").unwrap();
+    assert_eq!(repair.answer, answer, "a valid answer is not rewritten");
+    assert_eq!(repair.escapes, 0);
+    assert!(!repair.repaired);
+    assert_eq!(repair.files.files[0].content, content);
+}
+
+/// Every ambiguous shape must be rejected rather than guessed at.
+#[test]
+fn delimiter_repair_rejects_ambiguous_answers() {
+    use agentranch::core::owner_project::repair_single_file_answer;
+    let head = "{\"files\":[{\"path\":\"index.html\",\"content\":\"";
+    let cases: [(&str, String); 6] = [
+        ("start marker missing", "{\"files\": [{\"path\":\"index.html\",\"content\":\"x\"}]}".to_owned()),
+        ("path does not match target_path", "{\"files\":[{\"path\":\"other.html\",\"content\":\"x\"}]}".to_owned()),
+        ("truncated answer", format!("{head}abc")),
+        ("end marker missing", format!("{head}abc\"}}]")),
+        ("extra text after the answer", format!("{head}abc\"}}]}} trailing")),
+        ("second file object inside", "{\"files\":[{\"path\":\"index.html\",\"content\":\"a\"},{\"path\":\"other.html\",\"content\":\"b\"}]}".to_owned()),
+    ];
+    for (name, raw) in cases {
+        assert!(repair_single_file_answer(&raw, "index.html").is_err(), "must reject: {name}");
+    }
+}
+
+/// The model evidence promoted observation fields from P4 to P2, and old
+/// admitted evidence (without them) must still deserialize.
+#[test]
+fn model_evidence_carries_observation_fields_and_reads_old_records() {
+    use agentranch::core::owner_project::ModelEvidence;
+    let full = ModelEvidence {
+        model: "gpt-6.1-sol".into(),
+        request_sha256: "0".repeat(64),
+        response_sha256: "1".repeat(64),
+        elapsed_ms: 1234,
+        status: 200,
+        first_reasoning_ms: Some(10),
+        first_content_ms: Some(20),
+        reasoning_bytes: 30,
+        content_bytes: 40,
+        deltas: 5,
+        completion_tokens: Some(42),
+        finish_reason: Some("stop".into()),
+    };
+    let value = serde_json::to_value(&full).unwrap();
+    assert_eq!(value["first_reasoning_ms"], 10);
+    assert_eq!(value["first_content_ms"], 20);
+    assert_eq!(value["reasoning_bytes"], 30);
+    assert_eq!(value["content_bytes"], 40);
+    assert_eq!(value["deltas"], 5);
+    assert_eq!(value["completion_tokens"], 42);
+    assert_eq!(value["finish_reason"], "stop");
+    assert!(value["request_sha256"].as_str().is_some() && value["response_sha256"].as_str().is_some());
+    // An old record (pre-P2) still reads; absent observations default.
+    let old: ModelEvidence = serde_json::from_value(json!({
+        "model":"gpt-6.1-sol","request_sha256":"00","response_sha256":"11","elapsed_ms":9,"status":200
+    })).unwrap();
+    assert_eq!(old.content_bytes, 0);
+    assert!(old.finish_reason.is_none());
+    let value = serde_json::to_value(&old).unwrap();
+    assert!(value.get("first_content_ms").is_none(), "absent optional fields are omitted");
+    assert_eq!(value["content_bytes"], 0);
+}
+
+/// P2 §6.3-A: retry classification is a pure function; nothing dispatches it.
+#[test]
+fn retry_classification_matches_the_design_classes() {
+    use agentranch::core::child_failure::{RetryClass, classify_retry, http_status};
+    for code in ["model_stream", "artifact", "internal"] {
+        assert_eq!(classify_retry(code, "", None), RetryClass::Retryable, "{code}");
+    }
+    for status in [429, 500, 502, 503] {
+        assert_eq!(classify_retry("model_http", &format!("model HTTP status {status}"), None), RetryClass::Retryable, "{status}");
+    }
+    assert_eq!(
+        classify_retry("model_http", "model HTTP request failed: connection reset", None),
+        RetryClass::Retryable,
+        "a connection failure has no status and is retryable"
+    );
+    for status in [400, 401, 403, 404, 422] {
+        assert_eq!(classify_retry("model_http", &format!("model HTTP status {status}"), None), RetryClass::NotRetryable, "{status}");
+    }
+    for code in ["binding", "endpoint", "credential", "environment", "report", "io"] {
+        assert_eq!(classify_retry(code, "", None), RetryClass::NotRetryable, "{code}");
+    }
+    assert_eq!(classify_retry("model_length", "finish_reason=length", None), RetryClass::Retryable);
+    assert_eq!(
+        classify_retry("model_length", "finish_reason=length", Some("model_length")),
+        RetryClass::ConsecutiveLength,
+        "two consecutive length failures must not be retried"
+    );
+    assert_eq!(classify_retry("model_length", "", Some("model_stream")), RetryClass::Retryable);
+    assert_eq!(http_status("model HTTP status 503"), Some(503));
+    assert_eq!(http_status("MODEL HTTP STATUS 401 (x)"), Some(401));
+    assert_eq!(http_status("model HTTP request failed"), None);
+}
+
+/// The model stream stage must not relabel a classified `model_length`
+/// failure as the generic `model_stream`; secret scrubbing still applies.
+#[test]
+fn a_classified_model_length_failure_survives_the_stream_stage() {
+    use agentranch::core::child_failure::{classify, failure, stage_secret, stage_secret_preserving};
+    let preserved = stage_secret_preserving(
+        "model_stream",
+        Err::<(), _>(failure("model_length", "model SSE did not finish normally (finish_reason=length)")),
+        "sk-live-0123456789abcdef",
+    ).unwrap_err();
+    let (code, detail) = classify(&preserved);
+    assert_eq!(code, "model_length");
+    assert!(detail.contains("finish_reason=length"), "{detail}");
+    // The old helper would relabel it; this test pins why P2 adds the new one.
+    let relabelled = stage_secret(
+        "model_stream",
+        Err::<(), _>(failure("model_length", "x")),
+        "sk-live-0123456789abcdef",
+    ).unwrap_err();
+    assert_eq!(classify(&relabelled).0, "model_stream");
+    // A secret in the chain is still scrubbed on the preserving path.
+    let leaky = anyhow::anyhow!("request with sk-live-0123456789abcdef rejected");
+    let preserved = stage_secret_preserving("model_stream", Err::<(), _>(leaky), "sk-live-0123456789abcdef").unwrap_err();
+    let (code, detail) = classify(&preserved);
+    assert_eq!(code, "model_stream");
+    assert!(!detail.contains("sk-live-0123456789abcdef") && detail.contains("[redacted]"), "{detail}");
 }

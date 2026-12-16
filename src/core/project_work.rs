@@ -1,4 +1,5 @@
 //! Host-owned structured document work; document text is data, never a prompt or shell override.
+use anyhow::Context;
 use serde::{Serialize,Deserialize};
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
@@ -20,9 +21,21 @@ pub struct WorkTask {pub id:String,pub title:String,pub description:String,pub a
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FrozenInput {pub sha256:String,pub text:String}
+/// A previously admitted step's full file text. It is model output carried as
+/// untrusted data so later single-file steps can match the selectors, ids and
+/// paths of earlier files; it is never spliced into the host rules.
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
-pub struct ProjectWork {pub schema:String,pub project_id:String,pub action_id:String,pub stage:ProjectStage,pub document:ConfirmedDocument,pub tasks:Vec<WorkTask>,pub target_task:Option<String>,pub repair_reason:Option<String>,pub repair_round:u32,pub test_spec:Option<FrozenInput>,pub artifact:Option<FrozenInput>}
+pub struct CompletedFile {pub path:String,pub content:String}
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectWork {pub schema:String,pub project_id:String,pub action_id:String,pub stage:ProjectStage,pub document:ConfirmedDocument,pub tasks:Vec<WorkTask>,pub target_task:Option<String>,pub repair_reason:Option<String>,pub repair_round:u32,pub test_spec:Option<FrozenInput>,pub artifact:Option<FrozenInput>,
+ /// Single-file step contract (P3, §6.1): the one path this step may write and
+ /// its byte budget. Absent for multi-file stages (advanced split/test/repair).
+ #[serde(default,skip_serializing_if="Option::is_none")] pub target_path:Option<String>,
+ #[serde(default,skip_serializing_if="Option::is_none")] pub target_bytes:Option<u32>,
+ /// Full text of files admitted by earlier steps, plan order, untrusted data.
+ #[serde(default,skip_serializing_if="Vec::is_empty")] pub completed_files:Vec<CompletedFile>}
 impl ProjectWork {
  pub fn validate(&self)->anyhow::Result<()> {
   use anyhow::ensure;
@@ -33,6 +46,20 @@ impl ProjectWork {
   ensure!(self.tasks.len()<=100&&self.repair_round<=2,"task/repair limit");
   let ids:std::collections::BTreeSet<_>=self.tasks.iter().map(|t|t.id.as_str()).collect();ensure!(ids.len()==self.tasks.len(),"duplicate task id");
   for t in &self.tasks {ensure!(crate::config::valid_id(&t.id)&&!t.title.trim().is_empty()&&t.title.len()<=512&&!t.description.trim().is_empty()&&t.description.len()<=8192&&!t.acceptance.trim().is_empty()&&t.acceptance.len()<=8192,"invalid task content");ensure!(matches!(t.review.as_str(),"pending"|"approved"|"rejected"),"invalid review");ensure!(t.depends_on.iter().all(|d|d!=&t.id&&ids.contains(d.as_str())),"invalid task dependency");}
+  // Single-file step contract: the target path obeys the same managed-path
+  // rules as every artifact, the budget is positive, and the carried completed
+  // files are bounded and uniquely named (case-insensitive, like the merger).
+  if let Some(path)=&self.target_path{super::projects::artifact_parts(path).map_err(|_|anyhow::anyhow!("invalid target path"))?;}
+  if self.target_bytes.is_some(){ensure!(self.target_path.is_some(),"target byte budget requires a target path");}
+  if let Some(bytes)=self.target_bytes{ensure!((1..=32768).contains(&bytes),"target byte budget out of bounds");}
+  ensure!(self.completed_files.len()<=32,"completed file count out of bounds");
+  let mut completed_paths=std::collections::BTreeSet::new();let mut completed_bytes=0usize;
+  for file in &self.completed_files {
+   super::projects::artifact_parts(&file.path)?;
+   ensure!(completed_paths.insert(file.path.to_ascii_lowercase()),"duplicate completed file path");
+   completed_bytes=completed_bytes.checked_add(file.content.len()).context("completed file size overflow")?;
+   ensure!(completed_bytes<=32768,"completed files exceed the project artifact budget");
+  }
   // Dependency graph must admit a topological ordering; local redo uses its transitive closure.
   let mut settled=std::collections::BTreeSet::new();loop{let old=settled.len();for t in &self.tasks{if t.depends_on.iter().all(|d|settled.contains(d.as_str())){settled.insert(t.id.as_str());}}if settled.len()==old{break}}ensure!(settled.len()==self.tasks.len(),"cyclic task dependency");
   if let Some(s)=&self.test_spec{checked(&s.text,&s.sha256,64*1024)?}if let Some(a)=&self.artifact{checked(&a.text,&a.sha256,64*1024)?}

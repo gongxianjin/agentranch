@@ -136,7 +136,7 @@ fn production_store_runner_round_trip_uses_probe_deadline_for_normal_delays() {
         let root = tempfile::tempdir().unwrap();
         let (mut store, mut runner) = open_pair(root.path());
         let probe = production_probe(&mut store, root.path(), 100);
-        assert_eq!((probe.sent_at, probe.expires_at), (100, 400));
+        assert_eq!((probe.sent_at, probe.expires_at), (100, 100 + agentranch::core::protocol::ENVELOPE_TTL_SECS));
         assert_eq!(probe_metadata(root.path())["expires_at"], 160);
         let raw = production_ready(&mut runner, &probe, 100 + delay);
         assert_bounds(&raw, &probe, 160, ttl);
@@ -152,7 +152,7 @@ fn actual_a100_b101_a102_round_trip_is_accepted_by_store() {
     let root = tempfile::tempdir().unwrap();
     let (mut store, mut runner) = open_pair(root.path());
     let probe = production_probe(&mut store, root.path(), 100);
-    assert_eq!((probe.sent_at, probe.expires_at), (100, 400));
+    assert_eq!((probe.sent_at, probe.expires_at), (100, 100 + agentranch::core::protocol::ENVELOPE_TTL_SECS));
     assert_eq!(probe_metadata(root.path())["expires_at"], 160);
     let raw = production_ready(&mut runner, &probe, 101);
     assert!(receive_raw(&mut store, &raw, 102).expect("actual production ready must match current probe deadline"));

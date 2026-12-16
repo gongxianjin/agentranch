@@ -12,9 +12,9 @@ use serde_json::{Value, json};
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use super::live_output::{LiveOutput, write_live};
-use super::model_stream::read_chat_stream;
-use super::owner_project::{ARTIFACT_TOTAL_BUDGET, ModelFiles, evidence_digest, model_prompt_with_skills, project_report_with_skills, strip_outer_fence};
+use super::live_output::{LiveOutput, StageTracker, emit_live};
+use super::model_stream::{ChatStream, chat_request_body, read_chat_stream};
+use super::owner_project::{ARTIFACT_TOTAL_BUDGET, ModelEvidence, ModelFiles, ensure_single_target, evidence_digest, model_prompt_with_skills, project_report_with_skills, repair_single_file_answer, strip_outer_fence};
 use super::project_work::ProjectWork;
 use super::skill_prompt::SkillPromptEntry;
 
@@ -73,14 +73,13 @@ fn bearer_token() -> Result<String> {
     Ok(token)
 }
 
-fn call_model(endpoint: &crate::adapters::model_endpoint::ModelEndpoint, token: &str, prompt: &str) -> Result<(String, Value)> {
-    use super::child_failure::{failure, stage, stage_secret};
+fn call_model(endpoint: &crate::adapters::model_endpoint::ModelEndpoint, token: &str, prompt: &str, stages: &StageTracker) -> Result<(String, Value)> {
+    use super::child_failure::{failure, stage, stage_secret, stage_secret_preserving};
+    stages.stage("model_connecting", endpoint.base_url.clone());
     let client = stage("endpoint", endpoint.pinned_client())?;
-    let body = json!({
-        "model": endpoint.model,
-        "messages": [{"role": "user", "content": prompt}],
-        "stream": true,
-    });
+    // The ceiling is advisory: the gateway may ignore it, so the decoder also
+    // stops on the byte estimate derived from the same number (§6.2/§6.7).
+    let body = chat_request_body(&endpoint.model, prompt);
     let request_bytes = stage("internal", serde_json::to_vec(&body).map_err(anyhow::Error::from))?;
     let started = Instant::now();
     // One total budget covering connect, headers and the whole stream. The
@@ -88,6 +87,7 @@ fn call_model(endpoint: &crate::adapters::model_endpoint::ModelEndpoint, token: 
     // drip-feeding endpoint could otherwise hold the owner child open past
     // the gateway exchange window and turn a slow call into an unknown run.
     let timeout = std::time::Duration::from_secs(endpoint.timeout_secs);
+    stages.stage("model_request_sent", format!("timeout={}s", endpoint.timeout_secs));
     let response = stage_secret("model_http", super::model_request::send_chat_request(
         &client,
         &format!("{}/v1/chat/completions", endpoint.base_url.trim_end_matches('/')),
@@ -96,42 +96,94 @@ fn call_model(endpoint: &crate::adapters::model_endpoint::ModelEndpoint, token: 
         timeout,
     ), token)?;
     let status = response.status();
+    stages.stage("model_http_connected", format!("HTTP {status}"));
     if status != 200 {
         return Err(failure("model_http", format!("model HTTP status {status}")));
     }
+    let mut first_delta = true;
     let mut live = |event: LiveOutput| {
-        let mut stderr = std::io::stderr().lock();
-        let _ = write_live(&mut stderr, &event);
+        match &event {
+            LiveOutput::Delta(text) if first_delta && !text.is_empty() => {
+                first_delta = false;
+                stages.stage("model_first_byte", "");
+            }
+            LiveOutput::ModelFinished => stages.stage("model_done", ""),
+            _ => {}
+        }
+        let _ = emit_live(&mut std::io::stderr().lock(), &event);
     };
-    let stream = stage_secret("model_stream", read_chat_stream(response, &mut live), token)?;
+    let stream_started = Instant::now();
+    // Preserve an inner classification: the decoder marks a token-limit stop
+    // as `model_length`, and wrapping it as the generic `model_stream` here
+    // would erase that reason before it reaches the manager.
+    let stream = stage_secret_preserving("model_stream", read_chat_stream(response, &mut live), token)?;
     let elapsed = started.elapsed().as_millis() as u64;
-    let evidence = json!({
-        "model": endpoint.model,
-        "request_sha256": evidence_digest(&request_bytes),
-        "response_sha256": stream.response_sha256,
-        "elapsed_ms": elapsed,
-        "status": status,
-    });
-    Ok((stream.content, evidence))
+    let request_prefix_ms = stream_started.saturating_duration_since(started).as_millis() as u64;
+    let ChatStream { content, response_sha256, observation } = stream;
+    // The decoder measures firsts from its own start; add the HTTP/pre-stream
+    // offset so the evidence is request-relative.
+    let first = |ms: Option<u64>| ms.map(|ms| ms + request_prefix_ms);
+    let evidence = serde_json::to_value(ModelEvidence {
+        model: endpoint.model.clone(),
+        request_sha256: evidence_digest(&request_bytes),
+        response_sha256,
+        elapsed_ms: elapsed,
+        status,
+        first_reasoning_ms: first(observation.first_reasoning_ms),
+        first_content_ms: first(observation.first_content_ms),
+        reasoning_bytes: observation.reasoning_bytes,
+        content_bytes: observation.content_bytes,
+        deltas: observation.deltas,
+        completion_tokens: observation.completion_tokens,
+        finish_reason: observation.finish_reason,
+    }).context("model evidence serialization failed")?;
+    Ok((content, evidence))
 }
 
 pub fn run_in(work_dir: &Path) -> Result<()> {
     // Every fallible step is classified at the boundary that knows the stage,
     // so a failure reaches the manager as a code instead of an empty stdout
-    // (run 02 d6f25077). The run state stays `unknown` by design: turning
-    // child failures into a `failed` state would change slot/retry/admission
-    // semantics and needs the run-lifecycle design first.
+    // (run 02 d6f25077). Only a signed terminal with verified owner exit
+    // evidence may convert a classified error into a retryable failure.
     use super::child_failure::stage;
+    let stages = StageTracker::new();
+    let _heartbeat = stages.heartbeat();
+    stages.stage("starting", "");
     let binding = stage("binding", read_binding_in(work_dir))?;
+    stages.stage("binding_loaded", format!("session={}", binding.session));
     let endpoint = stage("endpoint", load_endpoint())?;
+    stages.stage("endpoint_loaded", endpoint.base_url.clone());
     let token = stage("credential", bearer_token())?;
     let prompt = stage("internal", model_prompt_with_skills(&binding.work, &binding.skills))?;
-    let (content, evidence) = call_model(&endpoint, &token, &prompt)?;
+    stages.stage("prompt_ready", format!("{} bytes", prompt.len()));
+    let (content, mut evidence) = call_model(&endpoint, &token, &prompt, &stages)?;
+    stages.stage("model_content_received", format!("{} bytes", content.len()));
     let cleaned = stage("artifact", strip_outer_fence(&content))?;
-    let files = stage("artifact", ModelFiles::parse(cleaned, ARTIFACT_TOTAL_BUDGET))?;
+    let budget = binding.work.target_bytes.map_or(ARTIFACT_TOTAL_BUDGET, |bytes| bytes as usize);
+    let mut parse_evidence = json!({"repaired": false, "escapes": 0});
+    let files = match ModelFiles::parse(cleaned, budget) {
+        Ok(files) => files,
+        Err(error) => {
+            // §6.3-B2: only a single-file answer can be repaired by escaping its
+            // raw content; the original answer stays in evidence and a repaired
+            // result is reported as such. Anything ambiguous fails closed.
+            let target = binding.work.target_path.as_deref()
+                .with_context(|| format!("model response failed validation: {error:#}"))?;
+            let repair = stage("artifact", repair_single_file_answer(&content, target)
+                .with_context(|| format!("model response failed validation: {error:#}")))?;
+            parse_evidence = json!({"repaired": repair.repaired, "escapes": repair.escapes});
+            repair.files
+        }
+    };
+    if let Some(target) = &binding.work.target_path {
+        stage("artifact", ensure_single_target(&files, target, budget))?;
+    }
+    evidence["parse"] = parse_evidence;
+    stages.stage("artifact_writing", format!("{} files", files.files.len()));
     let workspace = binding.work_dir.join("files");
     stage("io", std::fs::create_dir_all(&workspace).map_err(anyhow::Error::from))?;
     let written = stage("io", files.write_within(&workspace))?;
+    stages.stage("artifact_written", format!("{} files", written.len()));
     // Manifest entries carry the exact shape the worker-side packaging
     // cross-checks; sizes/hashes come from the parsed model content and are
     // re-verified against disk before any admission.
@@ -144,6 +196,7 @@ pub fn run_in(work_dir: &Path) -> Result<()> {
     stage("io", serde_json::to_writer(&mut out, &report).map_err(anyhow::Error::from))?;
     stage("io", out.write_all(b"\n").map_err(anyhow::Error::from))?;
     stage("io", out.flush().map_err(anyhow::Error::from))?;
+    stages.stage("report_emitted", format!("{} files", written.len()));
     eprintln!("owner-child template=project-work-v1 session={} files={}", binding.session, written.len());
     Ok(())
 }

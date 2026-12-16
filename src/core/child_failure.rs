@@ -19,13 +19,17 @@ pub const MAX_DETAIL_BYTES: usize = 512;
 /// Every stage code a child may report. `internal` is the fallback for
 /// unclassified errors and panics, so it is deliberately not listed here;
 /// any other unknown code collapses to `internal` at the manager.
-pub const CODES: [&str; 9] = [
+/// `model_length` is the explicit `finish_reason=length` / completion-budget
+/// failure (§6.2/§6.7); it stays distinct from an unclassified `model_stream`
+/// so retry policy and guidance can tell a token-limit stop apart.
+pub const CODES: [&str; 10] = [
     "environment",
     "binding",
     "endpoint",
     "credential",
     "model_http",
     "model_stream",
+    "model_length",
     "artifact",
     "io",
     "report",
@@ -61,6 +65,17 @@ pub fn stage<T>(code: &'static str, result: Result<T>) -> Result<T> {
 pub fn stage_secret<T>(code: &'static str, result: Result<T>, secret: &str) -> Result<T> {
     result.map_err(|error| {
         anyhow::Error::new(ChildFailure { code, detail: redact(secret, &format!("{error:#}")) })
+    })
+}
+
+/// Same as [`stage_secret`], but keeps a code an inner layer already assigned
+/// (for example the stream decoder's `model_length`). Relabelling it as the
+/// outer stage would erase the distinction P2 exists to record.
+pub fn stage_secret_preserving<T>(code: &'static str, result: Result<T>, secret: &str) -> Result<T> {
+    result.map_err(|error| {
+        let detail = redact(secret, &format!("{error:#}"));
+        let code = error.downcast_ref::<ChildFailure>().map_or(code, |inner| inner.code);
+        anyhow::Error::new(ChildFailure { code, detail })
     })
 }
 
@@ -136,6 +151,53 @@ pub fn classify(error: &anyhow::Error) -> (&'static str, String) {
         Some(failure) => (failure.code, bound(&failure.detail)),
         None => ("internal", bound(&format!("{error:#}"))),
     }
+}
+
+/// How a failed run should be treated by a retry policy (§6.3-A).
+///
+/// P2 only exposes the decision; nothing dispatches a retry automatically yet.
+/// The automatic-vs-manual choice and the “two attempts per step” budget stay
+/// with the owner (appendix B).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetryClass {
+    /// A fresh request may succeed: timeout/cut stream/gateway error,
+    /// 429/5xx/connection failure, invalid artifact, unclassified internal.
+    Retryable,
+    /// Deterministic failure: a second request cannot help.
+    NotRetryable,
+    /// `model_length` directly follows another `model_length`: the same token
+    /// ceiling would truncate the retry, so stop instead (§6.7).
+    ConsecutiveLength,
+}
+
+/// Classify one failure for a future retry policy. `previous_code` is the
+/// immediately preceding failure of the same step, if any; it exists so two
+/// consecutive `length` failures can be told apart from a single one.
+pub fn classify_retry(code: &str, detail: &str, previous_code: Option<&str>) -> RetryClass {
+    match code {
+        "model_length" if previous_code == Some("model_length") => RetryClass::ConsecutiveLength,
+        "model_length" | "model_stream" | "artifact" | "internal" => RetryClass::Retryable,
+        "model_http" => match http_status(detail) {
+            // Only 429 and 5xx are worth a second request; connection
+            // failure carries no status (the request never got a response).
+            Some(status) if status == 429 || (500..=599).contains(&status) => RetryClass::Retryable,
+            Some(_) => RetryClass::NotRetryable,
+            None => RetryClass::Retryable,
+        },
+        "binding" | "endpoint" | "credential" | "environment" | "report" | "io" => RetryClass::NotRetryable,
+        // Unknown codes collapse to `internal` in the envelope; keep that
+        // fallback semantics instead of inventing a deterministic failure.
+        _ => RetryClass::Retryable,
+    }
+}
+
+/// Extract N from the owner child's `model HTTP status N` detail. Returns
+/// `None` for a connection failure, whose detail carries no status.
+pub fn http_status(detail: &str) -> Option<u16> {
+    let lower = detail.to_ascii_lowercase();
+    let rest = lower.split_once("model http status ")?.1;
+    let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+    digits.parse().ok()
 }
 
 /// Build the envelope value. Unknown codes collapse to `internal`.

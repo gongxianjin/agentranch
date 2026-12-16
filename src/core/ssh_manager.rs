@@ -4,7 +4,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{io::Read, path::Path};
 use uuid::Uuid;
-use crate::{config::{Actor, Config, ServiceLock}, core::{project_work::ProjectWork, protocol::{Envelope, PROTOCOL}, ssh_gateway::{GatewayRequest, GatewayResult, SshGatewayConfig, SshWorkerTransport, WorkerTransport, run_once}, store::{Run, Store}}};
+use crate::{config::{Actor, Config, ServiceLock}, core::{project_work::ProjectWork, protocol::{Envelope, PROTOCOL, ENVELOPE_TTL_SECS}, ssh_gateway::{GatewayRequest, GatewayResult, SshGatewayConfig, SshWorkerTransport, WorkerTransport, run_once}, store::{Run, Store}}};
 
 /// What a worker read-back reported. State is the ledger's own value; the store
 /// never invents it. The controller classifies into `TakeoverOutcome` later.
@@ -121,6 +121,20 @@ impl SshManager {
         let request=GatewayRequest::from_store(&self.store,&self.config,&run.id)?;
         super::ssh_gateway::run_once_stream(&self.config,&request,&mut self.store,transport,now,emit)
     }
+    /// Retry a project run after an explicit, evidence-backed failure. The run
+    /// id is reused with a new attempt/epoch, the project binding is preserved,
+    /// and stale reports/artifacts are dropped by `Store::retry`.
+    pub fn retry_project_stream<T:WorkerTransport>(&mut self,actor:&Actor,run_id:&str,attempt:u32,transport:&mut T,now:u64,emit:&mut dyn FnMut(super::live_output::LiveOutput))->Result<GatewayResult> {
+        ensure!(self.used_slots()? == 0,"configured worker has no available slot");
+        let run=self.store.retry(actor,run_id,attempt)?;
+        let assignment=self.store.assign_run_with_worker_artifact(now,&run.id,&self.config.worker_id,self.config.artifact_sha256.clone())?;
+        if assignment.is_none() {
+            self.store.discard_unassigned_queued_run(&run.id)?;
+            anyhow::bail!("configured worker has no available slot");
+        }
+        let request=GatewayRequest::from_store(&self.store,&self.config,&run.id)?;
+        super::ssh_gateway::run_once_stream(&self.config,&request,&mut self.store,transport,now,emit)
+    }
 
     pub fn dispatch(&mut self,actor:&Actor,now:u64)->Result<GatewayResult> {
         let mut transport=SshWorkerTransport::new(self.config.clone())?;
@@ -137,6 +151,12 @@ impl SshManager {
     pub fn used_slots(&self)->Result<u32> {
         let count:i64=self.store.db.query_row("SELECT count(*) FROM assignments WHERE node=?1 AND released=0",[&self.config.worker_id],|row|row.get(0))?;
         Ok(u32::try_from(count)?)
+    }
+    pub(super) fn slot_held(&self, run: &Run) -> Result<bool> {
+        Ok(!self.store.assignment(&run.id,run.attempt)?.context("missing direct assignment")?.released)
+    }
+    pub(super) fn action_run(&self, action:&str) -> Result<Option<Run>> {
+        self.store.action_run(action)
     }
     pub fn runs(&self)->Result<Vec<Run>> { self.store.list_runs(200) }
     /// Count every `start` frame ever enqueued on this controller, sent or not.
@@ -157,6 +177,12 @@ impl SshManager {
     pub fn takeover(&mut self,run_id:&str,query:&crate::core::store::TakeoverQuery,now:u64)->Result<Run> {
         let owner=self.store.run(run_id)?.owner;
         self.store.takeover(&owner,run_id,query,now)
+    }
+    /// Release a run whose transport was stopped by an explicit human cancel.
+    /// No exit proof is claimed; the detail records the unproven worker state.
+    pub fn user_cancel(&mut self,run_id:&str,reason:&str,now:u64)->Result<Run> {
+        let owner=self.store.run(run_id)?.owner;
+        self.store.user_cancel(&owner,run_id,reason,now)
     }
     /// Apply an abandon to the manager's durable store. No transport; the slot is
     /// released without exit proof and that fact is recorded.
@@ -195,7 +221,7 @@ impl SshManager {
         let mut query=Envelope{schema:PROTOCOL.into(),message_id:Uuid::new_v4().to_string(),
             deployment:self.store.deployment.clone(),from:"A".into(),to:node.id.clone(),
             run_id:run.id.clone(),attempt:run.attempt,epoch:run.epoch.clone(),kind:"query".into(),
-            sent_at:now,expires_at:now.saturating_add(300),
+            sent_at:now,expires_at:now.saturating_add(ENVELOPE_TTL_SECS),
             payload:json!({"schema":"run-query/1","attempt":run.attempt}),mac:String::new()};
         query.sign(&key)?;
         let mut line=serde_json::to_vec(&query)?;line.push(b'\n');
@@ -233,7 +259,7 @@ impl SshManager {
             let mut fetch=Envelope{schema:PROTOCOL.into(),message_id:Uuid::new_v4().to_string(),
                 deployment:self.store.deployment.clone(),from:"A".into(),to:node.id.clone(),
                 run_id:run.id.clone(),attempt:run.attempt,epoch:run.epoch.clone(),kind:"fetch".into(),
-                sent_at:now,expires_at:now.saturating_add(300),
+                sent_at:now,expires_at:now.saturating_add(ENVELOPE_TTL_SECS),
                 payload:json!({"schema":"run-frame-fetch/1","message_id":message_id,"offset":offset,"max_bytes":CHUNK}),mac:String::new()};
             fetch.sign(&key)?;
             let mut line=serde_json::to_vec(&fetch)?;line.push(b'\n');

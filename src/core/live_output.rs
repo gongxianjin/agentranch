@@ -2,6 +2,8 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+use std::time::{Duration, Instant};
 use super::owner_producer::StreamReadOutcome;
 
 pub const MAX_TEXT_BYTES: usize = 1_048_576;
@@ -12,6 +14,20 @@ pub const MAX_TEXT_BYTES: usize = 1_048_576;
 pub const MAX_STREAM_BYTES: usize = 16 * MAX_TEXT_BYTES;
 const PREFIX: &[u8] = b"AO-LIVE ";
 const MAX_LINE: usize = 64 * 1024;
+/// Heartbeat cadence while a worker-side stage is waiting on I/O.
+pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3);
+
+/// One worker-side stage marker. The manager assigns wall-clock receipt time
+/// and sequence; `elapsed_ms` is relative to the worker's own start, so a
+/// stuck stage is visible even before any heartbeat.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageEvent {
+    pub stage: String,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub detail: String,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "text", rename_all = "snake_case", deny_unknown_fields)]
@@ -20,6 +36,70 @@ pub enum LiveOutput {
     Delta(String),
     ModelFinished,
     Error(String),
+    /// Transported in the same `AO-LIVE` line channel as model text, so the
+    /// existing tee parser needs no new socket or protocol negotiation.
+    Stage(StageEvent),
+}
+
+/// Serialize heartbeat and stage writes against model deltas: every live line
+/// must stay byte-atomic even when a heartbeat thread and the SSE reader write
+/// concurrently.
+static LIVE_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Write one live event to the worker's stderr under the shared line lock.
+pub fn emit_live(output: &mut impl Write, event: &LiveOutput) -> Result<()> {
+    let _guard = LIVE_WRITE_LOCK.lock().map_err(|_| anyhow::anyhow!("live output lock poisoned"))?;
+    write_live(output, event)
+}
+
+/// Worker-side stage state: records the current stage and emits periodic
+/// heartbeats so the manager can distinguish "slow" from "silently stuck".
+pub struct StageTracker {
+    started: Instant,
+    current: Arc<Mutex<String>>,
+    stop: Arc<AtomicBool>,
+}
+impl StageTracker {
+    pub fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            current: Arc::new(Mutex::new("starting".into())),
+            stop: Arc::new(AtomicBool::new(false)),
+        }
+    }
+    pub fn stage(&self, stage: &str, detail: impl Into<String>) {
+        if let Ok(mut current) = self.current.lock() { *current = stage.to_owned(); }
+        let event = StageEvent {
+            stage: stage.to_owned(),
+            elapsed_ms: self.started.elapsed().as_millis() as u64,
+            detail: detail.into(),
+        };
+        let _ = emit_live(&mut std::io::stderr().lock(), &LiveOutput::Stage(event));
+    }
+    /// Spawn the heartbeat thread; dropping the handle stops it.
+    pub fn heartbeat(&self) -> Heartbeat {
+        let stop = Arc::clone(&self.stop);
+        let current = Arc::clone(&self.current);
+        let started = self.started;
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(HEARTBEAT_INTERVAL);
+                if stop.load(Ordering::Relaxed) { break; }
+                let stage = current.lock().map(|value| value.clone()).unwrap_or_default();
+                let event = StageEvent {
+                    stage: "heartbeat".into(),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    detail: stage,
+                };
+                let _ = emit_live(&mut std::io::stderr().lock(), &LiveOutput::Stage(event));
+            }
+        });
+        Heartbeat { stop: Arc::clone(&self.stop) }
+    }
+}
+pub struct Heartbeat { stop: Arc<AtomicBool> }
+impl Drop for Heartbeat {
+    fn drop(&mut self) { self.stop.store(true, Ordering::Relaxed); }
 }
 
 /// A complete line is the only boundary interpreted as model output.

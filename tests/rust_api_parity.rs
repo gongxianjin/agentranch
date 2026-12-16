@@ -20,13 +20,14 @@ use std::{
 const READINESS_BLOCKER: &str =
     "真实节点未通过当前签名 readiness probe/ready；配置有效不等于可派工";
 
-const PROJECT_KEYS: [&str; 15] = [
+const PROJECT_KEYS: [&str; 16] = [
     "id",
     "name",
     "phase",
     "project_path",
     "product_path",
     "document",
+    "plan",
     "tasks",
     "actions",
     "blockers",

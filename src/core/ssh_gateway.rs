@@ -69,11 +69,11 @@ impl SshGatewayConfig {
         ensure!(self.schema=="native-ssh-gateway/1","unsupported gateway schema");
         ensure!(crate::config::valid_id(&self.deployment)&&crate::config::valid_id(&self.worker_id),"invalid gateway identity");
         ensure!(safe_host(&self.host)&&safe_user(&self.user)&&self.user!="root","ordinary user and explicit safe host required");
-        ensure!(self.port>0&&(1..=300).contains(&self.timeout_secs),"invalid SSH port/timeout");
+        ensure!(self.port>0&&(1..=super::protocol::GATEWAY_TIMEOUT_SECS).contains(&self.timeout_secs),"invalid SSH port/timeout");
         match (self.launch_mode, self.expected_worker_timeout_secs) {
             (GatewayLaunchMode::Direct, None) => {},
             (GatewayLaunchMode::DelegatedUserService, Some(worker)) => {
-                ensure!((1..=270).contains(&worker), "expected worker timeout must be 1..270");
+                ensure!((1..=super::protocol::WORKER_TIMEOUT_SECS).contains(&worker), "expected worker timeout must be 1..630");
                 ensure!(self.timeout_secs >= worker + DELEGATED_GRACE_SECS + DELEGATED_SETUP_SECS + DELEGATED_STOP_SECS + DELEGATED_LOCAL_SECS, "outer timeout must be at least worker timeout + 30");
             }
             _ => anyhow::bail!("expected_worker_timeout_secs is required only for delegated mode"),
@@ -292,7 +292,15 @@ fn build_remote_command(config:&SshGatewayConfig)->Result<String>{
 pub struct GatewayRequest {pub identity:ExecutionIdentity,pub start:Envelope}
 impl GatewayRequest {
     pub fn from_store(store:&Store,config:&SshGatewayConfig,run_id:&str)->Result<Self>{
-        let start=store.pending_outbox(100)?.into_iter().find(|(_,m)|m.run_id==run_id&&m.kind=="start").context("pending signed start missing")?.1;
+        // Retained start frames include earlier attempts of the same run.
+        let run=store.run(run_id)?;
+        let raw:String=store.db.query_row(
+            "SELECT body FROM outbox WHERE sent=0 AND json_extract(body,'$.run_id')=?1
+             AND json_extract(body,'$.attempt')=?2 AND json_extract(body,'$.epoch')=?3
+             AND json_extract(body,'$.kind')='start' ORDER BY rowid DESC LIMIT 1",
+            rusqlite::params![run_id,run.attempt,run.epoch],|row|row.get(0))
+            .context("pending signed start missing")?;
+        let start:Envelope=serde_json::from_str(&raw)?;
         let mut identity=start.execution_identity()?;
         identity.session=Some(start.payload["session"].as_str().map(str::to_owned).unwrap_or_else(||format!("native-{}",start.message_id)));
         ensure!(start.to==config.worker_id,"start worker route mismatch");
@@ -495,7 +503,8 @@ fn admitted_result(store:&Store,request:&GatewayRequest)->Result<Option<GatewayR
     let run=store.run(&request.identity.run_id)?;
     let assignment=store.assignment(&run.id,run.attempt)?.context("gateway assignment missing")?;
     Ok((assignment.released&&run.detail["owner_admission"]=="admitted").then(||GatewayResult{
-        run_id:run.id.clone(),status:run.status,reason:None,launch:None,terminal:None,slot_reserved:false}))
+        reason:if run.status=="failed" {run.detail["reason"].as_str().map(str::to_owned)} else {None},
+        run_id:run.id.clone(),status:run.status,launch:None,terminal:None,slot_reserved:false}))
 }
 fn consume_events(raw:&[u8],request:&GatewayRequest,store:&mut Store,now:u64,result:&mut GatewayResult)->Result<()> {
     ensure!(raw.len()<=1024*1024,"worker output exceeds 1MiB");
@@ -551,7 +560,12 @@ pub fn run_once_stream<T:WorkerTransport>(config:&SshGatewayConfig,request:&Gate
             let consumed=consume_events(&output.stdout,request,store,arrival,&mut result);
             if let Some(mut admitted)=admitted_result(store,request)? {
                 admitted.launch=result.launch;admitted.terminal=result.terminal;
-                admitted.reason=consumed.err().map(|error|format!("rejected post-terminal event: {error:#}"));return Ok(admitted);
+                if let Err(error)=consumed {
+                    let reason=admitted.reason.get_or_insert_with(String::new);
+                    if !reason.is_empty(){reason.push_str("; ");}
+                    reason.push_str(&format!("rejected post-terminal event: {error:#}"));
+                }
+                return Ok(admitted);
             }
             match consumed {Err(error)=>format!("worker admission rejected: {error:#}"),Ok(())=>output.failure.unwrap_or_else(||format!("terminal incomplete; SSH exit {:?}",output.exit_code))}
         }

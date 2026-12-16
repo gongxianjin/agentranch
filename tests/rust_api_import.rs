@@ -477,9 +477,11 @@ fn bridge_cleans_staging_only_after_the_real_receipt() {
 
     fake.deliver(request_id, Ok(json!({"imported": true})));
     bridge.poll();
+    let directory = staged.parent().unwrap().to_path_buf();
     wait_gone(&staged);
+    wait_gone(&directory);
     assert!(
-        !staged.parent().unwrap().exists(),
+        !directory.exists(),
         "the per-request staging directory is removed with the file"
     );
 }

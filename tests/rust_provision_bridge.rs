@@ -2,8 +2,8 @@ use agentranch::config::Mode;
 use agentranch::core::{
     provision::{
         decode_result_frame, decode_result_frame_in_dir_with_attempt, encode_request_frame,
-        encode_request_frame_with_output_dir, exchange_process, HelperOutput,
-        ProvisionBridge, ProvisioningContext,
+        encode_request_frame_with_output_dir, exchange_process, helper_timeout_from, read_progress,
+        HelperOutput, ProvisionBridge, ProvisioningContext,
     },
     service::{ProvisionRequest, ServiceHandle, ServiceOptions, UiCommand},
     provision::{Provisioner, ProvisionResult, ProvisionFailure},
@@ -230,6 +230,56 @@ fn non_json_helper_output_is_rejected_without_gateway_side_effects() {
 }
 
 #[test]
+fn request_frame_carries_bounded_resume_and_cleanup_roots() {
+    let root = tempfile::tempdir().unwrap();
+    let context = ProvisioningContext::new(root.path().join("attempt"))
+        .unwrap()
+        .with_reuse(
+            vec!["/home/operator/cross-runtime-resume".into()],
+            vec!["/home/operator/cross-runtime-clean".into()],
+        )
+        .unwrap();
+    let frame = encode_request_frame_with_output_dir(&request(), &context).unwrap();
+    let text = String::from_utf8_lossy(&frame[..]);
+    assert!(text.contains("\"resume_roots\":[\"/home/operator/cross-runtime-resume\"]"));
+    assert!(text.contains("\"cleanup_roots\":[\"/home/operator/cross-runtime-clean\"]"));
+
+    let bad = ProvisioningContext::new(root.path().join("attempt-bad"))
+        .unwrap()
+        .with_reuse(vec!["/etc/passwd".into()], Vec::new());
+    assert!(bad.is_err(), "a non-staging root must be rejected before encoding");
+}
+
+#[test]
+fn progress_tail_reports_the_last_valid_stage_and_bytes() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("progress.jsonl"), concat!(
+        "{\"schema\":\"ao-provision-progress/1\",\"stage\":\"connect\",\"elapsed_ms\":1}\n",
+        "not-json\n",
+        "{\"schema\":\"other\",\"stage\":\"upload\"}\n",
+        "{\"schema\":\"ao-provision-progress/1\",\"stage\":\"upload\",\"file\":\"aw-cli\",\"bytes\":5668864,\"total\":7431784,\"elapsed_ms\":95000,\"remote_root\":\"/home/operator/cross-runtime-abc123\"}\n",
+    )).unwrap();
+    let progress = read_progress(root.path()).expect("last valid line");
+    assert_eq!(progress.stage, "upload");
+    assert_eq!(progress.file.as_deref(), Some("aw-cli"));
+    assert_eq!(progress.bytes, Some(5_668_864));
+    assert_eq!(progress.total, Some(7_431_784));
+    assert_eq!(progress.remote_root.as_deref(), Some("/home/operator/cross-runtime-abc123"));
+    assert!(read_progress(&root.path().join("missing")).is_none());
+}
+
+#[test]
+fn helper_timeout_defaults_to_the_documented_stage_sum_and_is_bounded() {
+    assert_eq!(helper_timeout_from(None), Duration::from_secs(560));
+    assert_eq!(helper_timeout_from(Some("299")), Duration::from_secs(560));
+    assert_eq!(helper_timeout_from(Some("300")), Duration::from_secs(560));
+    assert_eq!(helper_timeout_from(Some("560")), Duration::from_secs(560));
+    assert_eq!(helper_timeout_from(Some("1800")), Duration::from_secs(1800));
+    assert_eq!(helper_timeout_from(Some("1801")), Duration::from_secs(560));
+    assert_eq!(helper_timeout_from(Some("not-a-number")), Duration::from_secs(560));
+}
+
+#[test]
 fn helper_budget_covers_the_internal_provisioning_stage_window() {
     // Root authentication/discovery (15s), ordinary-user connection (15s),
     // upload (30s), and remote preflight (30s) must fit inside the outer
@@ -323,6 +373,7 @@ fn blocked_helper_result_maps_to_blocked_and_does_not_create_gateway() {
         "next_step": "先生成完整 gateway config"
     }));
     assert_eq!(result.code, "blocked");
+    assert!(result.message.contains("helper_not_wired"), "stage code must stay visible: {}", result.message);
     assert!(result.next_step.contains("gateway"));
 
     let temp = tempfile::tempdir().unwrap();

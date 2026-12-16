@@ -20,7 +20,7 @@ impl WorkerSubmitGate {
         if pending.contains("worker-provision") { return Self::Preparing; }
         let project_runs = || snapshot.runs.iter().filter(|view| view.run.template == "project-work-v1");
         if project_runs().any(|view| view.run.status == "unknown") { return Self::Unknown; }
-        if project_runs().any(|view| !matches!(view.run.status.as_str(), "done" | "failed" | "cancelled")) {
+        if project_runs().any(|view| !agentranch::core::store::is_terminal_status(&view.run.status)) {
             return Self::Executing;
         }
         if pending.has_project_work_submit() { return Self::Submitting; }

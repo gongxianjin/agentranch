@@ -29,7 +29,7 @@ fn work() -> ProjectWork {
     let text="# 设计\n成都遛娃静态页（示例数据）。".to_string();
     let document=ConfirmedDocument{version:1,sha256:hex::encode(Sha256::digest(text.as_bytes())),text};
     let tasks=vec![WorkTask{id:"t1".into(),title:"实现静态页".into(),description:"按设计文档生成 index.html/css/style.css/js/data.js/js/app.js".into(),acceptance:"包含设计 §5 稳定选择器；总大小 ≤16KB".into(),depends_on:vec![],review:"approved".into(),reason:None}];
-    ProjectWork{schema:"project-work/1".into(),project_id:"cdlw-demo".into(),action_id:"a1".into(),stage:ProjectStage::Develop,document,tasks,target_task:Some("t1".into()),repair_reason:None,repair_round:0,test_spec:None,artifact:None}
+    ProjectWork{schema:"project-work/1".into(),project_id:"cdlw-demo".into(),action_id:"a1".into(),stage:ProjectStage::Develop,document,tasks,target_task:Some("t1".into()),repair_reason:None,repair_round:0,test_spec:None,artifact:None,target_path:None,target_bytes:None,completed_files:vec![]}
 }
 #[test]
 fn gateway_request_supports_project_work_template() {
@@ -82,7 +82,7 @@ fn ssh_manager_open_accepts_project_work_capable_worker() {
     let text="# 设计\n成都遛娃静态页。".to_string();
     let document=ConfirmedDocument{version:1,sha256:hex::encode(Sha256::digest(text.as_bytes())),text};
     let tasks=vec![WorkTask{id:"t1".into(),title:"实现静态页".into(),description:"生成静态文件".into(),acceptance:"稳定选择器齐全".into(),depends_on:vec![],review:"approved".into(),reason:None}];
-    let work=ProjectWork{schema:"project-work/1".into(),project_id:"cdlw-demo".into(),action_id:"a1".into(),stage:ProjectStage::Develop,document,tasks,target_task:Some("t1".into()),repair_reason:None,repair_round:0,test_spec:None,artifact:None};
+    let work=ProjectWork{schema:"project-work/1".into(),project_id:"cdlw-demo".into(),action_id:"a1".into(),stage:ProjectStage::Develop,document,tasks,target_task:Some("t1".into()),repair_reason:None,repair_round:0,test_spec:None,artifact:None,target_path:None,target_bytes:None,completed_files:vec![]};
     serde_json::to_writer_pretty(std::fs::File::create(base.join("controller.json")).unwrap(),&json!({
         "schema":"ao-reason-config/1","mode":"real","deployment":"dispatch-test","role":"controller",
         "state_dir":"state","nodes":[{"id":"B","address":"B","key_file":"worker.key","slots":1,

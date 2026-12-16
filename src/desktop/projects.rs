@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, path::PathBuf, time::{Instant, SystemTime, UNIX
 use agentranch::core::service::{AppSnapshot, LiveOutputEvent, ProjectSnapshot, RunView, ServiceError, UiCommand};
 use super::project_activity::ProjectActivity;
 use eframe::egui::{self, RichText};
-use super::{action::{action, action_step}, pending::Pending, theme, worker_submit::WorkerSubmitGate};
+use super::{action::{action, action_step}, components, pending::Pending, theme, worker_submit::WorkerSubmitGate};
 
 // Step indexes: the current step's main control renders as the primary
 // (brand-filled) button; the same control on non-current steps stays an
@@ -46,6 +46,36 @@ fn action_state_label(state: &str) -> &str {
         _ => state,
     }
 }
+
+/// Display-only step state derived from the persisted progress checkpoint and
+/// the current step's run status (unknown must not read as "running").
+fn plan_step_status(progress: Option<&agentranch::core::direct_work::Progress>, index: usize, run_status: Option<&str>) -> &'static str {
+    let Some(progress) = progress else { return "待提交"; };
+    if index < progress.completed.len() { return "已完成"; }
+    if index != progress.completed.len() { return "待执行"; }
+    if progress.failed.is_some() { return "失败，可重试"; }
+    if progress.active.is_some() {
+        return match run_status {
+            Some("unknown") => "结果未知，需核实",
+            Some("cancel_pending") => "取消未决",
+            _ => "执行中",
+        };
+    }
+    match run_status {
+        Some("abandoned") | Some("cancelled") => "已放弃，可继续",
+        _ => "待执行",
+    }
+}
+/// §6.1: 1–8 legal, unique paths. Mirrors the core gate for display only.
+fn plan_valid(plan: &[agentranch::core::direct_work::PlanStep]) -> bool {
+    if plan.is_empty() || plan.len() > agentranch::core::direct_work::MAX_STEPS { return false; }
+    let mut seen = std::collections::BTreeSet::new();
+    plan.iter().all(|step| {
+        agentranch::core::direct_work::validate_plan_path(&step.path).is_ok()
+            && seen.insert(step.path.to_ascii_lowercase())
+    })
+}
+
 
 /// Wizard rail steps in fixed order. Markers are derived from the persisted
 /// phase only — the rail is display-only and never gates.
@@ -115,15 +145,19 @@ fn project_list_status(work_run: Option<&RunView>, activity: Option<&ProjectActi
         Some("done") => Some("任务：已完成".into()),
         Some("failed") => Some("任务：失败".into()),
         Some("cancelled") => Some("任务：已取消".into()),
+        Some("abandoned") => Some("任务：已放弃，名额已释放".into()),
         Some("unknown") => {
-            let cause: String = work_run
+            // The progress note ends the reason and a reason can be long, so
+            // the next step is read from the whole text; only the shown part
+            // is shortened.
+            let reason = work_run
                 .and_then(|view| view.run.detail.get("reason"))
                 .and_then(|value| value.as_str())
-                .map(|text| text.chars().take(400).collect())
                 .unwrap_or_default();
+            let cause: String = reason.chars().take(400).collect();
             Some(if cause.is_empty() {
                 "任务：结果未知，名额保留".into()
-            } else if let Some(hint) = agentranch::core::service::unknown_next_step(&cause) {
+            } else if let Some(hint) = agentranch::core::service::unknown_next_step(reason) {
                 format!("任务：结果未知，名额保留；原因：{cause}。下一步：{hint}")
             } else {
                 format!("任务：结果未知，名额保留；原因：{cause}")
@@ -142,6 +176,8 @@ pub struct Projects {
     config_path: String,
     review_reasons: BTreeMap<String, String>,
     repair_reason: String,
+    /// Unsaved file-plan edit per project id; absent means "show the stored plan".
+    plan_edits: BTreeMap<String, String>,
     receipts_view: Vec<(String, String)>,
     output: Option<ProjectActivity>,
     reveal_output: bool,
@@ -150,7 +186,7 @@ pub struct Projects {
 }
 impl Default for Projects {
     fn default() -> Self {
-        Self { selected: None, name: "新项目".into(), path: String::new(), config_path: String::new(), review_reasons: BTreeMap::new(), repair_reason: String::new(), receipts_view: Vec::new(), output: None, reveal_output: false, #[cfg(windows)] picker: None }
+        Self { selected: None, name: "新项目".into(), path: String::new(), config_path: String::new(), review_reasons: BTreeMap::new(), repair_reason: String::new(), plan_edits: BTreeMap::new(), receipts_view: Vec::new(), output: None, reveal_output: false, #[cfg(windows)] picker: None }
     }
 }
 
@@ -163,10 +199,25 @@ impl Projects {
     pub fn apply_live(&mut self, event: LiveOutputEvent) {
         if let Some(output) = &mut self.output { output.apply(event); }
     }
+    /// Hand the "取消运行" click to the workbench so it can flip the live
+    /// transport's cancel flag directly (the service loop is blocked).
+    pub fn take_cancel_request(&mut self) -> Option<String> {
+        self.output.as_mut().and_then(|output| output.take_cancel_request())
+    }
     pub fn finish_live(&mut self, request_id: u64, result: &Result<serde_json::Value, ServiceError>) {
         if let Some(output) = &mut self.output { output.finish(request_id, result, Instant::now()); }
     }
+    /// The ledger accepted abandoning this project's task, so the slot it held
+    /// is released. Only that receipt reopens the session-local submit barrier
+    /// an `unknown` receipt closed; a repaint or a re-prepared Worker does not.
+    pub fn release_live(&mut self, project_id: &str) {
+        if let Some(output) = self.output.as_mut().filter(|output| output.project_id == project_id) { output.mark_abandoned(); }
+    }
     fn render_live(&mut self, ui: &mut egui::Ui, project_id: &str, work_run: Option<&RunView>) {
+        if self.output.as_ref().is_none_or(|output| output.project_id != project_id) && work_run.is_some() {
+            Self::render_output_empty(ui, Some(true));
+            return;
+        }
         if let Some(output) = self.output.as_mut().filter(|output| output.project_id == project_id) {
             if let Some(view) = work_run {
                 output.render_with_published_status(ui, Instant::now(), Some(view.run.status.as_str()));
@@ -260,7 +311,13 @@ impl Projects {
                 ui.label("最终任务结果：已取消");
                 ui.label("准入状态：未准入");
                 ui.label(format!("产物目录：{}", artifact_dir.unwrap_or("尚未物化")));
-                ui.label("回执提示：以最终取消回执为准");
+                ui.label("回执提示：以最终取消回执为准；可直接提交继续未完成步骤（需等旧任务结束）");
+            }
+            "abandoned" => {
+                ui.label("最终任务结果：已放弃");
+                ui.label("准入状态：未准入");
+                ui.label("产物目录：尚未物化");
+                ui.label("回执提示：名额已释放；可直接提交继续未完成步骤（需等旧任务结束）");
             }
             "unknown" => {
                 ui.label("最终任务结果：结果未知");
@@ -307,10 +364,10 @@ impl Projects {
             ui.separator();
             egui::ScrollArea::vertical().id_salt("project-list-scroll").show(ui, |ui| {
                 for project in &snapshot.projects {
-                    let work_run = snapshot.runs.iter().find(|view| {
+                    let work_run = snapshot.runs.iter().filter(|view| {
                         view.run.template == "project-work-v1"
                             && view.run.detail["project_work"]["project_id"] == project.id
-                    });
+                    }).max_by_key(|view| view.run.detail["created_at"].as_u64().unwrap_or(0));
                     let activity = self.output.as_ref().filter(|output| output.project_id == project.id);
                     let status = project_list_status(work_run, activity)
                         .map(|status| format!("\n{status}")).unwrap_or_default();
@@ -364,12 +421,8 @@ impl Projects {
     /// The create form itself lives only in the left rail (single widget id);
     /// this card duplicates no control, it orients and points there.
     fn welcome(&mut self, ui: &mut egui::Ui) {
-        ui.heading(RichText::new("欢迎使用 agentranch").color(theme::BRAND).size(24.));
-        ui.label("从定稿设计文档开始：把已经写好的设计交给系统，它负责拆分、真实执行开发与测试，你负责审核和最终验收。");
-        ui.add_space(6.);
-        theme::card(ui, |ui| {
-            ui.set_min_width(ui.available_width() * 0.95);
-            ui.strong(RichText::new("第 1 步 · 新建项目").color(theme::BRAND).size(19.));
+        components::page_header(ui, "欢迎使用 agentranch", "从定稿设计文档开始：把已经写好的设计交给系统，它负责拆分、真实执行开发与测试，你负责审核和最终验收。");
+        components::section(ui, "第 1 步 · 新建项目", |ui| {
             ui.label(step_intro(0));
             ui.label(RichText::new("现在做：在左侧“项目名称”填入名字，点“新建项目”").color(theme::BRAND));
         });
@@ -389,40 +442,93 @@ impl Projects {
 
     fn detail_novice(&mut self, ui: &mut egui::Ui, project: &ProjectSnapshot, snapshot: &AppSnapshot, pending: &Pending, commands: &mut Vec<(String, UiCommand)>) {
         let id = &project.id;
-        ui.heading(&project.name);
-        ui.label(RichText::new("普通项目路径：确认设计文档后，直接提交到当前 Worker。").color(theme::BRAND));
+        components::page_header(ui, &project.name, "普通项目路径：确认设计文档后，直接提交到当前 Worker。");
         let document_ready = project.document.as_ref().is_some_and(|document| document.confirmed);
-        let work_run = snapshot.runs.iter().find(|run| {
+        let work_run = snapshot.runs.iter().filter(|run| {
             run.run.template == "project-work-v1"
                 && run.run.detail["project_work"]["project_id"] == project.id
+                && project.document.as_ref().is_some_and(|document| {
+                    let run_document = &run.run.detail["project_work"]["document"];
+                    document.confirmed && (run_document.is_null()
+                        || (run_document["version"] == document.version
+                            && run_document["sha256"] == document.sha256))
+                })
+        }).max_by_key(|run| run.run.detail["created_at"].as_u64().unwrap_or(0));
+        let progress = project.direct.as_ref();
+        let has_unfinished_progress = progress.is_some_and(|progress| {
+            progress.active.is_some() || progress.pending_save.is_some() || !progress.finished()
         });
-        let active_work = work_run.is_some_and(|run| !matches!(run.run.status.as_str(), "done" | "failed" | "cancelled"));
+        let active_work = work_run.is_some_and(|run| !agentranch::core::store::is_terminal_status(&run.run.status));
         let worker_gate = WorkerSubmitGate::from_snapshot(snapshot, pending);
         let any_live_task = self.output.as_ref().is_some_and(|output| {
             output.task_status.as_deref().is_none_or(|status| status == "unknown")
         });
+        let resumable = work_run.is_some_and(|run| matches!(run.run.status.as_str(), "abandoned" | "cancelled"));
+        // §6.1: old projects confirmed before the file plan existed get the same
+        // deterministic proposal the core would generate at submit time.
+        let display_plan = if project.plan.is_empty() {
+            project.document.as_ref().filter(|document| document.confirmed)
+                .map(|document| agentranch::core::direct_work::propose_plan(&document.text))
+                .unwrap_or_default()
+        } else {
+            project.plan.clone()
+        };
+        let plan_ok = plan_valid(&display_plan);
         let can_submit = worker_gate == WorkerSubmitGate::Ready
             && document_ready
-            && work_run.is_none()
-            && !any_live_task;
+            && plan_ok
+            && !any_live_task
+            && progress.is_none_or(|progress| progress.pending_save.is_none())
+            && (work_run.is_none() || resumable || (has_unfinished_progress && work_run.is_some_and(|run| run.run.status == "done")));
+        let can_restore = document_ready && progress.is_some_and(|progress| progress.pending_save.is_some())
+            && !any_live_task && (work_run.is_none() || resumable || work_run.is_some_and(|run| run.run.status == "done"));
 
-        ui.group(|ui| {
-            ui.set_min_width(ui.available_width());
-            ui.strong("进度");
-            ui.horizontal_wrapped(|ui| {
-                let steps = [("①", "新建项目", true), ("②", "定稿设计", document_ready), ("③", "提交项目", work_run.is_some_and(|run| run.run.status == "done"))];
-                for (index, (marker, label, done)) in steps.iter().enumerate() {
-                    if index > 0 { ui.label(RichText::new("→").weak()); }
-                    let shown = if *done { "✓" } else if (index == 1 && !document_ready) || (index == 2 && document_ready && work_run.is_none()) { "▶" } else { marker };
-                    ui.label(RichText::new(format!("{shown} {label}")));
-                }
-            });
+        // At-a-glance facts before the step rail: document, worker gate, task.
+        ui.horizontal_wrapped(|ui| {
+            components::stat_tile(ui, "设计文档",
+                if document_ready { "已确认" } else { "待确认" },
+                if document_ready { "可以提交" } else { "导入后核对内容" },
+                if document_ready { theme::OK_GREEN } else { theme::WARN });
+            let (worker_value, worker_hint, worker_tone) = match worker_gate {
+                WorkerSubmitGate::Ready => ("已连接", "可提交项目", theme::OK_GREEN),
+                WorkerSubmitGate::Preparing | WorkerSubmitGate::Submitting => ("准备中", "等待回执", theme::WARN),
+                WorkerSubmitGate::Unknown | WorkerSubmitGate::Occupied => ("名额占用", "未自动重跑", theme::WARN),
+                WorkerSubmitGate::SessionExpired => ("会话超时", "重新准备 Worker", theme::WARN),
+                _ => ("未就绪", "打开连接设置", theme::MUTED),
+            };
+            components::stat_tile(ui, "Worker", worker_value, worker_hint, worker_tone);
+            let (task_value, task_hint, task_tone) = match work_run.map(|run| run.run.status.as_str()) {
+                None => ("未提交", "确认文档后提交", theme::MUTED),
+                Some("done") => ("已完成", "核对产物与回执", theme::OK_GREEN),
+                Some("failed") => ("失败", "查看回执", theme::WARN),
+                Some("cancelled") => ("已取消", "以回执为准", theme::MUTED),
+                Some("abandoned") => ("已放弃", "名额已释放", theme::MUTED),
+                Some("unknown") => ("结果未知", "名额保留", theme::WARN),
+                Some(_) => ("执行中", "查看阶段时间线", theme::BRAND),
+            };
+            components::stat_tile(ui, "当前任务", task_value, task_hint, task_tone);
+        });
+        ui.add_space(10.);
+
+        components::section(ui, "进度", |ui| {
+            components::stepper(ui, &[
+                ("新建项目", true, false),
+                ("定稿设计", document_ready, !document_ready),
+                ("提交项目", work_run.is_some_and(|run| run.run.status == "done"), document_ready && work_run.is_none()),
+            ]);
+            ui.add_space(6.);
             ui.label(RichText::new(if !document_ready {
                 "现在做：导入设计文档，核对内容后确认上传版本"
+            } else if !plan_ok {
+                "现在做：修正“文件清单”中的路径，再做提交（每步只写一个文件，1–8 个文件）"
             } else if any_live_task || active_work {
                 "现在做：已有项目任务执行中或结果未知；查看项目列表的执行状态，不会自动重跑"
+            } else if resumable {
+                "现在做：点“提交项目”继续未完成步骤；若旧任务仍在 Worker 上，会等待其结束（最多 690 秒）"
+            } else if has_unfinished_progress {
+                "现在做：继续开发当前文档版本的剩余步骤；已完成步骤不会重跑"
             } else if work_run.is_some() {
-                "现在做：查看结果核对和操作回执；如需再次执行，请新建项目"
+                "现在做：查看结果核对和操作回执；已完成版本不会自动重跑"
             } else if worker_gate != WorkerSubmitGate::Ready {
                 worker_gate.blocking_guidance()
             } else {
@@ -432,29 +538,138 @@ impl Projects {
 
         self.render_live(ui, id, work_run);
 
-        theme::card(ui, |ui| {
-            ui.set_min_width(ui.available_width() * 0.95);
+        components::section(ui, "定稿设计", |ui| {
             self.step_body(ui, 1, project, pending, commands);
         });
 
-        theme::card(ui, |ui| {
-            ui.set_min_width(ui.available_width() * 0.95);
-            ui.strong(RichText::new("项目提交").color(theme::BRAND).size(19.));
+        // §6.1: the file plan is the step list. Each step writes exactly one
+        // planned file; paths are fixed before execution starts.
+        if document_ready {
+            components::section(ui, "文件清单（每步只写一个文件）", |ui| {
+                let progress = project.direct.as_ref();
+                if display_plan.is_empty() {
+                    ui.label(RichText::new("尚未生成文件清单；请在下方每行填一个文件路径。").color(theme::WARN));
+                }
+                for (index, step) in display_plan.iter().enumerate() {
+                    let invalid = agentranch::core::direct_work::validate_plan_path(&step.path).is_err();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(format!("{}. {}", index + 1, step.path))
+                            .color(if invalid { theme::WARN } else { theme::TEXT }));
+                        if !step.responsibility.trim().is_empty() {
+                            ui.small(&step.responsibility);
+                        }
+                        ui.small(RichText::new(plan_step_status(progress, index,
+                            work_run.map(|run| run.run.status.as_str()))).color(theme::MUTED));
+                    });
+                    if let Some(step) = progress.and_then(|progress| progress.completed.get(index)) {
+                        if step.evidence.as_ref().is_some_and(|evidence| evidence.repaired) {
+                            ui.small(RichText::new("已修复 JSON 转义").color(theme::WARN));
+                        }
+                        if !step.static_references.is_empty() {
+                            ui.label(RichText::new(format!("静态引用未解析：{}", step.static_references.join("、")))
+                                .color(theme::WARN));
+                        }
+                    }
+                }
+                let can_edit = progress.is_none_or(|progress| {
+                    progress.completed.is_empty() && progress.active.is_none()
+                        && progress.pending_save.is_none() && progress.failed.is_none()
+                });
+                if can_edit {
+                    let mut buffer = self.plan_edits.get(id).cloned().unwrap_or_else(|| {
+                        display_plan.iter().map(|step| step.path.clone()).collect::<Vec<_>>().join("\n")
+                    });
+                    ui.add_space(4.);
+                    ui.label("提交前可修改：每行一个文件路径，行顺序就是执行步骤。");
+                    let response = ui.add(egui::TextEdit::multiline(&mut buffer)
+                        .desired_rows(display_plan.len().max(1)).desired_width(f32::INFINITY));
+                    if response.changed() {
+                        self.plan_edits.insert(id.clone(), buffer.clone());
+                    }
+                    let paths: Vec<String> = buffer.lines().map(str::trim)
+                        .filter(|line| !line.is_empty()).map(str::to_owned).collect();
+                    let paths_valid = (1..=agentranch::core::direct_work::MAX_STEPS).contains(&paths.len()) && {
+                        let mut seen = std::collections::BTreeSet::new();
+                        paths.iter().all(|path| agentranch::core::direct_work::validate_plan_path(path).is_ok()
+                            && seen.insert(path.to_ascii_lowercase()))
+                    };
+                    if !paths_valid {
+                        ui.label(RichText::new("清单需要 1–8 个合法且不重复的路径：字母数字和 . _ -，可用 / 分目录，不能以 / 开头。").color(theme::WARN));
+                    }
+                    action(ui, pending, commands, "保存文件清单", paths_valid,
+                        &format!("project:{id}:plan"), format!("plan-save:{id}"),
+                        UiCommand::ProjectPlanSet { project_id: id.clone(), paths });
+                }
+            });
+        }
+
+        components::section(ui, "项目提交", |ui| {
             Self::render_result_summary(ui, work_run);
             if work_run.is_none() && can_submit {
                 ui.label("Worker 已连接，可提交项目。使用已确认的上传版本提交到当前 Worker。");
             } else if active_work || any_live_task {
                 ui.label("已有项目任务执行中或结果未知；请查看执行活动，当前不能再次提交。");
+            } else if resumable {
+                ui.label("该任务已放弃或取消，Worker 名额已释放。提交会从第一个未完成步骤继续；若旧任务仍在 Worker 上运行，提交会被挡住并显示剩余等待时间（最多 690 秒）。");
+            } else if has_unfinished_progress {
+                ui.label("当前版本仍有未完成步骤；提交会继续开发，不会重跑已准入步骤。");
             } else if work_run.is_some() {
-                ui.label("本项目已有任务结果；如需再次执行，请新建项目。");
+                if work_run.is_some_and(|run| run.can_retry) {
+                    ui.label("本项目已有可安全重试的失败步骤；只重试当前步骤，不会自动重跑未知任务。");
+                } else {
+                    ui.label("该文档版本已有结果；已完成步骤不会重复派工。");
+                }
             } else if worker_gate != WorkerSubmitGate::Ready {
                 ui.label(worker_gate.blocking_guidance());
             } else {
                 ui.label("完成 Worker 准备并确认上传版本后，才能提交项目。");
             }
-            action_step(ui, pending, commands, "提交项目", can_submit, true, &format!("project:{id}:work-submit"), format!("work-submit:{id}"), UiCommand::ProjectWorkSubmit { project_id: id.clone() });
+            action_step(ui, pending, commands, if resumable { "继续未完成步骤" } else if has_unfinished_progress { "继续开发" } else { "提交项目" }, can_submit, true, &format!("project:{id}:work-submit"), format!("work-submit:{id}"), UiCommand::ProjectWorkSubmit { project_id: id.clone() });
+            if can_restore && ui.button("恢复本机已准入产物").clicked() {
+                commands.push((format!("restore-artifacts:{id}"), UiCommand::ProjectWorkSubmit { project_id: id.clone() }));
+            }
             ui.small("提交使用系统保存的确认文档；不会要求 Worker、Gateway 或原文件路径。");
         });
+        // Recovery path for a slot that the ledger still holds. Without this a
+        // novice can be stuck: submission is disabled and re-preparing the
+        // Worker is refused until the slot is released.
+        if let Some(run) = work_run {
+            let status = run.run.status.as_str();
+            let retry_safe = run.run.detail.get("retry_safe").and_then(|value| value.as_bool()).unwrap_or(false);
+            if run.can_retry {
+                components::section(ui, "任务恢复", |ui| {
+                    ui.label("该任务已有精确退出证据，可安全重试；重试会创建新的 attempt，不会重放旧结果。");
+                    if ui.button("重试项目").clicked() {
+                        commands.push((format!("retry:{}", run.run.id), UiCommand::Retry { run_id: run.run.id.clone(), attempt: run.run.attempt }));
+                    }
+                });
+            } else if run.can_abandon && (matches!(status, "unknown" | "cancel_pending")
+                || (matches!(status, "failed" | "cancelled") && !retry_safe))
+            {
+                components::section(ui, "任务恢复", |ui| {
+                    ui.label(if status == "unknown" {
+                        "任务结果未知，且仍在占用 Worker 名额；系统不会自动重跑。"
+                    } else {
+                        "任务已终止，但名额尚未释放；系统不会自动重跑。"
+                    });
+                    ui.label("确认不再需要该结果后，可释放名额，然后重新准备 Worker 或提交新任务。");
+                    if ui.button("放弃任务并释放名额").clicked() {
+                        commands.push((format!("abandon:{}", run.run.id), UiCommand::RunAbandon {
+                            run_id: run.run.id.clone(),
+                            reason: "用户在项目页放弃占用名额的任务".into(),
+                            force: true,
+                            query_message_id: None,
+                        }));
+                    }
+                });
+            }
+        }
+        if project.project_path.is_empty() || project.product_path.is_empty() {
+            components::section(ui, "项目目录", |ui| {
+                ui.label("旧项目尚未准备受管目录；刷新只准备本机目录，不会启动开发。");
+                action(ui, pending, commands, "刷新项目", true, &format!("project:{id}:refresh"), format!("refresh:{id}"), UiCommand::ProjectRefresh { project_id: id.clone() });
+            });
+        }
         self.render_receipts(ui);
     }
 
@@ -505,7 +720,15 @@ impl Projects {
         // Advanced disclosures sit directly under the rail (above the step
         // column): engineering detail the novice never needs, always reachable
         // without scrolling regardless of the current step's card height.
-        if diagnostics {
+        if diagnostics || project.project_path.is_empty() || project.product_path.is_empty() {
+            if diagnostics && (project.project_path.is_empty() || project.product_path.is_empty()) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("旧项目目录尚未准备：");
+                    if ui.button("刷新项目").clicked() {
+                        commands.push((format!("refresh:{id}"), UiCommand::ProjectRefresh { project_id: id.clone() }));
+                    }
+                });
+            }
             egui::CollapsingHeader::new("项目与产物目录")
                 .id_salt(("project-directories", id))
                 .show(ui, |ui| {
@@ -524,13 +747,14 @@ impl Projects {
                 });
         }
         if !diagnostics {
-            let work_run = snapshot.runs.iter().find(|run| {
+            let work_run = snapshot.runs.iter().filter(|run| {
                 run.run.template == "project-work-v1"
                     && run.run.detail["project_work"]["project_id"] == project.id
-            });
-            let active_work = work_run.is_some_and(|run| !matches!(run.run.status.as_str(), "done" | "failed" | "cancelled"));
+            }).max_by_key(|run| run.run.detail["created_at"].as_u64().unwrap_or(0));
+            let active_work = work_run.is_some_and(|run| !matches!(run.run.status.as_str(), "done" | "failed" | "cancelled" | "abandoned"));
             let can_submit = snapshot.gateway.as_ref().is_some_and(|gateway| gateway.preflight_passed)
                 && project.document.as_ref().is_some_and(|document| document.confirmed)
+                && project.direct.as_ref().is_none_or(|progress| progress.pending_save.is_none())
                 && !active_work;
             ui.add_space(6.);
             theme::card(ui, |ui| {

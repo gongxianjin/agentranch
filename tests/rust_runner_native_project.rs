@@ -35,6 +35,7 @@ fn work() -> ProjectWork {
             acceptance: "产物包含稳定选择器；总大小 ≤16KB".into(), depends_on: vec![], review: "approved".into(), reason: None,
         }],
         target_task: Some("impl-page".into()), repair_reason: None, repair_round: 0, test_spec: None, artifact: None,
+        target_path: None, target_bytes: None, completed_files: vec![],
     }
 }
 
@@ -57,7 +58,7 @@ fn signed_start(template: &str, artifact: &str, work: Option<ProjectWork>) -> En
 /// Drive one scripted project child through claim → launch → terminal
 /// admission. `stdout` is what the child wrote and `files` are the managed
 /// workspace files the run should have produced.
-fn drive_terminal(stdout: Vec<u8>, raw_status: u32, files: &[(&str, &str)]) -> anyhow::Result<()> {
+fn drive_terminal(stdout: Vec<u8>, raw_status: u32, files: &[(&str, &str)]) -> anyhow::Result<Envelope> {
     use agentranch::core::owner_producer::{
         CleanupFacts, LaunchFacts, OwnedProcessPort, OwnerLaunchPlan, StreamReadOutcome,
         TerminalFacts, finish_owner_evidence,
@@ -118,7 +119,24 @@ fn drive_terminal(stdout: Vec<u8>, raw_status: u32, files: &[(&str, &str)]) -> a
         if let Some(parent) = target.parent() { std::fs::create_dir_all(parent).unwrap(); }
         std::fs::write(target, content).unwrap();
     }
-    runner.native_terminal_for(&production, Some(&workspace), now())
+    runner.native_terminal_for(&production, Some(&workspace), now())?;
+    let terminal = runner.pending_outbox(4)?.pop().unwrap();
+    terminal.verify(&[7; 32], "runner-native-project", "A", now())?;
+    Ok(terminal)
+}
+
+#[test]
+fn proven_model_failure_emits_a_signed_negative_terminal_not_an_unknown_hint() {
+    // aw-cli exits 2 for a typed child error. Neither an arbitrary exit nor
+    // a plausible line on stderr is sufficient.
+    let terminal = drive_terminal(failure_envelope(), 2 << 8, &[]).unwrap();
+    assert_eq!(terminal.payload["phase"], "terminal");
+    assert_eq!(terminal.payload["verification"]["passed"], false);
+    assert_eq!(terminal.payload["report"]["code"], "model_stream");
+    assert!(terminal.payload["exit_proof"]["owner_evidence"].is_object());
+    assert!(terminal.payload["report"].get("artifact").is_none());
+    assert!(drive_terminal(failure_envelope(), 9, &[]).is_err());
+    assert!(drive_terminal(b"model timeout".to_vec(), 2 << 8, &[]).is_err());
 }
 
 fn failure_envelope() -> Vec<u8> {

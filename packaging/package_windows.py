@@ -11,6 +11,7 @@ import argparse
 import datetime
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -21,6 +22,18 @@ import zipfile
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def copy_or_link(source, destination):
+    """Hardlink identical bytes when possible; fall back to a plain copy.
+
+    The package verifies every destination hash regardless, so a link cannot
+    hide drift. This removes the per-file copy/AV cost for the 1k+ runtime files.
+    """
+    try:
+        os.link(source, destination)
+    except OSError:
+        shutil.copyfile(source, destination)
 
 
 def require(condition, message):
@@ -186,6 +199,26 @@ def load_provisioning_bundle(bundle_dir, expected_version):
             'version': expected_version, 'files': copied}
 
 
+LINUX_BIN_ONLY_FILES = frozenset({"src/main.rs", "src/bin/agentranchd.rs"})
+LINUX_BIN_ONLY_PREFIXES = ("src/desktop/",)
+
+
+def linux_worker_sources(source_files):
+    """Files that can affect the Linux aw-cli binary.
+
+    The GUI entrypoint, `src/desktop/**` and the daemon binary are separate
+    Cargo targets and are not compiled into aw-cli; including them in the
+    worker identity would force pointless worker rebuilds for UI-only edits.
+    """
+    return {
+        name: entry for name, entry in source_files.items()
+        if name in ('Cargo.toml', 'Cargo.lock')
+        or (name.startswith('src/') and name.endswith('.rs')
+            and not name.startswith(LINUX_BIN_ONLY_PREFIXES)
+            and name not in LINUX_BIN_ONLY_FILES)
+    }
+
+
 def verify_linux_build(input_path, result_path, source_files, provisioning):
     require(input_path is not None and result_path is not None, 'Linux build provenance is required for provisioning assets')
     require_file(input_path, 'Linux build input')
@@ -200,8 +233,7 @@ def verify_linux_build(input_path, result_path, source_files, provisioning):
     recorded = inputs.get('inputs', {})
     require(isinstance(recorded, dict), 'Linux build input inventory is invalid')
     normalized = {name.replace('\\', '/'): entry for name, entry in recorded.items()}
-    expected = {name: entry for name, entry in source_files.items()
-                if name in ('Cargo.toml', 'Cargo.lock') or (name.startswith('src/') and name.endswith('.rs'))}
+    expected = linux_worker_sources(source_files)
     require(normalized == expected, 'Linux build source mismatch')
     descriptor = json.loads(Path(provisioning['files']['provisioning-prerequisites.json']['source']).read_text(encoding='utf-8'))
     manifest = json.loads(Path(provisioning['files'][descriptor['asset_manifest']]['source']).read_text(encoding='utf-8'))
@@ -339,6 +371,8 @@ def main():
     # Package version defaults to the source tree's Cargo.toml; the override
     # exists only so a fixture test can prove the mismatch gate fires.
     parser.add_argument('--package-version')
+    parser.add_argument('--short-name', action='store_true',
+                        help='use ar-<version>-<profile>-<digest16> (local fast builds only)')
     args = parser.parse_args()
     root = args.source_root.resolve()
     output_parent = args.output_parent.resolve()
@@ -403,7 +437,8 @@ def main():
         require(binary_path.is_file() and not binary_path.is_symlink() and binary_path.read_bytes()[:2] == b'MZ', 'Release PE missing: ' + binary)
         spec = identity_executables[binary]
         require(spec.get('sha256') == digest(binary_path) and spec.get('bytes') == binary_path.stat().st_size, f'Executable identity drift: {binary}')
-    name = f'agentranch-{version}-windows-x86_64-' + args.profile + '-' + source_digest[:16]
+    name = (f'ar-{version}-{args.profile}-{source_digest[:16]}' if args.short_name
+            else f'agentranch-{version}-windows-x86_64-' + args.profile + '-' + source_digest[:16])
     output = output_parent / name
     archive = output_parent / (name + '.zip')
     existing_names = {path.name for path in output_parent.iterdir()} if output_parent.is_dir() else set()
@@ -528,14 +563,14 @@ def main():
                 source_path = runtime_file(args.python_runtime_dir, relative)
                 destination = output / 'runtime' / 'python' / relative
                 destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(source_path, destination)
+                copy_or_link(source_path, destination)
                 require(digest(destination) == spec['sha256'] and destination.stat().st_size == spec['bytes'], 'Packaged Python runtime identity drift: ' + relative)
         if provisioning is not None:
             for relative, spec in provisioning['files'].items():
                 destination = output / spec['package_path']
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 require(not destination.exists(), 'Provisioning destination already exists: ' + relative)
-                shutil.copyfile(spec['source'], destination)
+                copy_or_link(spec['source'], destination)
                 require(digest(destination) == spec['sha256'] and destination.stat().st_size == spec['bytes'],
                         'Packaged provisioning identity drift: ' + relative)
         shutil.copyfile(args.inventory, output / 'SOURCE-INVENTORY.json')
@@ -581,7 +616,10 @@ def main():
         record['status'] = 'PACKAGE_CREATED_RUNTIME_NOT_YET_VERIFIED'
         with (output / 'PACKAGE-MANIFEST.json').open('x', encoding='utf-8') as stream:
             json.dump(record, stream, ensure_ascii=False, indent=2)
-        with zipfile.ZipFile(archive, 'x', compression=zipfile.ZIP_DEFLATED) as bundle:
+        zip_level = int(os.environ.get('AGENTRANCH_ZIP_LEVEL', '6'))
+        require(0 <= zip_level <= 9, 'invalid AGENTRANCH_ZIP_LEVEL')
+        with zipfile.ZipFile(archive, 'x', compression=zipfile.ZIP_DEFLATED,
+                             compresslevel=zip_level) as bundle:
             for path in sorted(output.rglob('*')):
                 if path.is_file():
                     bundle.write(path, Path(name) / path.relative_to(output))

@@ -3,6 +3,8 @@ import json
 import tempfile
 import unittest
 import hashlib
+import errno
+import re
 import socket
 import stat
 import subprocess
@@ -65,6 +67,43 @@ class ProvisionContractTests(unittest.TestCase):
         self.assertNotIn(b"api-key", encoded)
         self.assertEqual(result["schema"], "worker-provision/1")
 
+    def test_missing_paramiko_is_reported_as_helper_runtime_unavailable(self):
+        with patch.dict(sys.modules, {"paramiko": None}):
+            with self.assertRaises(self.helper.LocalPrerequisiteError) as caught:
+                self.helper._verify_helper_runtime()
+        self.assertEqual(caught.exception.error_type, "helper_runtime_unavailable")
+        self.assertIn("paramiko", caught.exception.next_step)
+        self.assertIn("260", caught.exception.next_step)
+
+    def test_connect_ssh_runtime_import_failure_does_not_blame_credentials(self):
+        with tempfile.TemporaryDirectory() as temp:
+            known = Path(temp) / "known_hosts"
+            known.write_text("", encoding="ascii")
+            with patch.dict(sys.modules, {"paramiko": None}):
+                with self.assertRaises(self.helper.ProvisionStageError) as caught:
+                    self.helper.connect_ssh(
+                        "192.0.2.10", "root", known, password=b"root-password", port=22)
+        self.assertEqual(caught.exception.error_type, "helper_runtime_unavailable")
+
+    def test_main_reports_runtime_failure_with_attempt_identity(self):
+        import io
+        with tempfile.TemporaryDirectory() as temp:
+            metadata = dict(request_metadata(), output_dir=str(Path(temp) / "output"))
+            stdin = types.SimpleNamespace(buffer=io.BytesIO(
+                self.helper.encode_frame(metadata, b"root-password", b"api-secret")))
+            stdout = types.SimpleNamespace(buffer=io.BytesIO())
+            with patch.dict(sys.modules, {"paramiko": None}), \
+                 patch.object(sys, "stdin", stdin), patch.object(sys, "stdout", stdout):
+                code = self.helper.main()
+        self.assertEqual(code, 2)
+        result, private_key = self.helper.decode_result_frame(stdout.buffer.getvalue())
+        self.assertEqual(result["status"], "BLOCKED_OR_FAILED")
+        self.assertEqual(result["error_type"], "helper_runtime_unavailable")
+        self.assertEqual(result["attempt_id"], metadata["attempt_id"])
+        self.assertEqual(result["failed_stage"], "local_prerequisites")
+        self.assertIn("paramiko", result["next_step"])
+        self.assertEqual(private_key, b"")
+
     def test_unique_staging_directory_never_overwrites(self):
         with tempfile.TemporaryDirectory() as temp:
             first = self.helper.create_unique_staging(Path(temp), "worker")
@@ -85,11 +124,305 @@ PROJECT_CAPABILITIES = (b'{"schema":"worker-capabilities/1","binary":"aw-cli","p
                         b'"model_token_frame":"u32be-utf8/1","live_output":"AO-LIVE/1"}\n')
 
 
+class _FakeChannel:
+    """Minimal paramiko channel: bounded stream reads plus an exit status."""
+
+    def __init__(self, out=b"", err=b"", status=0):
+        self._out = bytearray(out)
+        self._err = bytearray(err)
+        self._status = status
+
+    def recv_ready(self):
+        return bool(self._out)
+
+    def recv(self, size):
+        chunk = bytes(self._out[:size])
+        del self._out[:size]
+        return chunk
+
+    def recv_stderr_ready(self):
+        return bool(self._err)
+
+    def recv_stderr(self, size):
+        chunk = bytes(self._err[:size])
+        del self._err[:size]
+        return chunk
+
+    def exit_status_ready(self):
+        return True
+
+    def recv_exit_status(self):
+        return self._status
+
+    def close(self):
+        pass
+
+
+class _FakeSide:
+    def __init__(self, channel):
+        self.channel = channel
+        self.closed = False
+
+    def read(self, _size=-1):
+        return b""
+
+    def recv_exit_status(self):
+        return self.channel.recv_exit_status()
+
+    def close(self):
+        self.closed = True
+
+
+def chan_streams(out=b"", err=b"", status=0):
+    channel = _FakeChannel(out, err, status)
+    return _FakeSide(channel), _FakeSide(channel), _FakeSide(channel)
+
+
+class _FakeHandle:
+    def __init__(self, entry, append):
+        self.entry = entry
+        self.pos = len(entry["data"]) if append else 0
+
+    def write(self, chunk):
+        data = bytearray(self.entry["data"])
+        if self.pos > len(data):
+            data.extend(b"\x00" * (self.pos - len(data)))
+        data[self.pos:self.pos + len(chunk)] = chunk
+        self.pos += len(chunk)
+        self.entry["data"] = bytes(data)
+        return len(chunk)
+
+    def read(self, size=-1):
+        data = self.entry["data"][self.pos:] if size < 0 else self.entry["data"][self.pos:self.pos + size]
+        self.pos += len(data)
+        return data
+
+    def seek(self, pos):
+        self.pos = pos
+
+    def tell(self):
+        return self.pos
+
+    def flush(self):
+        pass
+
+    def close(self):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+
+class _FakeFileSystem:
+    def __init__(self, identity, home="/home/operator"):
+        self.identity = identity
+        self.files = {}
+        self.dirs = {home: {"mode": 0o700, "uid": identity["uid"], "gid": identity["gid"]}}
+        for sub in ("lib",):
+            self.dirs[f"{home}/{sub}"] = {"mode": 0o700, "uid": identity["uid"], "gid": identity["gid"]}
+
+    def _attrs(self, path, is_dir, entry):
+        mode = entry["mode"] | (stat.S_IFDIR if is_dir else stat.S_IFREG)
+        size = 0 if is_dir else len(entry["data"])
+        return types.SimpleNamespace(st_mode=mode, st_size=size, st_uid=entry["uid"], st_gid=entry["gid"])
+
+    def stat(self, path):
+        if path in self.dirs:
+            return self._attrs(path, True, self.dirs[path])
+        if path in self.files:
+            return self._attrs(path, False, self.files[path])
+        raise FileNotFoundError(errno.ENOENT, path)
+
+    def open_file(self, path, mode):
+        if "w" in mode or "a" in mode or "x" in mode:
+            if path not in self.files:
+                self.files[path] = {"data": b"", "mode": 0o600,
+                                    "uid": self.identity["uid"], "gid": self.identity["gid"]}
+            elif "w" in mode and "a" not in mode:
+                self.files[path]["data"] = b""
+            return _FakeHandle(self.files[path], "a" in mode)
+        if path not in self.files:
+            raise FileNotFoundError(errno.ENOENT, path)
+        return _FakeHandle(self.files[path], False)
+
+    def put_bytes(self, path, data, mode=0o600):
+        self.files[path] = {"data": bytes(data), "mode": mode,
+                            "uid": self.identity["uid"], "gid": self.identity["gid"]}
+
+    def mkdir(self, path, mode=0o700):
+        self.dirs.setdefault(path, {"mode": mode, "uid": self.identity["uid"], "gid": self.identity["gid"]})
+
+
+class _FakeSftp:
+    def __init__(self, filesystem):
+        self.fs = filesystem
+        self.closed = False
+
+    def stat(self, path):
+        return self.fs.stat(path)
+
+    def open(self, path, mode):
+        return self.fs.open_file(path, mode)
+
+    def remove(self, path):
+        if path not in self.fs.files:
+            raise FileNotFoundError(errno.ENOENT, path)
+        del self.fs.files[path]
+
+    def chmod(self, path, mode):
+        if path in self.fs.files:
+            self.fs.files[path]["mode"] = mode
+        elif path in self.fs.dirs:
+            self.fs.dirs[path]["mode"] = mode
+        else:
+            raise FileNotFoundError(errno.ENOENT, path)
+
+    def close(self):
+        self.closed = True
+
+
+class FakeRemote:
+    """In-memory SFTP tree plus the exact remote shell commands we emit."""
+
+    def __init__(self, identity, home="/home/operator", preflight=False):
+        self.identity = identity
+        self.fs = _FakeFileSystem(identity, home)
+        self.preflight = preflight
+        self.commands = []
+        self.closed = False
+
+    def open_sftp(self):
+        return _FakeSftp(self.fs)
+
+    def close(self):
+        self.closed = True
+
+    def exec_command(self, command, timeout=None):
+        self.commands.append(command)
+        status = 0
+        out, err = b"", b""
+        try:
+            out, err, status = self._run(command)
+        except Exception as exc:  # pragma: no cover - surfaces as command failure
+            err, status = str(exc).encode(), 1
+        return chan_streams(out, err, status)
+
+    def _run(self, command):
+        fs = self.fs
+        identity = self.identity
+        if command.startswith("set -eu; umask 077; mkdir -p"):
+            for match in re.finditer(r"mkdir -p ([^;\s]+)", command):
+                fs.mkdir(match.group(1), 0o700)
+            chmod = re.search(r"chmod 700 ([^;\s]+)(?: ([^;\s]+))?", command)
+            if chmod:
+                for path in chmod.groups():
+                    if path and path in fs.dirs:
+                        fs.dirs[path]["mode"] = 0o700
+            return b"", b"", 0
+        if command.startswith("set -eu; umask 077; printf"):
+            match = re.search(r"printf '%s\\n' ([^;\s]+) > ([^;\s]+)", command)
+            version, path = match.group(1), match.group(2)
+            fs.put_bytes(path, (version + "\n").encode(), 0o600)
+            return b"", b"", 0
+        if "ln --" in command:
+            link = re.search(r"ln -- ([^;\s]+) ([^;\s]+)", command)
+            src, dest = link.group(1), link.group(2)
+            if src in fs.files:
+                fs.files[dest] = dict(fs.files[src])
+                return b"", b"", 0
+            copy = re.search(r"cp -f -- ([^;\s]+) ([^;\s]+)", command)
+            fs.files[dest] = dict(fs.files[copy.group(1)])
+            return b"", b"", 0
+        if command.startswith("set -eu; umask 077; cp -f --"):
+            copy = re.search(r"cp -f -- ([^;\s]+) ([^;\s]+)", command)
+            fs.files[copy.group(2)] = dict(fs.files[copy.group(1)])
+            return b"", b"", 0
+        if command.startswith('set -eu; test "$(id -u)"'):
+            if self.preflight:
+                return (b'{"binary":"aw-cli"}\nusage: owner-exec --config FILE\n'
+                        + PROJECT_CAPABILITIES), b"", 0
+            return b"", b"", 0
+        if "rm -rf --" in command:
+            target = re.search(r"rm -rf -- ([^;\s]+)", command).group(1)
+            for path in [p for p in fs.files if p == target or p.startswith(target + "/")]:
+                del fs.files[path]
+            for path in [p for p in fs.dirs if p == target or p.startswith(target + "/")]:
+                del fs.dirs[path]
+            return b"", b"", 0
+        if command.startswith("set -eu; stat -c") or command.startswith("stat -c") \
+                or command.startswith("sha256sum"):
+            return self._identity_output(command), b"", 0
+        if "for d in" in command and "stat -c %Y" in command:
+            base = re.search(r"for d in ([^;\s]+)/\*/;", command).group(1)
+            lines = []
+            for path, entry in fs.dirs.items():
+                if path == base or not path.startswith(base + "/"):
+                    continue
+                name = path[len(base) + 1:]
+                if "/" in name:
+                    continue
+                lines.append(f"{entry.get('mtime', 0)}\t{name}")
+            return ("\n".join(lines) + ("\n" if lines else "")).encode(), b"", 0
+        if "cross-runtime-*" in command and ".asset-version" in command:
+            lines = []
+            for path, entry in fs.files.items():
+                if path.endswith("/.asset-version") and "/cross-runtime-" in path:
+                    lines.append(entry["data"].decode().strip())
+            return ("\n".join(lines) + ("\n" if lines else "")).encode(), b"", 0
+        raise AssertionError("unexpected synthetic SSH command")
+
+    def _identity_output(self, command):
+        fs = self.fs
+        pattern = re.compile(r"stat -c '%u %g %a %s %n' ([^;\s]+)|sha256sum ([^;\s]+)|cat -- ([^;\s]+)")
+        lines = []
+        for match in pattern.finditer(command):
+            if match.group(1):
+                path = match.group(1)
+                attrs = fs.stat(path)
+                lines.append(f"{attrs.st_uid} {attrs.st_gid} {stat.S_IMODE(attrs.st_mode):o} "
+                             f"{attrs.st_size} {path}")
+            elif match.group(2):
+                path = match.group(2)
+                lines.append(f"{hashlib.sha256(fs.files[path]['data']).hexdigest()}  {path}")
+            else:
+                path = match.group(3)
+                lines.append(fs.files[path]["data"].decode().strip())
+        return ("\n".join(lines) + "\n").encode()
+
+
 def request_metadata():
     return {"schema": "worker-provision/1", "host": "192.0.2.10", "root_user": "root",
             "model_base_url": "https://model.example", "model": "test-model",
             "output_dir": str(Path(tempfile.gettempdir()) / "manager-provisioning" / "worker-test"),
             "attempt_id": "attempt-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+
+
+def write_local_files(root, files):
+    local = {}
+    for name, content in files.items():
+        path = root / name
+        path.write_bytes(content)
+        local[name] = path
+    return local
+
+
+def expected_records(files):
+    return {name: {"bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()}
+            for name, content in files.items()}
+
+
+UPLOAD_FILES = {
+    "aw-cli": b"worker-binary-contents",
+    "libsqlite3.so.0": b"loader-binary-contents",
+    "worker.json": b'{"schema":"native-worker-config/1"}',
+    "model-endpoint.json": b'{"schema":"model-endpoint/1"}',
+    "protocol.key": b"p" * 32,
+}
+UPLOAD_IDENTITY = {"user": "operator", "uid": 1007, "gid": 1011, "home": "/home/operator"}
+UPLOAD_ROOT = "/home/operator/cross-runtime-aaaaaaaaaaaa"
 
 
 class ProvisionBoundaryTests(unittest.TestCase):
@@ -134,6 +467,23 @@ class ProvisionBoundaryTests(unittest.TestCase):
                 dict(request_metadata(), output_dir=str(target)), b"password", b"token", require_output_dir=True,
             )
             self.assertFalse(target.exists(), "validation must not create the Manager-owned directory")
+
+    def test_in_progress_attempt_directory_is_accepted_by_later_stage_validation(self):
+        # Regression: bootstrap re-validates the same metadata after this
+        # attempt created its directory and wrote progress.jsonl. The strict
+        # entry rule must stay strict, while later stages accept only that
+        # progress-only in-progress shape.
+        with tempfile.TemporaryDirectory() as temp:
+            attempt = Path(temp) / "provisioning" / "worker-attempt"
+            attempt.mkdir(parents=True)
+            (attempt / "progress.jsonl").write_text('{"stage":"connect"}\n', encoding="utf-8")
+            metadata = dict(request_metadata(), output_dir=str(attempt))
+            with self.assertRaisesRegex(ValueError, "output_dir"):
+                self.helper._validate_metadata(metadata)
+            self.helper._validate_metadata(metadata, allow_existing_output=True)
+            (attempt / "unexpected.txt").write_text("x", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "output_dir"):
+                self.helper._validate_metadata(metadata, allow_existing_output=True)
 
     def test_helper_rejects_output_directory_symlink(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -582,25 +932,17 @@ class ProvisionBoundaryTests(unittest.TestCase):
                 )
 
     def test_preflight_uses_the_verified_loader_for_all_cli_probes(self):
-        import io
-        import re
         identity = {"user": "operator", "uid": 1007, "gid": 1011, "home": "/home/operator"}
         assets = {"worker": {"sha256": "a" * 64, "bytes": 10}, "loader": {"sha256": "b" * 64, "bytes": 20}}
         configs = {"worker": {"cgroup_root": "/sys/fs/cgroup/user.slice/user-1007.slice/user@1007.service"},
                    "gateway": {"remote_worker": "/home/operator/cross-runtime-test/aw-cli", "remote_library_path": "/home/operator/cross-runtime-test/lib"}}
-        class Stream(io.BytesIO):
-            def __init__(self, raw=b""):
-                super().__init__(raw)
-                self.channel = self
-            def recv_exit_status(self):
-                return 0
         class Client:
             def exec_command(self, command, timeout=30):
                 # Model a host whose SQLite is available only from the bundled loader.
                 probes = re.findall(r"(?:[^;]+) --(?:identity|help|capabilities)", command)
                 if len(probes) != 3 or any("LD_LIBRARY_PATH=/home/operator/cross-runtime-test/lib" not in probe for probe in probes):
-                    return Stream(), Stream(), Stream(b"error while loading shared libraries: libsqlite3.so.0")
-                return Stream(), Stream(b'{"binary":"aw-cli"}\nowner-exec --config FILE\n' + PROJECT_CAPABILITIES), Stream()
+                    return chan_streams(b"", b"error while loading shared libraries: libsqlite3.so.0")
+                return chan_streams(b'{"binary":"aw-cli"}\nowner-exec --config FILE\n' + PROJECT_CAPABILITIES)
         self.assertEqual(self.helper.remote_preflight(Client(), configs, identity, assets)["status"], "PASS_REMOTE_PREFLIGHT")
 
     def test_remote_preflight_checks_owner_artifacts_cgroup_and_cli_identity(self):
@@ -622,22 +964,15 @@ class ProvisionBoundaryTests(unittest.TestCase):
             protocol_key_file="C:/manager-state/provisioned/linux221-a1b2c3d4e5f6/protocol.key",
             remote_root="/home/operator/cross-runtime-a1b2c3d4e5f6", assets=assets, endpoint=endpoint,
         )
-        class Stream:
-            def __init__(self, value, status=0):
-                self.value, self.status, self.channel = value, status, self
-            def read(self, _limit=-1):
-                return self.value
-            def recv_exit_status(self):
-                return self.status
-            def close(self):
-                pass
         class Client:
             def __init__(self, status=0):
                 self.status = status
                 self.command = None
             def exec_command(self, command, timeout=30):
                 self.command = command
-                return Stream(b"", self.status), Stream(b'{"binary":"aw-cli"}\nusage: owner-exec --config FILE\n' + PROJECT_CAPABILITIES, self.status), Stream(b"", self.status)
+                if self.status != 0:
+                    return chan_streams(b"", b"", self.status)
+                return chan_streams(b'{"binary":"aw-cli"}\nusage: owner-exec --config FILE\n' + PROJECT_CAPABILITIES)
         client = Client()
         result = self.helper.remote_preflight(client, configs, identity, assets)
         self.assertEqual(result["status"], "PASS_REMOTE_PREFLIGHT")
@@ -667,59 +1002,28 @@ class ProvisionBoundaryTests(unittest.TestCase):
                 local[name] = path
             identity = {"user": "operator", "uid": 1007, "gid": 1011, "home": "/home/operator"}
             remote_root = "/home/operator/cross-runtime-a1b2c3d4e5f6"
-            class Sftp:
-                def __init__(self):
-                    self.remote = {}
-                    self.modes = {}
-                def put(self, local_path, remote_path):
-                    self.remote[remote_path] = Path(local_path).read_bytes()
-                def chmod(self, remote_path, mode):
-                    self.modes[remote_path] = mode
-                def close(self):
-                    pass
-            class Client:
-                def __init__(self):
-                    self.sftp = Sftp()
-                    self.commands = []
-                def exec_command(self, command, timeout=30):
-                    self.commands.append(command)
-                    class Stream:
-                        def __init__(self, value=b"", status=0):
-                            self.value, self.status, self.channel = value, status, self
-                        def read(self, _limit=-1):
-                            return self.value
-                        def recv_exit_status(self):
-                            return self.status
-                        def close(self):
-                            pass
-                    if command.startswith("set -eu; umask 077; mkdir"):
-                        return Stream(), Stream(), Stream()
-                    if command.startswith("set -eu; "):
-                        lines = []
-                        for path, content in self.sftp.remote.items():
-                            lines.extend([
-                                f"{identity['uid']} {identity['gid']} {'700' if path.endswith(('aw-cli', 'libsqlite3.so.0')) else '600'} {len(content)} {path}",
-                                f"{hashlib.sha256(content).hexdigest()}  {path}",
-                            ])
-                        return Stream(), Stream(("\n".join(lines) + "\n").encode()), Stream()
-                    raise AssertionError(command)
-                def open_sftp(self):
-                    return self.sftp
-            client = Client()
+            remote_paths = {
+                "aw-cli": remote_root + "/aw-cli",
+                "libsqlite3.so.0": remote_root + "/lib/libsqlite3.so.0",
+                "worker.json": remote_root + "/worker.json",
+                "model-endpoint.json": remote_root + "/model-endpoint.json",
+                "protocol.key": remote_root + "/protocol.key",
+            }
+            remote = FakeRemote(identity)
             staged = self.helper.upload_staged_worker(
-                client, local, remote_root, identity,
+                remote, local, remote_root, identity,
                 expected={name: {"bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()}
                           for name, content in files.items()},
             )
             self.assertEqual(staged["status"], "PASS_REMOTE_UPLOAD")
-            self.assertEqual(set(client.sftp.remote.values()), set(files.values()))
-            self.assertIn("mkdir", client.commands[0])
-            self.assertTrue(all(mode in (0o600, 0o700) for mode in client.sftp.modes.values()))
+            for name, content in files.items():
+                entry = remote.fs.files[remote_paths[name]]
+                self.assertEqual(entry["data"], content)
+                self.assertEqual(entry["mode"], 0o700 if name in ("aw-cli", "libsqlite3.so.0") else 0o600)
+            self.assertIn("mkdir", remote.commands[0])
             with self.assertRaises(self.helper.ProvisionStageError) as caught:
-                broken = Client()
-                broken.upload = None
                 self.helper.upload_staged_worker(
-                    broken, local, remote_root, identity,
+                    FakeRemote(identity), local, remote_root, identity,
                     expected={name: {"bytes": len(content), "sha256": ("0" * 64 if name == "aw-cli" else hashlib.sha256(content).hexdigest())}
                               for name, content in files.items()},
                 )
@@ -727,42 +1031,7 @@ class ProvisionBoundaryTests(unittest.TestCase):
 
     def test_provision_worker_uploads_consumer_compatible_protocol_key(self):
         # Keep staging and upload identity checks real; only SSH is synthetic.
-        import io
         identity = {"user": "operator", "uid": 1007, "gid": 1011, "home": "/home/operator"}
-        class Stream(io.BytesIO):
-            def __init__(self, value=b""):
-                super().__init__(value)
-                self.channel = self
-            def recv_exit_status(self):
-                return 0
-        class Client:
-            def __init__(self):
-                self.files, self.modes = {}, {}
-                self.closed = False
-            def put(self, local, remote):
-                self.files[remote] = Path(local).read_bytes()
-            def chmod(self, remote, mode):
-                self.modes[remote] = mode
-            def open_sftp(self):
-                return self
-            def exec_command(self, command, timeout=30):
-                if command.startswith("set -eu; umask 077; mkdir"):
-                    output = b""
-                elif command.startswith("set -eu; stat -c"):
-                    lines = []
-                    for path, content in self.files.items():
-                        lines.extend([
-                            f"1007 1011 {self.modes[path]:o} {len(content)} {path}",
-                            f"{hashlib.sha256(content).hexdigest()}  {path}",
-                        ])
-                    output = ("\n".join(lines) + "\n").encode()
-                elif command.startswith('set -eu; test "$(id -u)"'):
-                    output = b'{"binary":"aw-cli"}\nusage: owner-exec --config FILE\n' + PROJECT_CAPABILITIES
-                else:
-                    raise AssertionError("unexpected synthetic SSH operation")
-                return Stream(), Stream(output), Stream()
-            def close(self):
-                self.closed = True
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             contents = {"aw-cli": b"synthetic-worker", "libsqlite3.so.0": b"synthetic-loader"}
@@ -780,18 +1049,20 @@ class ProvisionBoundaryTests(unittest.TestCase):
             prerequisites = {"schema": "worker-provision-prerequisites/1", "asset_manifest": "assets.json",
                              "asset_version": "0.2.0", "known_hosts": "known_hosts", "tls_certificate": "model.pem"}
             output = root / "state" / "worker-new"
-            client = Client()
+            remote = FakeRemote(identity, preflight=True)
             access = {"identity": identity, "private_key": b"synthetic-private-key", "public_key": "ssh-rsa public"}
             with patch.object(self.helper, "bootstrap_ordinary_access", return_value=access), \
                  patch.object(self.helper.os, "urandom", side_effect=lambda size: b"p" * size):
                 result, private_key = self.helper.provision_worker(
                     dict(request_metadata(), output_dir=str(output)), b"root-password", b"api-secret",
-                    prerequisites, root, output, key_connector=lambda *args, **kwargs: client,
+                    prerequisites, root, output, key_connector=lambda *args, **kwargs: remote,
                 )
             self.assertEqual(result["status"], "PASS_WORKER_PROVISION")
             self.assertEqual(private_key, b"synthetic-private-key")
-            self.assertTrue(client.closed)
-            protocol = next(content for path, content in client.files.items() if path.endswith("/protocol.key"))
+            self.assertTrue(remote.closed)
+            protocol_path = next(path for path in remote.fs.files if path.endswith("/protocol.key")
+                                 and "/cross-runtime-" in path)
+            protocol = remote.fs.files[protocol_path]["data"]
             self.assertEqual(protocol, b"70" * 32 + b"\n")
             self.assertEqual(bytes.fromhex(protocol.decode().strip()), b"p" * 32)
             for path in output.iterdir():
@@ -814,17 +1085,19 @@ class ProvisionBoundaryTests(unittest.TestCase):
         stage_root = Path(tempfile.mkdtemp())
         (stage_root / "worker.json").write_bytes(b"worker-config")
         (stage_root / "model-endpoint.json").write_bytes(b"endpoint-config")
-        with patch.object(self.helper, "prepare_local_provisioning", return_value={"assets": assets, "known_hosts": "known_hosts", "endpoint": endpoint}) as prepare, \
-             patch.object(self.helper, "bootstrap_ordinary_access", return_value={"identity": identity, "private_key": b"private", "public_key": "ssh-rsa public"}) as bootstrap, \
-             patch.object(self.helper, "build_internal_configs", side_effect=AssertionError("configs must be built by staging")) as build_configs, \
-             patch.object(self.helper, "stage_local_provisioning", return_value={"output_dir": str(stage_root), "configs": {"gateway": {"worker_id": "worker-b"}}}) as stage, \
-             patch.object(self.helper, "connect_ordinary_ssh", return_value=Client()) as connect, \
-             patch.object(self.helper, "upload_staged_worker", return_value={"status": "PASS_REMOTE_UPLOAD"}) as upload, \
-             patch.object(self.helper, "remote_preflight", return_value={"status": "PASS_REMOTE_PREFLIGHT", "owner_exec_supported": True}) as preflight:
-            metadata = dict(request_metadata(), output_dir=str(Path("C:/new").resolve()))
-            result, private_key = self.helper.provision_worker(
-                metadata, b"root-password", b"api-secret", {}, Path("C:/install"), Path("C:/new"),
-            )
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / "new"
+            with patch.object(self.helper, "prepare_local_provisioning", return_value={"assets": assets, "known_hosts": "known_hosts", "endpoint": endpoint}) as prepare, \
+                 patch.object(self.helper, "bootstrap_ordinary_access", return_value={"identity": identity, "private_key": b"private", "public_key": "ssh-rsa public"}) as bootstrap, \
+                 patch.object(self.helper, "build_internal_configs", side_effect=AssertionError("configs must be built by staging")) as build_configs, \
+                 patch.object(self.helper, "stage_local_provisioning", return_value={"output_dir": str(stage_root), "configs": {"gateway": {"worker_id": "worker-b"}}}) as stage, \
+                 patch.object(self.helper, "connect_ordinary_ssh", return_value=Client()) as connect, \
+                 patch.object(self.helper, "upload_staged_worker", return_value={"status": "PASS_REMOTE_UPLOAD"}) as upload, \
+                 patch.object(self.helper, "remote_preflight", return_value={"status": "PASS_REMOTE_PREFLIGHT", "owner_exec_supported": True}) as preflight:
+                metadata = dict(request_metadata(), output_dir=str(output))
+                result, private_key = self.helper.provision_worker(
+                    metadata, b"root-password", b"api-secret", {}, Path("C:/install"), output,
+                )
         self.assertEqual(result["status"], "PASS_WORKER_PROVISION")
         self.assertTrue(result["preflight"])
         self.assertEqual(result["gateway_path"], str(stage_root / "gateway.json"))
@@ -1122,6 +1395,366 @@ class ProvisionBoundaryTests(unittest.TestCase):
         self.assertEqual(bytes(sftp.store).count(b"ssh-rsa new-key"), 1)
         with self.assertRaises(ValueError):
             self.helper.install_public_key(sftp, "ssh-ed25519 new-key")
+
+
+    def _read_progress(self, temp):
+        path = Path(temp) / self.helper.PROGRESS_FILENAME
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def test_connect_timeout_surfaces_connect_timeout(self):
+        def connector(*_args, **_kwargs):
+            raise TimeoutError("timed out")
+        with self.assertRaises(self.helper.ProvisionStageError) as caught:
+            self.helper.bootstrap_ordinary_access(
+                request_metadata(), b"root-password", Path("known_hosts"), connector=connector)
+        self.assertEqual(caught.exception.error_type, "connect_timeout")
+        self.assertEqual(caught.exception.diagnostics.get("stage"), "connect")
+
+    def test_upload_progress_lines_carry_stage_bytes_and_remote_root(self):
+        with tempfile.TemporaryDirectory() as temp:
+            files = dict(UPLOAD_FILES)
+            local = write_local_files(Path(temp), files)
+            progress = self.helper.ProgressWriter(temp)
+            remote = FakeRemote(UPLOAD_IDENTITY)
+            self.helper.upload_staged_worker(
+                remote, local, UPLOAD_ROOT, UPLOAD_IDENTITY,
+                expected=expected_records(files), progress=progress,
+            )
+            lines = self._read_progress(temp)
+        self.assertIn("upload", {line["stage"] for line in lines})
+        self.assertIn("verify", {line["stage"] for line in lines})
+        byte_lines = [line for line in lines if line["stage"] == "upload" and "bytes" in line and "file" in line]
+        self.assertTrue(byte_lines)
+        self.assertTrue(any(line["bytes"] == line["total"] for line in byte_lines))
+        for line in lines:
+            if line["stage"] in ("upload", "verify"):
+                self.assertEqual(line.get("remote_root"), UPLOAD_ROOT)
+        serialized = json.dumps(lines)
+        self.assertNotIn("root-password", serialized)
+        self.assertNotIn("api-secret", serialized)
+
+    def test_upload_budget_matches_spec_and_rejects_slow_links(self):
+        budget = self.helper._upload_budget_secs(13_120_024)
+        self.assertEqual(int(budget), 437)
+        self.assertAlmostEqual(budget, 13_120_024 / 30_000, places=3)
+        for rate, fits in ((20 * 1024, False), (50 * 1024, True), (60 * 1024, True)):
+            self.assertEqual(13_120_024 / rate <= budget, fits)
+        self.assertEqual(self.helper._upload_budget_secs(0), self.helper.UPLOAD_BUDGET_FLOOR_SECS)
+
+    def test_full_resume_source_is_linked_without_reupload(self):
+        with tempfile.TemporaryDirectory() as temp:
+            files = dict(UPLOAD_FILES)
+            local = write_local_files(Path(temp), files)
+            remote = FakeRemote(UPLOAD_IDENTITY)
+            source = "/home/operator/cross-runtime-bbbbbbbbbbbb"
+            remote.fs.mkdir(source)
+            remote.fs.mkdir(source + "/lib")
+            remote.fs.put_bytes(source + "/aw-cli", files["aw-cli"], 0o700)
+            remote.fs.put_bytes(source + "/lib/libsqlite3.so.0", files["libsqlite3.so.0"], 0o700)
+            progress = self.helper.ProgressWriter(temp)
+            self.helper.upload_staged_worker(
+                remote, local, UPLOAD_ROOT, UPLOAD_IDENTITY,
+                expected=expected_records(files), resume_roots=[source], progress=progress,
+            )
+            lines = self._read_progress(temp)
+            self.assertEqual(remote.fs.files[UPLOAD_ROOT + "/aw-cli"]["data"], files["aw-cli"])
+            self.assertEqual(remote.fs.files[UPLOAD_ROOT + "/lib/libsqlite3.so.0"]["data"],
+                             files["libsqlite3.so.0"])
+            binary_bytes = [line for line in lines if line["stage"] == "upload" and "bytes" in line
+                            and line.get("file") in ("aw-cli", "libsqlite3.so.0")]
+            self.assertEqual(binary_bytes, [])
+            actions = [line.get("action") for line in lines
+                       if line.get("phase") == "file" and line.get("file") == "aw-cli"]
+            self.assertEqual(actions, ["link"])
+            self.assertEqual(remote.fs.files[source + "/aw-cli"]["data"], files["aw-cli"])
+
+    def test_partial_resume_source_is_copied_then_appended(self):
+        with tempfile.TemporaryDirectory() as temp:
+            files = dict(UPLOAD_FILES)
+            local = write_local_files(Path(temp), files)
+            remote = FakeRemote(UPLOAD_IDENTITY)
+            source = "/home/operator/cross-runtime-cccccccccccc"
+            remote.fs.mkdir(source)
+            remote.fs.mkdir(source + "/lib")
+            partial = files["aw-cli"][:5]
+            remote.fs.put_bytes(source + "/aw-cli", partial, 0o700)
+            remote.fs.put_bytes(source + "/lib/libsqlite3.so.0", files["libsqlite3.so.0"], 0o700)
+            self.helper.upload_staged_worker(
+                remote, local, UPLOAD_ROOT, UPLOAD_IDENTITY,
+                expected=expected_records(files), resume_roots=[source],
+            )
+            self.assertEqual(remote.fs.files[UPLOAD_ROOT + "/aw-cli"]["data"], files["aw-cli"])
+            # Partial proof is copied, never hardlinked-then-appended.
+            self.assertEqual(remote.fs.files[source + "/aw-cli"]["data"], partial)
+
+    def test_hash_mismatch_reuploads_once_then_fails(self):
+        with tempfile.TemporaryDirectory() as temp:
+            files = dict(UPLOAD_FILES)
+            local = write_local_files(Path(temp), files)
+            remote = FakeRemote(UPLOAD_IDENTITY)
+            checks = []
+            original = self.helper._remote_sha256
+
+            def fake_sha(client, path, **kwargs):
+                if path.endswith("/aw-cli"):
+                    checks.append(path)
+                    return "0" * 64
+                return original(client, path, **kwargs)
+
+            with patch.object(self.helper, "_remote_sha256", side_effect=fake_sha):
+                with self.assertRaises(self.helper.ProvisionStageError) as caught:
+                    self.helper.upload_staged_worker(
+                        remote, local, UPLOAD_ROOT, UPLOAD_IDENTITY,
+                        expected=expected_records(files),
+                    )
+        self.assertEqual(caught.exception.error_type, "upload_hash_mismatch")
+        self.assertEqual(len(checks), 2, "expected one reupload then a second failing verify")
+
+    def test_cache_hit_uploads_only_configs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            files = dict(UPLOAD_FILES)
+            local = write_local_files(Path(temp), files)
+            remote = FakeRemote(UPLOAD_IDENTITY)
+            version = "0.2.0"
+            cache = f"/home/operator/{self.helper.ASSET_CACHE_DIRNAME}/{version}"
+            remote.fs.mkdir(cache)
+            remote.fs.mkdir(cache + "/lib")
+            remote.fs.put_bytes(cache + "/aw-cli", files["aw-cli"], 0o700)
+            remote.fs.put_bytes(cache + "/lib/libsqlite3.so.0", files["libsqlite3.so.0"], 0o700)
+            progress = self.helper.ProgressWriter(temp)
+            self.helper.upload_staged_worker(
+                remote, local, UPLOAD_ROOT, UPLOAD_IDENTITY,
+                expected=expected_records(files), asset_version=version, progress=progress,
+            )
+            lines = self._read_progress(temp)
+            self.assertEqual(remote.fs.files[UPLOAD_ROOT + "/aw-cli"]["data"], files["aw-cli"])
+            binary_bytes = [line for line in lines if line["stage"] == "upload" and "bytes" in line
+                            and line.get("file") in ("aw-cli", "libsqlite3.so.0")]
+            self.assertEqual(binary_bytes, [])
+            actions = {line["file"]: line["action"] for line in lines if line.get("phase") == "file"}
+            self.assertEqual(actions["aw-cli"], "reuse")
+            self.assertEqual(actions["worker.json"], "transfer")
+            self.assertEqual(remote.fs.files[cache + "/.asset-version"]["data"], (version + "\n").encode())
+            self.assertEqual(remote.fs.files[UPLOAD_ROOT + "/.asset-version"]["data"],
+                             (version + "\n").encode())
+
+    def test_cache_eviction_keeps_referenced_and_newest(self):
+        remote = FakeRemote(UPLOAD_IDENTITY)
+        base = f"/home/operator/{self.helper.ASSET_CACHE_DIRNAME}"
+        remote.fs.mkdir(base)
+        mtimes = {"v1": 1, "v2": 2, "v3": 3, "v4": 4, "v5": 5}
+        for name, mtime in mtimes.items():
+            remote.fs.mkdir(f"{base}/{name}")
+            remote.fs.dirs[f"{base}/{name}"]["mtime"] = mtime
+        live = "/home/operator/cross-runtime-dddddddddddd"
+        remote.fs.mkdir(live)
+        remote.fs.put_bytes(live + "/.asset-version", b"v3\n", 0o600)
+        self.helper._evict_cache_versions(
+            remote, UPLOAD_IDENTITY, f"{base}/v5", "v5", timeout=30, progress=None,
+        )
+        self.assertNotIn(f"{base}/v1", remote.fs.dirs)
+        for kept in ("v2", "v3", "v4", "v5"):
+            self.assertIn(f"{base}/{kept}", remote.fs.dirs)
+
+    def test_resume_and_cleanup_roots_are_strictly_validated(self):
+        good = [f"/home/operator/cross-runtime-{i:012x}" for i in range(2)]
+        self.helper.validate_request(
+            dict(request_metadata(), resume_roots=good, cleanup_roots=good), b"p", b"t")
+        for bad in (["/etc/passwd"], ["/home/operator/cross-runtime-x/../y"],
+                    good + good, [f"/home/operator/cross-runtime-{i}" for i in range(65)]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.helper.validate_request(dict(request_metadata(), resume_roots=bad), b"p", b"t")
+        with self.assertRaises(ValueError):
+            self.helper.validate_request(dict(request_metadata(), cleanup_roots="nope"), b"p", b"t")
+        remote = FakeRemote(UPLOAD_IDENTITY)
+        remote.fs.mkdir("/home/operator/cross-runtime-owned")
+        remote.fs.dirs["/home/operator/cross-runtime-foreign"] = {"mode": 0o700, "uid": 999, "gid": 999}
+        valid = self.helper._valid_resume_roots(remote.open_sftp(), UPLOAD_IDENTITY, [
+            "/home/operator/cross-runtime-owned",
+            "/home/operator/cross-runtime-foreign",
+            "/home/other/cross-runtime-x",
+        ])
+        self.assertEqual(valid, ["/home/operator/cross-runtime-owned"])
+
+    def test_cleanup_removes_only_owned_staging_roots(self):
+        remote = FakeRemote(UPLOAD_IDENTITY)
+        good = "/home/operator/cross-runtime-eeeeeeeeeeee"
+        bad = "/home/operator/cross-runtime-ffffffffffff"
+        remote.fs.mkdir(good)
+        remote.fs.put_bytes(good + "/aw-cli", b"x", 0o700)
+        remote.fs.dirs[bad] = {"mode": 0o700, "uid": 999, "gid": 999}
+        removed = self.helper.cleanup_remote_roots(remote, UPLOAD_IDENTITY, [
+            good, bad, "/tmp/not-staging", "/home/other/cross-runtime-x",
+        ])
+        self.assertEqual(removed, [good])
+        self.assertNotIn(good, remote.fs.dirs)
+        self.assertIn(bad, remote.fs.dirs)
+
+    def test_cleanup_only_runs_after_successful_preflight(self):
+        identity = dict(UPLOAD_IDENTITY)
+        assets = {"worker": {"path": "/b/aw-cli", "bytes": 10, "sha256": "a" * 64, "content": b"w"},
+                  "loader": {"path": "/b/lib", "bytes": 11, "sha256": "b" * 64, "content": b"l"}}
+        endpoint = {"schema": "model-endpoint/1", "base_url": "https://model.example",
+                    "model": "test-model",
+                    "certificate_pem": "-----BEGIN CERTIFICATE-----x-----END CERTIFICATE-----",
+                    "timeout_secs": 240}
+        stage_root = Path(tempfile.mkdtemp())
+        (stage_root / "worker.json").write_bytes(b"worker-config")
+        (stage_root / "model-endpoint.json").write_bytes(b"endpoint-config")
+
+        class Client:
+            def close(self):
+                pass
+
+        def run(metadata, preflight_status):
+            with patch.object(self.helper, "remote_preflight",
+                              return_value={"status": preflight_status}):
+                return self.helper.provision_worker(
+                    metadata, b"root-password", b"api-secret", {"asset_version": "0.2.0"},
+                    Path("C:/install"), Path(metadata["output_dir"]),
+                )
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with patch.object(self.helper, "prepare_local_provisioning",
+                              return_value={"assets": assets, "known_hosts": "known_hosts",
+                                            "endpoint": endpoint}), \
+                 patch.object(self.helper, "bootstrap_ordinary_access",
+                              return_value={"identity": identity, "private_key": b"private",
+                                            "public_key": "ssh-rsa public"}), \
+                 patch.object(self.helper, "stage_local_provisioning",
+                              return_value={"output_dir": str(stage_root),
+                                            "configs": {"gateway": {"worker_id": "worker-b"}}}), \
+                 patch.object(self.helper, "connect_ordinary_ssh", return_value=Client()), \
+                 patch.object(self.helper, "upload_staged_worker",
+                              return_value={"status": "PASS_REMOTE_UPLOAD"}), \
+                 patch.object(self.helper, "cleanup_remote_roots", return_value=[]) as cleanup:
+                failed = dict(request_metadata(), output_dir=str(root / "fail"),
+                              cleanup_roots=[good_root()])
+                with self.assertRaises(self.helper.ProvisionStageError):
+                    run(failed, "BLOCKED_OR_FAILED")
+                cleanup.assert_not_called()
+                cleanup.reset_mock()
+                passed = dict(request_metadata(), output_dir=str(root / "ok"),
+                              cleanup_roots=[good_root()])
+                result, _key = run(passed, "PASS_REMOTE_PREFLIGHT")
+                self.assertEqual(result["status"], "PASS_WORKER_PROVISION")
+                cleanup.assert_called_once()
+
+    def test_slow_upload_stage_timeout_raises_upload_stalled(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "big"
+            path.write_bytes(b"x" * (self.helper.UPLOAD_CHUNK_BYTES * 3))
+            sftp = FakeRemote(UPLOAD_IDENTITY).open_sftp()
+            values = iter([0.0, 0.0, 0.0, 100.0, 100.0, 100.0])
+
+            def clock():
+                return next(values, 100.0)
+
+            with patch.object(self.helper.time, "monotonic", clock):
+                budget = self.helper._StageBudget(10.0)
+                with self.assertRaises(self.helper.ProvisionStageError) as caught:
+                    self.helper._write_chunks(
+                        sftp, path, "/home/operator/cross-runtime-x/aw-cli", 0,
+                        path.stat().st_size, budget, None, file_name="aw-cli",
+                    )
+        self.assertEqual(caught.exception.error_type, "upload_stalled")
+        self.assertEqual(caught.exception.diagnostics["file"], "aw-cli")
+        self.assertIn("bytes", caught.exception.diagnostics)
+        self.assertIn("total", caught.exception.diagnostics)
+
+    def test_slow_20k_link_stalls_then_second_attempt_resumes_without_rewriting(self):
+        """P4 injection: first attempt stalls, the retry resumes from the partial.
+
+        20 KB/s means one 256 KiB chunk takes ~12.8 s. A 10 s budget therefore
+        stalls after two chunks; the second attempt starts at that offset and
+        appends the rest instead of rewriting the prefix.
+        """
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "aw-cli"
+            total = self.helper.UPLOAD_CHUNK_BYTES * 5
+            path.write_bytes(bytes(index % 251 for index in range(total)))
+            remote = FakeRemote(UPLOAD_IDENTITY)
+            sftp = remote.open_sftp()
+            target = "/home/operator/cross-runtime-resume/aw-cli"
+
+            ticks = iter([0.0, 0.0, 0.0, 100.0, 100.0, 100.0])
+            with patch.object(self.helper.time, "monotonic", lambda: next(ticks, 100.0)):
+                with self.assertRaises(self.helper.ProvisionStageError) as caught:
+                    self.helper._write_chunks(
+                        sftp, path, target, 0, total, self.helper._StageBudget(10.0), None,
+                        file_name="aw-cli",
+                    )
+            self.assertEqual(caught.exception.error_type, "upload_stalled")
+            partial = remote.fs.files[target]["data"]
+            self.assertGreater(len(partial), 0)
+            self.assertLess(len(partial), total)
+            self.assertEqual(partial, path.read_bytes()[:len(partial)])
+
+            real_open = sftp.open
+            opened_modes = []
+
+            def recording_open(remote_path, mode):
+                opened_modes.append(mode)
+                return real_open(remote_path, mode)
+
+            sftp.open = recording_open
+            with patch.object(self.helper.time, "monotonic", lambda: 0.0):
+                sent = self.helper._write_chunks(
+                    sftp, path, target, len(partial), total,
+                    self.helper._StageBudget(self.helper._upload_budget_secs(total)), None,
+                    file_name="aw-cli",
+                )
+            self.assertEqual(sent, total)
+            self.assertEqual(opened_modes, ["ab"], "a resumed upload must append, not rewrite")
+            self.assertEqual(remote.fs.files[target]["data"], path.read_bytes())
+
+    def test_exec_bounded_enforces_wall_deadline(self):
+        class NeverClient:
+            def exec_command(self, command, timeout=None):
+                channel = _FakeChannel()
+                channel.exit_status_ready = lambda: False
+                return _FakeSide(channel), _FakeSide(channel), _FakeSide(channel)
+        with self.assertRaises(self.helper.ProvisionStageError) as caught:
+            self.helper.exec_bounded(NeverClient(), "sleep 100", 0.0,
+                                     stage="verify", failure_type="preflight_timeout")
+        self.assertEqual(caught.exception.error_type, "preflight_timeout")
+        self.assertEqual(caught.exception.diagnostics["stage"], "verify")
+
+    def test_stage_accepts_existing_progress_only_directory(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            endpoint = {"schema": "model-endpoint/1", "base_url": "https://model.example",
+                        "model": "test-model",
+                        "certificate_pem": "-----BEGIN CERTIFICATE-----x-----END CERTIFICATE-----",
+                        "timeout_secs": 240}
+            assets = {"worker": {"path": "/b/aw-cli", "bytes": 100, "sha256": "a" * 64, "content": b"worker"},
+                      "loader": {"path": "/b/lib", "bytes": 200, "sha256": "b" * 64, "content": b"loader"}}
+            output = root / "worker-new"
+            output.mkdir()
+            (output / self.helper.PROGRESS_FILENAME).write_text("{}\n", encoding="utf-8")
+            staged = self.helper.stage_local_provisioning(
+                output, "linux-x", "worker-b", "192.0.2.10", 22,
+                identity=dict(UPLOAD_IDENTITY), known_hosts=root / "known_hosts",
+                private_key=b"private", protocol_key=b"p" * 32,
+                remote_root="/home/operator/cross-runtime-aaaaaaaaaaaa",
+                assets=assets, endpoint=endpoint,
+            )
+            self.assertTrue((output / "gateway.json").exists())
+            self.assertTrue((output / self.helper.PROGRESS_FILENAME).exists())
+            (output / "stray.txt").write_text("x", encoding="utf-8")
+            with self.assertRaises(FileExistsError):
+                self.helper.stage_local_provisioning(
+                    output, "linux-x", "worker-b", "192.0.2.10", 22,
+                    identity=dict(UPLOAD_IDENTITY), known_hosts=root / "known_hosts",
+                    private_key=b"private", protocol_key=b"p" * 32,
+                    remote_root="/home/operator/cross-runtime-aaaaaaaaaaaa",
+                    assets=assets, endpoint=endpoint,
+                )
+
+
+def good_root():
+    return "/home/operator/cross-runtime-eeeeeeeeeeee"
 
 
 if __name__ == "__main__":

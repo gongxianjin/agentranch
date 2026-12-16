@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use crate::{config::{Actor, NodeSpec}, core::protocol::{Envelope, ExecutionIdentity, PROTOCOL}};
+use crate::{config::{Actor, NodeSpec}, core::protocol::{Envelope, ExecutionIdentity, PROTOCOL, ENVELOPE_TTL_SECS, RUN_DEADLINE_SECS}};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Serialize,Deserialize};
 use serde_json::{Value,json};
@@ -34,6 +34,14 @@ pub struct ExitProof {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodeReadiness {pub id:String,pub address:String,pub used:u32,pub slots:u32,pub admitted:bool,pub healthy:bool,pub draining:bool,pub verified:bool,pub observed_at:u64}
+
+/// The statuses a run never leaves on its own: it finished, failed, was
+/// cancelled, or a human abandoned it. Whether it still holds a slot is a
+/// separate fact (`assignments.released`): `failed`/`cancelled` without exit
+/// proof are terminal and may still hold one. The gates that decide from a
+/// status alone (ledger idle, refused replacement, submit gate, project page)
+/// ask here instead of repeating the list.
+pub fn is_terminal_status(status:&str)->bool{matches!(status,"done"|"failed"|"cancelled"|"abandoned")}
 
 /// The result of a successful replay: the run's post-admission status and whether
 /// its slot is now released.
@@ -119,7 +127,7 @@ fn read_assignment(db:&Connection,id:&str,attempt:u32)->Result<Option<Assignment
     Ok(db.query_row("SELECT node,address,released FROM assignments WHERE run=?1 AND attempt=?2",params![id,attempt],|row|Ok(Assignment{run_id:id.into(),attempt,node_id:row.get(0)?,address:row.get(1)?,released:row.get(2)?})).optional()?)
 }
 fn enqueue(db:&Connection,deployment:&str,node:&NodeSpec,run:&Run,kind:&str,payload:Value,now:u64)->Result<()> {
-    let mut envelope=Envelope{schema:PROTOCOL.into(),message_id:Uuid::new_v4().to_string(),deployment:deployment.into(),from:"A".into(),to:node.id.clone(),run_id:run.id.clone(),attempt:run.attempt,epoch:run.epoch.clone(),kind:kind.into(),sent_at:now,expires_at:now.saturating_add(300),payload,mac:String::new()};
+    let mut envelope=Envelope{schema:PROTOCOL.into(),message_id:Uuid::new_v4().to_string(),deployment:deployment.into(),from:"A".into(),to:node.id.clone(),run_id:run.id.clone(),attempt:run.attempt,epoch:run.epoch.clone(),kind:kind.into(),sent_at:now,expires_at:now.saturating_add(ENVELOPE_TTL_SECS),payload,mac:String::new()};
     envelope.sign(&hex::decode(&node.key_hex)?)?;envelope.verify(&hex::decode(&node.key_hex)?,deployment,&node.id,now)?;
     db.execute("INSERT INTO outbox(id,destination,body,sent) VALUES(?1,?2,?3,0)",params![envelope.message_id,node.address,serde_json::to_string(&envelope)?])?;Ok(())
 }
@@ -321,6 +329,16 @@ fn admit_owner_terminal_tx(
     if !matches!(updated.status.as_str(), "cancel_pending"|"cancelled"|"failed"|"done") {
         updated.status = if verification.passed { "done" } else { "failed" }.into();
     }
+    if updated.template == "project-work-v1" && !verification.passed {
+        let (code, detail) = super::child_failure::parse_envelope(report).context("missing typed project failure")?;
+        let stdout = hex::decode(&bundle.stdout_prefix_hex)?;
+        ensure!(record.direct_wait.exit_code == Some(2) && record.direct_wait.termination_signal.is_none()
+            && super::child_failure::CODES.contains(&code)
+            && *report == super::child_failure::envelope(code, detail, &updated.template)
+            && record.stdout.total_read_bytes == stdout.len() as u64
+            && serde_json::from_slice::<Value>(&stdout)? == *report, "project failure exit or stdout mismatch");
+        updated.detail["reason"] = json!(format!("native owner failed: code={code} detail={detail}"));
+    }
     updated.detail["report"] = report.clone();
     updated.detail["verification"] = serde_json::to_value(&verification)?;
     updated.detail["owner_admission"] = json!("admitted");
@@ -429,6 +447,12 @@ impl Store {
     /// attempt writes exactly one `run.abandon_rejected` audit row and leaves the
     /// run untouched.
     pub fn abandon(&mut self, actor:&Actor, id:&str, reason:&str, force:bool, query_message_id:Option<&str>, now:u64)->Result<Run>{
+        self.abandon_inner(actor,id,reason,force,query_message_id,now,false)
+    }
+    pub(super) fn abandon_interrupted(&mut self,run:&Run,reason:&str,force:bool,query_message_id:Option<&str>,now:u64)->Result<Run>{
+        self.abandon_inner(&run.owner,&run.id,reason,force,query_message_id,now,true)
+    }
+    fn abandon_inner(&mut self,actor:&Actor,id:&str,reason:&str,force:bool,query_message_id:Option<&str>,now:u64,interrupted:bool)->Result<Run>{
         use rusqlite::Transaction;
         let reason=reason.trim();
         let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -448,6 +472,7 @@ impl Store {
         // and its slot is still held (the documented exception).
         let retry_safe=run0.detail.get("retry_safe")==Some(&json!(true));
         let assignable=matches!(run0.status.as_str(),"unknown"|"cancel_pending")
+            || (interrupted && force && !is_terminal_status(&run0.status) && owner_evidence_row(&tx,id,run0.attempt)?.is_none())
             || (matches!(run0.status.as_str(),"failed"|"cancelled") && !retry_safe);
         if !assignable { return reject(tx,actor,&run0,now,"execution_not_abandonable"); }
         let assignment=read_assignment(&tx,&run0.id,run0.attempt)?;
@@ -551,7 +576,7 @@ impl Store {
             run.status=if matches!(query.outcome,TakeoverOutcome::Running){"running"}else{"waiting_approval"}.into();
             run.session=Some(adoptable_session);
             let next_generation=if now>=run.deadline { generation+1 } else { generation.max(1) };
-            if now>=run.deadline { run.deadline=now.saturating_add(300); }
+            if now>=run.deadline { run.deadline=now.saturating_add(RUN_DEADLINE_SECS); }
             run.detail["reattach"]=json!({"generation":next_generation,"at":now});
             save_run(&tx,&run)?;
             audit_takeover(&tx,actor,&run,query,now,next_generation,&prev_status)?;
@@ -891,7 +916,7 @@ impl Store {
         // `worker_artifact_sha256`. A placeholder of the same shape keeps the
         // estimate on the conservative side instead of leaving a ~110-byte gap
         // in which a run is queued and then can never be framed.
-        for node in capable{let mut payload=json!({"template":run.template,"deadline":run.deadline,"worker_id":node.id,"worker_artifact_sha256":"0".repeat(64),"project_work":work});if !skills.is_empty(){payload["skills"]=json!(skills);}let mut m=Envelope{schema:PROTOCOL.into(),message_id:Uuid::new_v4().to_string(),deployment:self.deployment.clone(),from:"A".into(),to:node.id.clone(),run_id:run.id.clone(),attempt:run.attempt,epoch:run.epoch.clone(),kind:"start".into(),sent_at:now,expires_at:now.saturating_add(300),payload,mac:String::new()};m.sign(&hex::decode(&node.key_hex)?)?;m.verify(&hex::decode(&node.key_hex)?,&self.deployment,&node.id,now).context("document execution exceeds native signed frame limit; import is retained but no task is queued")?;}
+        for node in capable{let mut payload=json!({"template":run.template,"deadline":run.deadline,"worker_id":node.id,"worker_artifact_sha256":"0".repeat(64),"project_work":work});if !skills.is_empty(){payload["skills"]=json!(skills);}let mut m=Envelope{schema:PROTOCOL.into(),message_id:Uuid::new_v4().to_string(),deployment:self.deployment.clone(),from:"A".into(),to:node.id.clone(),run_id:run.id.clone(),attempt:run.attempt,epoch:run.epoch.clone(),kind:"start".into(),sent_at:now,expires_at:now.saturating_add(ENVELOPE_TTL_SECS),payload,mac:String::new()};m.sign(&hex::decode(&node.key_hex)?)?;m.verify(&hex::decode(&node.key_hex)?,&self.deployment,&node.id,now).context("document execution exceeds native signed frame limit; import is retained but no task is queued")?;}
         let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;tx.execute("INSERT INTO runs(id,body,status,attempt) VALUES(?1,?2,?3,?4)",params![run.id,serde_json::to_string(&run)?,run.status,run.attempt])?;tx.commit()?;Ok(run)
     }
     /// Remove a freshly queued run that could not be assigned. No assignment or
@@ -903,6 +928,46 @@ impl Store {
         ensure!(deleted==1,"queued run was assigned or is no longer present");
         tx.commit()?;
         Ok(())
+    }
+    pub(super) fn action_run(&self, action:&str) -> Result<Option<Run>> {
+        let id:Option<String>=self.db.query_row("SELECT id FROM runs WHERE json_extract(body,'$.detail.project_work.action_id')=?1 ORDER BY seq DESC LIMIT 1",[action],|r|r.get(0)).optional()?;
+        id.map(|id|self.run(&id)).transpose()
+    }
+
+    /// Open only the already selected controller DB. No node keys, SSH, schema
+    /// creation, readiness changes or authority to start work. Writes are only
+    /// requested by an explicit local abandonment under the controller lock.
+    pub(super) fn history(ledger:&super::provision_ledger::ProvisionLedger, write:bool) -> Result<Self> {
+        use super::provision::ensure_no_reparse_ancestors;
+        let gateway=ledger.gateway_path.as_deref().context("missing historical gateway")?;
+        let config=super::ssh_gateway::SshGatewayConfig::load(gateway)?;
+        let dir=ledger.output_dir.as_deref().context("missing attempt")?.join("controller-state");
+        for suffix in ["","-wal","-shm","-journal"] {
+            ensure_no_reparse_ancestors(&dir.join(format!("controller.sqlite{suffix}")))?;
+        }
+        let path=dir.join("controller.sqlite");
+        ensure!(path.is_file(),"historical controller database missing");
+        let flags=if write {rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE} else {rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY};
+        let db=Connection::open_with_flags(path,flags)?;
+        db.pragma_update(None,"trusted_schema",false)?;
+        let version:u32=db.pragma_query_value(None,"user_version",|r|r.get(0))?;
+        let deployment:String=db.query_row("SELECT value FROM metadata WHERE key='deployment'",[],|r|r.get(0))?;
+        let address:String=db.query_row("SELECT address FROM nodes WHERE id=?1",[&config.worker_id],|r|r.get(0))?;
+        ensure!(version==2 && deployment==config.deployment && address==format!("{}:22",config.host),"historical controller identity mismatch");
+        Ok(Self{db,deployment,nodes:vec![],readiness_required:true})
+    }
+    pub(super) fn held_runs(&self) -> Result<Vec<Run>> {
+        let mut s=self.db.prepare("SELECT run,attempt,node,address FROM assignments WHERE released=0")?;
+        let mut rows=s.query([])?;
+        let mut runs=vec![];
+        while let Some(row)=rows.next()? {
+            let run=self.run(&row.get::<_,String>(0)?)?;
+            let node:String=row.get(2)?;
+            let address:String=self.db.query_row("SELECT address FROM nodes WHERE id=?1",[&node],|r|r.get(0))?;
+            ensure!(run.attempt==row.get::<_,u32>(1)? && run.detail["worker_id"]==node && address==row.get::<_,String>(3)?,"historical assignment mismatch");
+            runs.push(run);
+        }
+        Ok(runs)
     }
     pub fn run(&self,id:&str)->Result<Run>{read_run(&self.db,id)}
     /// Annotate a run's detail with a manager-local observation (e.g. the
@@ -1012,13 +1077,49 @@ impl Store {
         tx.commit()?;
         Ok(released)
     }
+    /// User-initiated stop for a run whose transport was just torn down.
+    ///
+    /// This is deliberately not an exit proof: it stops the Manager exchange,
+    /// releases the slot, and records that the worker state is unproven. It is
+    /// only reachable from the live dispatch path (the transport polled the
+    /// cancel flag), never as an automatic replay of an UNKNOWN run.
+    pub fn user_cancel(&mut self,actor:&Actor,id:&str,reason:&str,now:u64)->Result<Run>{
+        let reason=reason.trim();
+        ensure!(!reason.is_empty()&&reason.len()<=512,"invalid cancel reason");
+        let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut run=owned(&tx,actor,id)?;
+        ensure!(!matches!(run.status.as_str(),"done"|"failed"|"cancelled"|"abandoned"),"execution is already terminal");
+        if let Some(assignment)=read_assignment(&tx,id,run.attempt)? {
+            if !assignment.released {
+                tx.execute("UPDATE assignments SET released=1 WHERE run=?1 AND attempt=?2 AND released=0",params![run.id,run.attempt])?;
+            }
+        }
+        let previous_status=run.status.clone();
+        run.status="cancelled".into();
+        run.detail["cancel"]=json!({"reason":reason,"actor":actor,"at":now,
+            "transport_stopped":true,"worker_state_unproven":true,"previous_status":previous_status});
+        save_run(&tx,&run)?;
+        Store::audit_tx(&tx,json!({"at":now,"actor":actor,"action":"run.user_cancel",
+            "run_id":run.id,"attempt":run.attempt,"epoch":run.epoch,"reason":reason,
+            "previous_status":previous_status}))?;
+        tx.commit()?;Ok(run)
+    }
     pub fn retry(&mut self,actor:&Actor,id:&str,attempt:u32)->Result<Run>{
         let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;let mut r=owned(&tx,actor,id)?;
         ensure!(r.attempt==attempt&&matches!(r.status.as_str(),"failed"|"cancelled")&&r.detail.get("retry_safe")==Some(&json!(true)),"execution is not safely retryable");
         if let Some(a)=read_assignment(&tx,id,attempt)?{ensure!(a.released,"previous assignment still reserved");}
         tx.execute("INSERT INTO attempts VALUES(?1,?2,?3)",params![id,attempt,serde_json::to_string(&r)?])?;
+        let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+        // Preserve only the inputs a project run needs to be re-executed;
+        // previous reports/artifacts/owner evidence must never leak into the
+        // new attempt. UNKNOWN stays non-retryable via `retry_safe`.
+        let mut detail=json!({"created_at":now,"progress_at":now,
+            "retry_of":{"run_id":id,"attempt":attempt}});
+        for key in ["project_work","pinned_node","skills"] {
+            if let Some(value)=r.detail.get(key){ detail[key]=value.clone(); }
+        }
         r.attempt=r.attempt.checked_add(1).context("attempt overflow")?;r.epoch=Uuid::new_v4().to_string();r.status="queued".into();r.session=None;r.spawn_intent=false;
-        let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();r.deadline=now+900;r.detail=json!({"created_at":now,"progress_at":now});save_run(&tx,&r)?;tx.commit()?;Ok(r)
+        r.deadline=now+900;r.detail=detail;save_run(&tx,&r)?;tx.commit()?;Ok(r)
     }
 }
 

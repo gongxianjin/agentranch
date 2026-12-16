@@ -59,6 +59,7 @@ fn work_for(stage: ProjectStage) -> ProjectWork {
         target_task: None, repair_reason: None, repair_round: 0,
         test_spec: if needs_test_inputs { Some(frozen()) } else { None },
         artifact: if needs_test_inputs { Some(frozen()) } else { None },
+        target_path: None, target_bytes: None, completed_files: vec![],
     }
 }
 

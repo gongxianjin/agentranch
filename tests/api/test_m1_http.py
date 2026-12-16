@@ -56,6 +56,7 @@ PROJECT_KEYS = {
     "project_path",
     "product_path",
     "document",
+    "plan",
     "tasks",
     "actions",
     "blockers",

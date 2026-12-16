@@ -16,8 +16,10 @@ import json
 import os
 import re
 import shlex
+import socket
 import stat
 import struct
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -36,6 +38,31 @@ MAX_RESULT_FRAME = MAX_RESULT + MAX_PRIVATE_KEY + 64
 FIXED_PORT = 22
 PREREQUISITES_FILENAME = "provisioning-prerequisites.json"
 PREREQUISITES_SCHEMA = "worker-provision-prerequisites/1"
+PROGRESS_SCHEMA = "ao-provision-progress/1"
+PROGRESS_PREFIX = "AO-PROVISION-PROGRESS "
+PROGRESS_FILENAME = "progress.jsonl"
+STAGE_CONNECT_SECS = 30.0
+STAGE_VERIFY_SECS = 30.0
+STAGE_PREFLIGHT_SECS = 60.0
+# §6.5 derives the upload budget from a 30 KB/s floor. The spec's worked
+# example (13,120,024 B full upload -> 437 s) uses the decimal 30 KB/s rate,
+# so keep the divisor decimal for that arithmetic to hold.
+MIN_UPLOAD_BYTES_PER_SEC = 30 * 1000
+UPLOAD_BUDGET_FLOOR_SECS = 30.0
+UPLOAD_CHUNK_BYTES = 256 * 1024
+ASSET_CACHE_DIRNAME = ".ar-worker-cache"
+CACHE_KEEP_VERSIONS = 2
+MAX_RESUME_ROOTS = 64
+BINARY_ASSET_NAMES = ("aw-cli", "libsqlite3.so.0")
+# Windows without long-path support rejects any path of 260+ characters, which
+# makes the bundled cryptography/paramiko sources unreadable. Keep the operator
+# next step specific so this packaging problem is never mistaken for a
+# credential or host-key failure.
+RUNTIME_UNAVAILABLE_NEXT = (
+    "内置 Python 无法加载 paramiko（常见原因：安装目录过深触发 Windows 260 字符路径上限）；"
+    "请把完整程序包移动到较短目录（例如 C:\\agentranch\\）后重试，或启用 Windows 长路径支持；"
+    "无需修改 root 密码或 known_hosts"
+)
 _ALLOWED_METADATA_FIELDS = frozenset({
     "schema",
     "host",
@@ -45,6 +72,8 @@ _ALLOWED_METADATA_FIELDS = frozenset({
     "connect_addr",
     "output_dir",
     "attempt_id",
+    "resume_roots",
+    "cleanup_roots",
 })
 _SECRET_FIELD_MARKERS = (
     "password",
@@ -144,7 +173,55 @@ def decode_frame(raw: bytes) -> tuple[dict[str, Any], bytes, bytes]:
     return metadata, root_password, model_token
 
 
-def _validate_output_dir(value: Any) -> Path:
+class ProgressWriter:
+    """Append one durable progress line per stage/byte milestone.
+
+    The Manager reads ``progress.jsonl`` after a timeout (the helper may be
+    SIGKILLed before it can report anything), so each line is flushed before
+    the next network call. ``stderr`` mirrors the same line for live display.
+    """
+
+    def __init__(self, output_dir: str | Path) -> None:
+        self.output = Path(output_dir)
+        self.path = self.output / PROGRESS_FILENAME
+        self.started = time.monotonic()
+        self.remote_root: str | None = None
+        self.last_bytes_emit = 0.0
+
+    def emit(self, stage: str, *, durable: bool = True, **fields: Any) -> None:
+        event: dict[str, Any] = {
+            "schema": PROGRESS_SCHEMA,
+            "stage": stage,
+            "elapsed_ms": int((time.monotonic() - self.started) * 1000),
+        }
+        if self.remote_root:
+            event["remote_root"] = self.remote_root
+        event.update({key: value for key, value in fields.items() if value is not None})
+        line = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+        with open(self.path, "a", encoding="utf-8") as stream:
+            stream.write(line + "\n")
+            stream.flush()
+            if durable:
+                os.fsync(stream.fileno())
+        print(PROGRESS_PREFIX + line, file=sys.stderr, flush=True)
+
+    def bytes(self, stage: str, *, file: str, sent: int, total: int, source: str | None = None) -> None:
+        now = time.monotonic()
+        if now - self.last_bytes_emit < 1.0 and sent not in (0, total):
+            return
+        self.last_bytes_emit = now
+        self.emit(stage, durable=False, file=file, bytes=sent, total=total, source=source)
+
+
+def _only_progress(output: Path) -> bool:
+    try:
+        entries = {entry.name for entry in output.iterdir()}
+    except OSError:
+        return False
+    return entries <= {PROGRESS_FILENAME}
+
+
+def _validate_output_dir(value: Any, *, allow_existing_progress: bool = False) -> Path:
     if not isinstance(value, (str, Path)) or not str(value):
         raise ValueError("output_dir is required")
     path = Path(value).expanduser()
@@ -162,18 +239,25 @@ def _validate_output_dir(value: Any) -> Path:
         current = parent
     resolved = path.resolve(strict=False)
     if resolved.exists():
+        if allow_existing_progress and resolved.is_dir() and _only_progress(resolved):
+            return resolved
         raise ValueError("output_dir must be a new directory")
     return resolved
 
 
-def _validate_metadata(metadata: dict[str, Any], *, require_output_dir: bool = False) -> None:
+def _validate_metadata(metadata: dict[str, Any], *, require_output_dir: bool = False,
+                       allow_existing_output: bool = False) -> None:
     _validate_metadata_fields(metadata)
     if "attempt_id" in metadata and not _safe_attempt_id(metadata["attempt_id"]):
         raise ValueError("attempt_id is invalid")
     if metadata.get("schema") != "worker-provision/1":
         raise ValueError("unsupported worker provisioning schema")
     if require_output_dir or "output_dir" in metadata:
-        _validate_output_dir(metadata.get("output_dir"))
+        # Entry validation must see a new directory. Later stages re-validate
+        # the same metadata after this attempt created its directory and wrote
+        # progress.jsonl; that in-progress shape is the only accepted existing
+        # directory, and never a second attempt's output.
+        _validate_output_dir(metadata.get("output_dir"), allow_existing_progress=allow_existing_output)
     host = metadata.get("host")
     if not isinstance(host, str) or not host or len(host) > 255:
         raise ValueError("host is required")
@@ -204,6 +288,9 @@ def _validate_metadata(metadata: dict[str, Any], *, require_output_dir: bool = F
             raise ValueError("connect_addr must be an ip:port literal") from exc
         if override_address.version != 4 or not 1 <= override_port <= 65535:
             raise ValueError("connect_addr must be an IPv4:port literal")
+    for field in ("resume_roots", "cleanup_roots"):
+        if field in metadata:
+            _validate_remote_root_list(metadata[field])
 
 
 def validate_request(metadata: dict[str, Any], root_password: bytes, model_token: bytes, *, require_output_dir: bool = False) -> None:
@@ -231,11 +318,10 @@ def build_endpoint_config(base_url: str, model: str, certificate_pem: str, *,
         "base_url": base_url,
         "model": model,
         "certificate_pem": certificate_pem,
-        # 240 matches ModelEndpoint::MAX_TIMEOUT_SECS and the historical
-        # working chain (dist/linux221-deploy-20261116-01): reasoning models
-        # can generate past 120 s. 240 s + owner overhead stays inside the
-        # 270 s gateway exchange window.
-        "timeout_secs": 240,
+        # 600 matches ModelEndpoint::MAX_TIMEOUT_SECS (P3-L; G1 showed a
+        # single-file step still writing at 463 s). 600 s + owner overhead
+        # stays inside the 630 s worker / 660 s gateway window.
+        "timeout_secs": 600,
     }
     if connect_addr is not None:
         # A connect override only steers TCP for the URL host; TLS SNI, name
@@ -307,8 +393,29 @@ def _safe_remote_staging_root(value: Any) -> bool:
     )
 
 
+def _validate_remote_root_list(value: Any) -> None:
+    """Validate a bounded, duplicate-free list of staging-root shaped paths."""
+    if not isinstance(value, list):
+        raise ValueError("resume/cleanup roots must be a JSON array")
+    if len(value) > MAX_RESUME_ROOTS:
+        raise ValueError("resume/cleanup roots exceed the bound")
+    seen = set()
+    for item in value:
+        if not _safe_remote_staging_root(item):
+            raise ValueError("resume/cleanup root is not a safe staging path")
+        if item in seen:
+            raise ValueError("resume/cleanup roots contain a duplicate")
+        seen.add(item)
+
+
 def _safe_reason_code(value: Any) -> bool:
     return isinstance(value, str) and bool(re.fullmatch(r"[a-z][a-z0-9_]{0,63}", value))
+
+
+def _is_timeout(exc: BaseException) -> bool:
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return True
+    return "timed out" in str(exc).lower() or "timeout" in type(exc).__name__.lower()
 
 
 def _safe_identity(identity: dict[str, Any]) -> None:
@@ -396,7 +503,7 @@ def build_internal_configs(
         "key_file": "protocol.key",
         "cgroup_root": f"/sys/fs/cgroup/user.slice/user-{identity['uid']}.slice/user@{identity['uid']}.service",
         "cgroup_root_mode": "current-unit", "artifact_sha256": worker_asset["sha256"],
-        "timeout_secs": 270,
+        "timeout_secs": 630,
     }
     gateway = {
         "schema": "native-ssh-gateway/1", "deployment": deployment, "worker_id": worker_id,
@@ -404,8 +511,8 @@ def build_internal_configs(
         "identity_file": ordinary_key, "controller_config": controller_path, "key_file": protocol,
         "state_dir": str(output / "gateway-state"), "remote_worker": remote_worker,
         "remote_config": remote_config, "artifact_sha256": worker_asset["sha256"],
-        "artifact_bytes": worker_asset["bytes"], "timeout_secs": 300,
-        "launch_mode": "delegated-user-service", "expected_worker_timeout_secs": 270,
+        "artifact_bytes": worker_asset["bytes"], "timeout_secs": 660,
+        "launch_mode": "delegated-user-service", "expected_worker_timeout_secs": 630,
         "remote_library_path": remote_library, "remote_library_sha256": loader_asset["sha256"],
         "remote_library_bytes": loader_asset["bytes"],
     }
@@ -441,26 +548,47 @@ def provision_worker(
         raise ProvisionStageError("root_ssh_unavailable", "检查 root 凭据后重试")
     if not isinstance(model_token, bytes) or not model_token or len(model_token) > MAX_SECRET:
         raise ProvisionStageError("model_endpoint_invalid", "检查 API key 后重试")
+    # Local prerequisite reads are not network work; keeping them before the
+    # directory is created preserves the "no output on early failure" contract.
+    prepared = prepare_local_provisioning(metadata, prerequisites, install_root)
+    controlled_output.mkdir(parents=True, exist_ok=False)
+    progress = ProgressWriter(controlled_output)
+    progress.emit("provision", durable=True, phase="start")
+    asset_version = prerequisites.get("asset_version") if isinstance(prerequisites, dict) else None
     try:
-        prepared = prepare_local_provisioning(metadata, prerequisites, install_root)
+        progress.emit("connect", durable=True, phase="start",
+                      root_user=metadata.get("root_user"), host=metadata.get("host"))
         access = bootstrap_ordinary_access(
             metadata, root_password, prepared["known_hosts"],
             key_generator=key_generator, connector=connector, key_connector=key_connector,
+            timeout=STAGE_CONNECT_SECS,
         )
+        progress.emit("connect", durable=True, phase="done")
         identity = access["identity"]
         deployment = deployment or f"worker-{uuid.uuid4().hex[:12]}"
         remote_root = f"{identity['home']}/cross-runtime-{uuid.uuid4().hex[:12]}"
         protocol_key = os.urandom(32)
+        progress.remote_root = remote_root
+        progress.emit("root", durable=True, remote_root=remote_root)
         staged = stage_local_provisioning(
-            output_dir, deployment, worker_id, metadata["host"], FIXED_PORT,
+            controlled_output, deployment, worker_id, metadata["host"], FIXED_PORT,
             identity=identity, known_hosts=prepared["known_hosts"], private_key=access["private_key"],
             protocol_key=protocol_key, remote_root=remote_root, assets=prepared["assets"],
             endpoint=prepared["endpoint"],
         )
-        ordinary = (key_connector or connect_ordinary_ssh)(
-            metadata["host"], identity["user"], prepared["known_hosts"],
-            private_key=access["private_key"], port=FIXED_PORT, timeout=15,
-        )
+        try:
+            ordinary = (key_connector or connect_ordinary_ssh)(
+                metadata["host"], identity["user"], prepared["known_hosts"],
+                private_key=access["private_key"], port=FIXED_PORT, timeout=STAGE_CONNECT_SECS,
+            )
+        except ProvisionStageError:
+            raise
+        except Exception as exc:
+            if _is_timeout(exc):
+                raise ProvisionStageError("connect_timeout", "检查 Worker 网络与 SSH 服务后重试",
+                                          {"stage": "connect"}) from exc
+            raise
+        upload_passed = False
         try:
             upload = upload_staged_worker(
                 ordinary,
@@ -481,11 +609,19 @@ def provision_worker(
                                             "sha256": hashlib.sha256(Path(staged["output_dir"]).joinpath("model-endpoint.json").read_bytes()).hexdigest()},
                     "protocol.key": {"bytes": 65, "sha256": hashlib.sha256(protocol_key.hex().encode("ascii") + b"\n").hexdigest()},
                 },
+                asset_version=asset_version,
+                resume_roots=metadata.get("resume_roots"),
+                progress=progress,
             )
-            preflight = remote_preflight(ordinary, staged["configs"], identity, prepared["assets"])
+            preflight = remote_preflight(ordinary, staged["configs"], identity, prepared["assets"],
+                                         progress=progress)
+            upload_passed = (upload.get("status") == "PASS_REMOTE_UPLOAD"
+                             and preflight.get("status") == "PASS_REMOTE_PREFLIGHT")
+            if upload_passed:
+                cleanup_remote_roots(ordinary, identity, metadata.get("cleanup_roots"), progress=progress)
         finally:
             ordinary.close()
-        if upload.get("status") != "PASS_REMOTE_UPLOAD" or preflight.get("status") != "PASS_REMOTE_PREFLIGHT":
+        if not upload_passed:
             raise ProvisionStageError("remote_preflight_failed", "远端上传或 preflight 未通过，请检查 Worker 后重试")
         result = redacted_result(
             "PASS_WORKER_PROVISION", failed_stage=None, error_type=None,
@@ -498,9 +634,15 @@ def provision_worker(
             attempt_id=attempt_id,
         )
         return result, access["private_key"]
-    except (LocalPrerequisiteError, ProvisionStageError):
+    except ProvisionStageError as exc:
+        progress.emit("failed", durable=True, phase="failed", error_type=exc.error_type,
+                      failed_stage=exc.diagnostics.get("stage"))
+        raise
+    except LocalPrerequisiteError as exc:
+        progress.emit("failed", durable=True, phase="failed", error_type=exc.error_type)
         raise
     except Exception as exc:
+        progress.emit("failed", durable=True, phase="failed", error_type="orchestration_failed")
         raise ProvisionStageError("orchestration_failed", "检查最新阶段错误并保留现有配置后重试") from exc
 
 
@@ -550,12 +692,19 @@ def stage_local_provisioning(
     assets: dict[str, Any],
     endpoint: dict[str, Any],
 ) -> dict[str, Any]:
-    """Create one fresh local provisioning directory with exclusive writes."""
+    """Create one fresh local provisioning directory with exclusive writes.
+
+    The parent may already exist when it holds only ``progress.jsonl``: the
+    helper creates that directory before the first network stage so a killed
+    attempt still leaves a readable progress trail (§6.5).
+    """
     requested_output = Path(output_dir).expanduser()
-    if requested_output.exists():
+    if requested_output.exists() and not _only_progress(requested_output.resolve()):
         raise FileExistsError(requested_output)
-    output = _validate_output_dir(requested_output)
-    output.mkdir(parents=True, exist_ok=False)
+    output = _validate_output_dir(requested_output, allow_existing_progress=True)
+    created = not output.exists()
+    if created:
+        output.mkdir(parents=True, exist_ok=False)
     try:
         if not isinstance(protocol_key, bytes) or len(protocol_key) != 32:
             raise ValueError("protocol key must contain exactly 32 bytes")
@@ -575,11 +724,14 @@ def stage_local_provisioning(
         _write_json_exclusive(output / "gateway.json", configs["gateway"])
         return {"output_dir": str(output), "configs": configs}
     except Exception:
-        # The parent was required to be new; leave no partial staging behind.
-        for child in output.iterdir():
-            if child.is_file():
-                child.unlink()
-        output.rmdir()
+        # Keep progress.jsonl so the failed attempt stays diagnosable.
+        if created:
+            for child in output.iterdir():
+                if child.is_file() and child.name != PROGRESS_FILENAME:
+                    try:
+                        child.unlink()
+                    except OSError:
+                        pass
         raise
 
 
@@ -630,6 +782,176 @@ def _remote_version_path(remote_root: str) -> str:
     return f"{remote_root}/.asset-version"
 
 
+def _upload_budget_secs(total_bytes: int) -> float:
+    """Upload-stage wall budget: full bytes / 30 KB/s, floored (spec §6.5)."""
+    if total_bytes <= 0:
+        return UPLOAD_BUDGET_FLOOR_SECS
+    return max(UPLOAD_BUDGET_FLOOR_SECS, total_bytes / MIN_UPLOAD_BYTES_PER_SEC)
+
+
+class _StageBudget:
+    """One monotonic wall deadline shared by the whole upload stage."""
+
+    def __init__(self, seconds: float) -> None:
+        self.deadline = time.monotonic() + max(0.0, seconds)
+
+    def expired(self) -> bool:
+        return time.monotonic() > self.deadline
+
+
+def _sha256_file(path: Path) -> tuple[int, str]:
+    digest = hashlib.sha256()
+    size = 0
+    with open(path, "rb") as stream:
+        while True:
+            chunk = stream.read(UPLOAD_CHUNK_BYTES)
+            if not chunk:
+                break
+            size += len(chunk)
+            digest.update(chunk)
+    return size, digest.hexdigest()
+
+
+def _remote_stat(sftp: Any, path: str) -> Any:
+    try:
+        return sftp.stat(path)
+    except Exception:
+        return None
+
+
+def _remote_size(sftp: Any, path: str) -> int | None:
+    attrs = _remote_stat(sftp, path)
+    if attrs is None:
+        return None
+    size = getattr(attrs, "st_size", None)
+    return int(size) if isinstance(size, int) else None
+
+
+def _remote_sha256(client: Any, path: str, *, timeout: float,
+                   progress: ProgressWriter | None = None) -> str | None:
+    code, output, error = exec_bounded(
+        client, f"sha256sum {shlex.quote(path)}", timeout,
+        stage="upload", failure_type="upload_stalled", progress=progress,
+    )
+    if code != 0 or error:
+        return None
+    fields = output.decode("utf-8", errors="replace").split()
+    return fields[0] if fields else None
+
+
+def _remote_remove_file(sftp: Any, path: str) -> None:
+    try:
+        sftp.remove(path)
+    except Exception:
+        pass
+
+
+def _remote_copy(client: Any, source: str, dest: str, *, timeout: float,
+                 progress: ProgressWriter | None = None) -> None:
+    command = f"set -eu; umask 077; cp -f -- {shlex.quote(source)} {shlex.quote(dest)}"
+    code, _output, error = exec_bounded(
+        client, command, timeout, stage="upload", failure_type="upload_stalled",
+        progress=progress,
+    )
+    if code != 0 or error:
+        raise ProvisionStageError("remote_upload_failed", "检查远端目录权限和资产后重试",
+                                  {"stage": "upload"})
+
+
+def _remote_link_or_copy(client: Any, source: str, dest: str, *, timeout: float,
+                         progress: ProgressWriter | None = None) -> None:
+    command = (
+        "set -eu; umask 077; "
+        f"ln -- {shlex.quote(source)} {shlex.quote(dest)} 2>/dev/null || "
+        f"cp -f -- {shlex.quote(source)} {shlex.quote(dest)}"
+    )
+    code, _output, error = exec_bounded(
+        client, command, timeout, stage="upload", failure_type="upload_stalled",
+        progress=progress,
+    )
+    if code != 0 or error:
+        raise ProvisionStageError("remote_upload_failed", "检查远端目录权限和资产后重试",
+                                  {"stage": "upload"})
+
+
+def _write_chunks(
+    sftp: Any,
+    local_path: Path,
+    remote_path: str,
+    start_offset: int,
+    total: int,
+    budget: _StageBudget,
+    progress: ProgressWriter | None,
+    *,
+    file_name: str,
+    source: str | None = None,
+    stage: str = "upload",
+) -> int:
+    """Stream one file into the remote handle in bounded chunks.
+
+    ``start_offset`` is the number of bytes already present remotely; the
+    matching local prefix is skipped so a partial transfer resumes instead of
+    restarting from zero.
+    """
+    if budget.expired():
+        raise ProvisionStageError(
+            "upload_stalled", "检查 Worker 网络与最小上传速率后重试",
+            {"stage": stage, "file": file_name, "bytes": start_offset, "total": total},
+        )
+    mode = "ab" if start_offset > 0 else "wb"
+    sent = start_offset
+    with open(local_path, "rb") as local:
+        local.seek(start_offset)
+        with sftp.open(remote_path, mode) as remote:
+            while True:
+                if budget.expired():
+                    raise ProvisionStageError(
+                        "upload_stalled", "检查 Worker 网络与最小上传速率后重试",
+                        {"stage": stage, "file": file_name, "bytes": sent, "total": total},
+                    )
+                chunk = local.read(UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                remote.write(chunk)
+                sent += len(chunk)
+                if progress is not None:
+                    progress.bytes(stage, file=file_name, sent=sent, total=total, source=source)
+    return sent
+
+
+def _prepare_remote_dir(client: Any, root: str, *, timeout: float,
+                        progress: ProgressWriter | None = None) -> None:
+    command = (
+        "set -eu; umask 077; "
+        f"mkdir -p {shlex.quote(root)}; mkdir -p {shlex.quote(root + '/lib')}; "
+        f"chmod 700 {shlex.quote(root)} {shlex.quote(root + '/lib')}"
+    )
+    code, _output, error = exec_bounded(
+        client, command, timeout, stage="upload", failure_type="upload_stalled",
+        progress=progress,
+    )
+    if code != 0 or error:
+        raise ProvisionStageError("remote_upload_failed", "检查远端目录权限后重试",
+                                  {"stage": "upload", "remote_side_effects": "present"})
+
+
+def _write_remote_version(client: Any, root: str, version: str, *, timeout: float,
+                          progress: ProgressWriter | None = None) -> None:
+    path = _remote_version_path(root)
+    command = (
+        "set -eu; umask 077; "
+        f"printf '%s\\n' {shlex.quote(version)} > {shlex.quote(path)}; "
+        f"chmod 600 {shlex.quote(path)}"
+    )
+    code, _output, error = exec_bounded(
+        client, command, timeout, stage="upload", failure_type="upload_stalled",
+        progress=progress,
+    )
+    if code != 0 or error:
+        raise ProvisionStageError("remote_upload_failed", "检查远端目录权限和资产版本后重试",
+                                  {"stage": "upload"})
+
+
 def _remote_identity(
     client: Any,
     remote_root: str,
@@ -640,6 +962,7 @@ def _remote_identity(
     asset_version: str | None,
     *,
     timeout: float,
+    progress: ProgressWriter | None = None,
 ) -> dict[str, dict[str, Any]]:
     remote_paths = _remote_asset_paths(remote_root)
     checks = []
@@ -655,15 +978,10 @@ def _remote_identity(
             f"stat -c '%u %g %a %s %n' {shlex.quote(version_path)}",
             f"cat -- {shlex.quote(version_path)}",
         ))
-    stdin, stdout, stderr = client.exec_command("set -eu; " + "; ".join(checks), timeout=timeout)
-    try:
-        stdin.close()
-        output = stdout.read(MAX_RESULT + 1)
-        error = stderr.read(MAX_RESULT + 1)
-        code = stdout.channel.recv_exit_status()
-    finally:
-        stdout.close()
-        stderr.close()
+    code, output, error = exec_bounded(
+        client, "set -eu; " + "; ".join(checks), timeout,
+        stage="verify", failure_type="preflight_timeout", progress=progress,
+    )
     if code != 0 or error or len(output) > MAX_RESULT or len(error) > MAX_RESULT:
         raise ValueError("remote asset identity command failed")
     lines = [line.strip() for line in output.decode("utf-8").splitlines() if line.strip()]
@@ -700,6 +1018,179 @@ def _remote_identity(
     return remote_identity
 
 
+def _valid_resume_roots(sftp: Any, identity: dict[str, Any], roots: Any) -> list[str]:
+    """Keep only resume roots that are exactly the owner's staging dirs."""
+    if not isinstance(roots, list):
+        return []
+    valid: list[str] = []
+    prefix = identity["home"] + "/"
+    for root in roots:
+        if not _safe_remote_staging_root(root) or not root.startswith(prefix):
+            continue
+        attrs = _remote_stat(sftp, root)
+        if attrs is None or not stat.S_ISDIR(attrs.st_mode):
+            continue
+        if attrs.st_uid != identity["uid"] or attrs.st_gid != identity["gid"]:
+            continue
+        valid.append(root)
+    return valid
+
+
+def _binary_target_path(root: str, name: str) -> str:
+    """Remote location for one binary asset inside ``root``."""
+    if name == "aw-cli":
+        return f"{root}/aw-cli"
+    return f"{root}/lib/libsqlite3.so.0"
+
+
+def _find_binary_source(client: Any, sftp: Any, roots: list[str], name: str,
+                        expected_bytes: int, expected_sha: str, *, timeout: float,
+                        progress: ProgressWriter | None) -> dict[str, Any] | None:
+    """Pick the best resume source: a verified full copy wins over a partial."""
+    best_partial: dict[str, Any] | None = None
+    for root in roots:
+        path = _binary_target_path(root, name)
+        size = _remote_size(sftp, path)
+        if size is None:
+            continue
+        if size == expected_bytes:
+            if _remote_sha256(client, path, timeout=timeout, progress=progress) == expected_sha:
+                return {"path": path, "bytes": size, "full": True}
+            continue
+        if 0 < size < expected_bytes and (best_partial is None or size > best_partial["bytes"]):
+            best_partial = {"path": path, "bytes": size, "full": False}
+    return best_partial
+
+
+def _evict_cache_versions(client: Any, identity: dict[str, Any], cache_root: str,
+                          current_version: str, *, timeout: float,
+                          progress: ProgressWriter | None) -> None:
+    """Best-effort: keep the newest unreferenced cache versions (§6.5)."""
+    cache_base = cache_root.rsplit("/", 1)[0]
+    try:
+        list_command = (
+            "set -eu; "
+            f"for d in {shlex.quote(cache_base)}/*/; do "
+            "[ -d \"$d\" ] || continue; "
+            "printf '%s\\t%s\\n' \"$(stat -c %Y \"$d\")\" \"$(basename \"$d\")\"; "
+            "done"
+        )
+        code, output, error = exec_bounded(
+            client, list_command, timeout, stage="cleanup", failure_type="preflight_timeout",
+            progress=progress,
+        )
+        if code != 0 or error:
+            return
+        versions: list[tuple[int, str]] = []
+        for line in output.decode("utf-8", errors="replace").splitlines():
+            mtime_text, _sep, name = line.partition("\t")
+            if mtime_text.isdecimal() and _safe_asset_version(name):
+                versions.append((int(mtime_text), name))
+        ref_command = (
+            "set -eu; "
+            f"for r in {shlex.quote(identity['home'])}/cross-runtime-*; do "
+            "[ -f \"$r/.asset-version\" ] || continue; "
+            "cat -- \"$r/.asset-version\"; "
+            "done"
+        )
+        code, output, error = exec_bounded(
+            client, ref_command, timeout, stage="cleanup", failure_type="preflight_timeout",
+            progress=progress,
+        )
+        if code != 0 or error:
+            return  # Never evict when the live-run scan is unreliable.
+        referenced = {line.strip() for line in output.decode("utf-8", errors="replace").splitlines() if line.strip()}
+        candidates = [(mtime, name) for mtime, name in versions
+                      if name not in referenced and name != current_version]
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        for _mtime, name in candidates[CACHE_KEEP_VERSIONS:]:
+            if not _safe_asset_version(name):
+                continue
+            exec_bounded(
+                client, "set -eu; rm -rf -- " + shlex.quote(f"{cache_base}/{name}"), timeout,
+                stage="cleanup", failure_type="preflight_timeout", progress=progress,
+            )
+    except Exception:
+        return
+
+
+def cleanup_remote_roots(client: Any, identity: dict[str, Any], roots: Any, *,
+                         timeout: float = STAGE_VERIFY_SECS,
+                         progress: ProgressWriter | None = None) -> list[str]:
+    """Best-effort delete of owner-owned failed staging dirs after success."""
+    if not isinstance(roots, list) or not roots:
+        return []
+    removed: list[str] = []
+    sftp = client.open_sftp()
+    try:
+        for root in roots:
+            if not _safe_remote_staging_root(root) or not root.startswith(identity["home"] + "/"):
+                continue
+            attrs = _remote_stat(sftp, root)
+            if attrs is None or not stat.S_ISDIR(attrs.st_mode):
+                continue
+            if attrs.st_uid != identity["uid"] or attrs.st_gid != identity["gid"]:
+                continue
+            if progress is not None:
+                progress.emit("cleanup", durable=True, phase="remove", path=root)
+            try:
+                code, _output, error = exec_bounded(
+                    client, "set -eu; rm -rf -- " + shlex.quote(root), timeout,
+                    stage="cleanup", failure_type="preflight_timeout", progress=progress,
+                )
+                if code == 0 and not error:
+                    removed.append(root)
+            except Exception:
+                continue
+    finally:
+        sftp.close()
+    return removed
+
+
+def _legacy_full_upload(client: Any, local_files: dict[str, Path | str],
+                        checked: dict[str, dict[str, Any]], remote_root: str,
+                        identity: dict[str, Any], modes: dict[str, int],
+                        names: tuple[str, ...], asset_version: str | None, *,
+                        timeout: float, progress: ProgressWriter | None) -> dict[str, Any]:
+    """Legacy explicit-reuse fallback: full single-shot upload into a new root.
+
+    Only reached when a caller passes ``reuse_remote_root`` and the candidate
+    tree fails verification. ``provision_worker`` never passes that parameter,
+    so production always uses the chunked/resumable path above.
+    """
+    _prepare_remote_dir(client, remote_root, timeout=timeout, progress=progress)
+    try:
+        sftp = client.open_sftp()
+        try:
+            remote_paths = _remote_asset_paths(remote_root)
+            for name in names:
+                sftp.put(str(Path(local_files[name]).expanduser().resolve()), remote_paths[name])
+                sftp.chmod(remote_paths[name], modes[name])
+        finally:
+            sftp.close()
+        if asset_version is not None:
+            _write_remote_version(client, remote_root, asset_version, timeout=timeout, progress=progress)
+        remote_identity = _remote_identity(
+            client, remote_root, identity, modes, checked, names, asset_version,
+            timeout=STAGE_VERIFY_SECS, progress=progress,
+        )
+        return {
+            "status": "PASS_REMOTE_UPLOAD", "remote_root": remote_root,
+            "files": {
+                name: {**record, "reused": False, "uploaded": True, "asset_version": asset_version}
+                for name, record in remote_identity.items()
+            },
+        }
+    except ProvisionStageError:
+        raise
+    except Exception as exc:
+        raise ProvisionStageError(
+            "remote_upload_failed", "检查远端目录权限、文件 owner/mode 和资产 hash 后重试",
+            {"stage": "upload", "remote_root": remote_root,
+             "remote_side_effects": "present", "reason_code": "remote_upload_failed"},
+        ) from exc
+
+
 def upload_staged_worker(
     client: Any,
     local_files: dict[str, Path | str],
@@ -707,11 +1198,19 @@ def upload_staged_worker(
     identity: dict[str, Any],
     *,
     expected: dict[str, dict[str, Any]],
-    timeout: float = 30.0,
+    timeout: float = STAGE_VERIFY_SECS,
     asset_version: str | None = None,
+    resume_roots: Any = None,
+    progress: ProgressWriter | None = None,
     reuse_remote_root: str | None = None,
 ) -> dict[str, Any]:
-    """Upload a fresh owner-owned tree, or reuse an explicitly verified tree."""
+    """Upload one fresh owner-owned run tree with resume, cache and verify.
+
+    ``reuse_remote_root`` is accepted for signature compatibility. Production
+    (``provision_worker``) never passes it and always creates a fresh run
+    directory; when a caller does pass it, a fully verified matching tree is
+    reused as-is, otherwise a fresh tree is uploaded.
+    """
     _safe_identity(identity)
     if not _safe_linux_path(remote_root) or remote_root.endswith("/"):
         raise ProvisionStageError("remote_upload_invalid", "重新生成安全的远端 staging 路径后重试")
@@ -733,25 +1232,28 @@ def upload_staged_worker(
             path = Path(local_files[name]).expanduser().resolve()
             if not path.is_file():
                 raise ValueError(f"local upload file is missing: {name}")
-            content = path.read_bytes()
-            digest = hashlib.sha256(content).hexdigest()
+            size, digest = _sha256_file(path)
             record = expected[name]
-            if (type(record.get("bytes")) is not int or record["bytes"] != len(content)
+            if (type(record.get("bytes")) is not int or record["bytes"] != size
                     or record.get("sha256") != digest
                     or ("version" in record and record["version"] != asset_version)):
                 raise ValueError(f"local upload identity mismatch: {name}")
-            checked[name] = {"bytes": len(content), "sha256": digest}
+            checked[name] = {"bytes": size, "sha256": digest, "path": path}
     except Exception as exc:
-        raise ProvisionStageError("remote_upload_failed", "检查远端目录权限、文件 owner/mode 和资产 hash 后重试") from exc
-    selected_root = remote_root
+        raise ProvisionStageError("remote_upload_failed",
+                                  "检查远端目录权限、文件 owner/mode 和资产 hash 后重试") from exc
+    cache_root = f"{identity['home']}/{ASSET_CACHE_DIRNAME}/{asset_version}" if asset_version else None
+    target_paths = _remote_asset_paths(remote_root)
+    if progress is not None and getattr(progress, "remote_root", None) is None:
+        progress.remote_root = remote_root
     if reuse_remote_root is not None:
         if (not _safe_linux_path(reuse_remote_root) or reuse_remote_root.endswith("/")
                 or not reuse_remote_root.startswith(identity["home"] + "/cross-runtime-")):
             raise ProvisionStageError("remote_upload_invalid", "仅可复用普通用户目录下的显式 staging 路径")
         try:
             existing = _remote_identity(
-                client, reuse_remote_root, identity, modes, expected, names, asset_version,
-                timeout=timeout,
+                client, reuse_remote_root, identity, modes, checked, names, asset_version,
+                timeout=timeout, progress=progress,
             )
             return {
                 "status": "PASS_REMOTE_UPLOAD", "remote_root": reuse_remote_root,
@@ -762,55 +1264,126 @@ def upload_staged_worker(
                 },
             }
         except Exception:
-            selected_root = f"{identity['home']}/cross-runtime-{uuid.uuid4().hex[:12]}"
-    remote_paths = _remote_asset_paths(selected_root)
-    remote_mutation_started = False
-    try:
-        command = (
-            "set -eu; umask 077; "
-            f"mkdir {shlex.quote(selected_root)}; mkdir {shlex.quote(selected_root + '/lib')}; "
-            f"chmod 700 {shlex.quote(selected_root)} {shlex.quote(selected_root + '/lib')}"
-        )
-        remote_mutation_started = True
-        stdin, stdout, stderr = client.exec_command(command, timeout=timeout)
-        stdin.close()
-        code = stdout.channel.recv_exit_status()
-        error = stderr.read(MAX_RESULT + 1)
-        stdout.close()
-        stderr.close()
-        if code != 0 or error:
-            raise ValueError("remote staging directory creation failed")
-        sftp = client.open_sftp()
-        try:
-            for name in names:
-                remote = remote_paths[name]
-                sftp.put(str(Path(local_files[name]).expanduser().resolve()), remote)
-                sftp.chmod(remote, modes[name])
-        finally:
-            sftp.close()
-        if asset_version is not None:
-            version_path = _remote_version_path(selected_root)
-            command = (
-                "set -eu; umask 077; "
-                f"printf '%s\\n' {shlex.quote(asset_version)} > {shlex.quote(version_path)}; "
-                f"chmod 600 {shlex.quote(version_path)}"
+            fresh_root = f"{identity['home']}/cross-runtime-{uuid.uuid4().hex[:12]}"
+            return _legacy_full_upload(
+                client, local_files, checked, fresh_root, identity, modes, names,
+                asset_version, timeout=timeout, progress=progress,
             )
-            stdin, stdout, stderr = client.exec_command(command, timeout=timeout)
-            stdin.close()
-            code = stdout.channel.recv_exit_status()
-            error = stderr.read(MAX_RESULT + 1)
-            stdout.close()
-            stderr.close()
-            if code != 0 or error:
-                raise ValueError("remote asset version write failed")
+    sftp = None
+    try:
+        sftp = client.open_sftp()
+        _prepare_remote_dir(client, remote_root, timeout=timeout, progress=progress)
+        if cache_root:
+            _prepare_remote_dir(client, cache_root, timeout=timeout, progress=progress)
+        sources = _valid_resume_roots(sftp, identity, resume_roots)
+        # Plan before timing the budget so only actually-transferred bytes count.
+        plans: dict[str, dict[str, Any]] = {}
+        transfer_bytes = 0
+        for name in names:
+            if cache_root and name in BINARY_ASSET_NAMES:
+                dest = _binary_target_path(cache_root, name)
+            else:
+                dest = target_paths[name]
+            expected_bytes = checked[name]["bytes"]
+            expected_sha = checked[name]["sha256"]
+            existing = _remote_size(sftp, dest)
+            if (name in BINARY_ASSET_NAMES and existing == expected_bytes
+                    and _remote_sha256(client, dest, timeout=timeout, progress=progress) == expected_sha):
+                plans[name] = {"dest": dest, "action": "reuse"}
+                continue
+            if name not in BINARY_ASSET_NAMES and existing is not None:
+                # Configs are always uploaded fresh; never resume or reuse them.
+                _remote_remove_file(sftp, dest)
+                existing = None
+            if existing is not None and existing >= expected_bytes:
+                _remote_remove_file(sftp, dest)
+                existing = None
+            source = None
+            if name in BINARY_ASSET_NAMES:
+                source = _find_binary_source(
+                    client, sftp, sources, name, expected_bytes, expected_sha,
+                    timeout=timeout, progress=progress,
+                )
+            if source is not None and source["full"]:
+                plans[name] = {"dest": dest, "action": "link", "source": source["path"]}
+                continue
+            plans[name] = {
+                "dest": dest,
+                "action": "transfer",
+                "resume": existing if (isinstance(existing, int) and 0 <= existing < expected_bytes) else 0,
+                "partial": source["path"] if source else None,
+                "partial_bytes": source["bytes"] if source else 0,
+            }
+            transfer_bytes += expected_bytes
+        budget = _StageBudget(_upload_budget_secs(transfer_bytes))
+        for name in names:
+            plan = plans[name]
+            expected_bytes = checked[name]["bytes"]
+            expected_sha = checked[name]["sha256"]
+            if progress is not None:
+                progress.emit("upload", durable=True, phase="file", file=name,
+                              total=expected_bytes, action=plan["action"])
+            if plan["action"] == "transfer":
+                offset = 0
+                source_desc = "local"
+                if plan["partial"]:
+                    # Never hardlink a file we will append to: copy the prefix.
+                    _remote_remove_file(sftp, plan["dest"])
+                    _remote_copy(client, plan["partial"], plan["dest"], timeout=timeout, progress=progress)
+                    offset = int(plan["partial_bytes"])
+                    source_desc = "resume-copy"
+                elif plan["resume"]:
+                    offset = int(plan["resume"])
+                    source_desc = "resume-remote"
+                _write_chunks(sftp, checked[name]["path"], plan["dest"], offset,
+                              expected_bytes, budget, progress, file_name=name, source=source_desc)
+                if _remote_sha256(client, plan["dest"], timeout=timeout, progress=progress) != expected_sha:
+                    _remote_remove_file(sftp, plan["dest"])
+                    _write_chunks(sftp, checked[name]["path"], plan["dest"], 0,
+                                  expected_bytes, budget, progress, file_name=name, source="local")
+                    if _remote_sha256(client, plan["dest"], timeout=timeout, progress=progress) != expected_sha:
+                        raise ProvisionStageError(
+                            "upload_hash_mismatch", "删除远端部分文件后重新准备 Worker",
+                            {"stage": "upload", "file": name, "bytes": expected_bytes, "total": expected_bytes},
+                        )
+            elif plan["action"] == "link":
+                _remote_remove_file(sftp, plan["dest"])
+                _remote_link_or_copy(client, plan["source"], plan["dest"], timeout=timeout, progress=progress)
+                if _remote_sha256(client, plan["dest"], timeout=timeout, progress=progress) != expected_sha:
+                    raise ProvisionStageError(
+                        "upload_hash_mismatch", "删除远端部分文件后重新准备 Worker",
+                        {"stage": "upload", "file": name, "bytes": 0, "total": expected_bytes},
+                    )
+            if cache_root and name in BINARY_ASSET_NAMES:
+                sftp.chmod(plan["dest"], modes[name])
+                target = target_paths[name]
+                _remote_remove_file(sftp, target)
+                _remote_link_or_copy(client, plan["dest"], target, timeout=timeout, progress=progress)
+                sftp.chmod(target, modes[name])
+            else:
+                sftp.chmod(plan["dest"], modes[name])
+            if plan["action"] == "transfer" and progress is not None:
+                progress.bytes("upload", file=name, sent=expected_bytes, total=expected_bytes,
+                               source=source_desc)
+        if cache_root:
+            _write_remote_version(client, cache_root, asset_version, timeout=timeout, progress=progress)
+            _write_remote_version(client, remote_root, asset_version, timeout=timeout, progress=progress)
+        if progress is not None:
+            progress.emit("verify", durable=True, phase="start")
         remote_identity = _remote_identity(
-            client, selected_root, identity, modes, expected, names, asset_version,
-            timeout=timeout,
+            client, remote_root, identity, modes, checked, names, asset_version,
+            timeout=STAGE_VERIFY_SECS, progress=progress,
         )
+        if progress is not None:
+            progress.emit("verify", durable=True, phase="done")
+        if cache_root:
+            _evict_cache_versions(client, identity, cache_root, asset_version,
+                                  timeout=timeout, progress=progress)
         return {
-            "status": "PASS_REMOTE_UPLOAD", "remote_root": selected_root,
+            "status": "PASS_REMOTE_UPLOAD", "remote_root": remote_root,
             "files": {
-                name: {**record, "reused": False, "uploaded": True,
+                name: {**record, "reused": plans[name]["action"] == "reuse",
+                       "uploaded": plans[name]["action"] != "reuse",
                        "asset_version": asset_version}
                 for name, record in remote_identity.items()
             },
@@ -818,15 +1391,14 @@ def upload_staged_worker(
     except ProvisionStageError:
         raise
     except Exception as exc:
-        diagnostics = {
-            "stage": "remote_upload",
-            "remote_root": selected_root,
-            "remote_side_effects": "present" if remote_mutation_started else "absent",
-            "reason_code": "remote_upload_failed",
-        }
         raise ProvisionStageError(
-            "remote_upload_failed", "检查远端目录权限、文件 owner/mode 和资产 hash 后重试", diagnostics
+            "remote_upload_failed", "检查远端目录权限、文件 owner/mode 和资产 hash 后重试",
+            {"stage": "upload", "remote_root": remote_root,
+             "remote_side_effects": "present", "reason_code": "remote_upload_failed"},
         ) from exc
+    finally:
+        if sftp is not None:
+            sftp.close()
 
 
 def remote_preflight(
@@ -835,7 +1407,8 @@ def remote_preflight(
     identity: dict[str, Any],
     assets: dict[str, Any],
     *,
-    timeout: float = 30.0,
+    timeout: float = STAGE_PREFLIGHT_SECS,
+    progress: ProgressWriter | None = None,
 ) -> dict[str, Any]:
     """Run bounded, read-only owner/cgroup/artifact checks on the worker."""
     _safe_identity(identity)
@@ -871,15 +1444,18 @@ def remote_preflight(
     if len(command) > MAX_RESULT:
         raise ProvisionStageError("remote_preflight_invalid", "远端 preflight 命令超出大小限制")
     try:
-        stdin, stdout, stderr = client.exec_command(command, timeout=timeout)
-        stdin.close()
-        output = stdout.read(MAX_RESULT + 1)
-        error = stderr.read(MAX_RESULT + 1)
-        code = stdout.channel.recv_exit_status()
-        stdout.close()
-        stderr.close()
+        if progress is not None:
+            progress.emit("preflight", durable=True, phase="start")
+        code, output, error = exec_bounded(
+            client, command, timeout,
+            stage="preflight", failure_type="preflight_timeout", progress=progress,
+        )
+    except ProvisionStageError:
+        raise
     except Exception as exc:
         raise ProvisionStageError("remote_preflight_failed", "检查远端 Worker、cgroup 和 CLI 后重试") from exc
+    if progress is not None:
+        progress.emit("preflight", durable=True, phase="done", exit_code=code)
     if len(output) > MAX_RESULT or len(error) > MAX_RESULT or code != 0 or error:
         raise ProvisionStageError("remote_preflight_failed", "检查远端 Worker、cgroup 和 CLI 后重试")
     try:
@@ -1178,6 +1754,96 @@ def _identity_lines(client: Any, command: str) -> list[str]:
         stdout.channel.close()
 
 
+def _exec_bounded_legacy(stdin: Any, stdout: Any, stderr: Any) -> tuple[int, bytes, bytes]:
+    """Read a synthetic stream pair that lacks the paramiko polling surface."""
+    try:
+        stdin.close()
+        out = stdout.read(MAX_RESULT + 1) if hasattr(stdout, "read") else b""
+        err = stderr.read(MAX_RESULT + 1) if hasattr(stderr, "read") else b""
+        code = stdout.channel.recv_exit_status()
+        return int(code), bytes(out), bytes(err)
+    finally:
+        for stream in (stdin, stdout, stderr):
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+
+def exec_bounded(
+    client: Any,
+    command: str,
+    timeout: float,
+    *,
+    stage: str,
+    failure_type: str,
+    progress: ProgressWriter | None = None,
+) -> tuple[int, bytes, bytes]:
+    """Run one remote command with a wall-clock bound.
+
+    Paramiko's ``exec_command(timeout=...)`` bounds individual reads, not the
+    wait for the remote exit status. A remote shell that never exits therefore
+    used to hold the whole helper until the Manager killed it with no
+    diagnostic. This polls the channel and closes it at the deadline.
+    """
+    started = time.monotonic()
+    deadline = started + timeout
+    stdin, stdout, stderr = client.exec_command(command, timeout=timeout)
+    channel = stdout.channel
+    if not all(hasattr(channel, name) for name in
+               ("recv_ready", "recv", "recv_stderr_ready", "recv_stderr", "exit_status_ready")):
+        # Compatibility shim for synthetic file-like streams (tests). Real
+        # paramiko channels always expose the bounded polling surface above.
+        return _exec_bounded_legacy(stdin, stdout, stderr)
+    out = bytearray()
+    err = bytearray()
+    try:
+        stdin.close()
+        while True:
+            if channel.recv_ready():
+                out.extend(channel.recv(65536))
+            if channel.recv_stderr_ready():
+                err.extend(channel.recv_stderr(65536))
+            if len(out) > MAX_RESULT or len(err) > MAX_RESULT:
+                raise ProvisionStageError(
+                    "remote_output_oversized",
+                    "检查远端命令输出后重试",
+                    {"stage": stage},
+                )
+            if channel.exit_status_ready():
+                while channel.recv_ready():
+                    out.extend(channel.recv(65536))
+                while channel.recv_stderr_ready():
+                    err.extend(channel.recv_stderr(65536))
+                return int(channel.recv_exit_status()), bytes(out), bytes(err)
+            if time.monotonic() > deadline:
+                if progress is not None:
+                    progress.emit(stage, durable=True, phase="timeout", timeout_secs=int(timeout))
+                raise ProvisionStageError(
+                    failure_type,
+                    "检查 Worker 负载、网络与最小上传速率后重试",
+                    {"stage": stage, "timeout_secs": int(timeout)},
+                )
+            time.sleep(0.02)
+    finally:
+        try:
+            stdin.close()
+        except Exception:
+            pass
+        try:
+            stdout.close()
+        except Exception:
+            pass
+        try:
+            stderr.close()
+        except Exception:
+            pass
+        try:
+            channel.close()
+        except Exception:
+            pass
+
+
 class ProvisionStageError(ValueError):
     """Safe, redacted error for one provisioning stage."""
 
@@ -1191,6 +1857,22 @@ class ProvisionStageError(ValueError):
         if any(not isinstance(value, (str, int, bool)) or isinstance(value, (str, bytes)) and len(value) > 512
                for value in self.diagnostics.values()):
             raise ValueError("provision diagnostics are invalid")
+
+
+def _load_paramiko():
+    try:
+        import paramiko
+    except Exception as exc:
+        raise ProvisionStageError("helper_runtime_unavailable", RUNTIME_UNAVAILABLE_NEXT) from exc
+    return paramiko
+
+
+def _verify_helper_runtime() -> None:
+    """Fail before any network step when the bundled runtime cannot import paramiko."""
+    try:
+        import paramiko  # noqa: F401
+    except Exception as exc:
+        raise LocalPrerequisiteError("helper_runtime_unavailable", RUNTIME_UNAVAILABLE_NEXT) from exc
 
 
 def verify_root_identity(client: Any) -> bool:
@@ -1212,7 +1894,7 @@ def bootstrap_root_identity(
     later key installation and deployment stages.
     """
     try:
-        _validate_metadata(metadata)
+        _validate_metadata(metadata, allow_existing_output=True)
         if not isinstance(root_password, bytes) or not root_password or len(root_password) > MAX_SECRET:
             raise ValueError("root password is empty or oversized")
         connect = connector or connect_ssh
@@ -1255,8 +1937,8 @@ def connect_ordinary_ssh(
     """Connect with a generated private key and explicit host-key trust."""
     if not isinstance(private_key, bytes) or not private_key or len(private_key) > MAX_PRIVATE_KEY:
         raise ValueError("ordinary private key is empty or oversized")
+    paramiko = _load_paramiko()
     try:
-        import paramiko
         key = paramiko.RSAKey.from_private_key(io.StringIO(private_key.decode("ascii")))
     except (UnicodeDecodeError, ValueError, ImportError) as exc:
         raise ValueError("ordinary private key is invalid") from exc
@@ -1288,7 +1970,7 @@ def bootstrap_ordinary_access(
     timeout: float = 15.0,
 ) -> dict[str, Any]:
     """Install and verify a generated ordinary-user SSH key."""
-    _validate_metadata(metadata)
+    _validate_metadata(metadata, allow_existing_output=True)
     if not isinstance(root_password, bytes) or not root_password or len(root_password) > MAX_SECRET:
         raise ProvisionStageError("root_ssh_unavailable", "检查 root 凭据后重试")
     root_client = None
@@ -1322,6 +2004,9 @@ def bootstrap_ordinary_access(
     except ProvisionStageError:
         raise
     except Exception as exc:
+        if _is_timeout(exc):
+            raise ProvisionStageError("connect_timeout", "检查 Worker 网络与 SSH 服务后重试",
+                                      {"stage": "connect"}) from exc
         raise ProvisionStageError(failed_stage, next_step) from exc
     finally:
         if root_client is not None:
@@ -1341,6 +2026,9 @@ def bootstrap_ordinary_access(
     except ProvisionStageError:
         raise
     except Exception as exc:
+        if _is_timeout(exc):
+            raise ProvisionStageError("connect_timeout", "检查 Worker 网络与 SSH 服务后重试",
+                                      {"stage": "connect"}) from exc
         raise ProvisionStageError(
             "ordinary_key_login_failed", "确认普通用户密钥登录和 known_hosts 后重试"
         ) from exc
@@ -1367,7 +2055,7 @@ def discover_ordinary_user(client: Any) -> dict[str, Any]:
 
 
 def generate_worker_key() -> tuple[bytes, str]:
-    import paramiko
+    paramiko = _load_paramiko()
 
     key = paramiko.RSAKey.generate(2048)
     private_stream = io.StringIO()
@@ -1499,7 +2187,7 @@ def connect_ssh(
     except UnicodeDecodeError as exc:
         raise ValueError("SSH password is not valid UTF-8") from exc
 
-    import paramiko
+    paramiko = _load_paramiko()
 
     client = paramiko.SSHClient()
     client.load_host_keys(str(known_file))
@@ -1540,6 +2228,7 @@ def main() -> int:
         # output_dir is Manager-owned IPC context. Helper has no fallback to its
         # installation directory and must block before any network operation.
         output_dir = _validate_output_dir(metadata["output_dir"])
+        _verify_helper_runtime()
         install_root = Path(__file__).resolve().parent
         prerequisites = load_prerequisites_descriptor(_descriptor_path(install_root))
         result, private_key = provision_worker(

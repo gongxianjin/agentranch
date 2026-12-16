@@ -1,13 +1,13 @@
 #![cfg(feature="gui")]
 #[path="../src/desktop/mod.rs"]
 mod desktop;
-use agentranch::{config::{Actor, Mode}, core::{projects::{DocumentSnapshot, ProjectSnapshot}, provision::{ProvisionFailure, Provisioner}, provision_ledger::{LedgerState, ProvisionLedger}, service::{AppSnapshot, GatewayView, Readiness, RunView, ServiceOptions}, store::Run}};
+use agentranch::{config::{Actor, Mode}, core::{direct_work::PlanStep, projects::{DocumentSnapshot, ProjectSnapshot}, provision::{ProvisionFailure, Provisioner}, provision_ledger::{LedgerState, ProvisionLedger}, service::{AppSnapshot, GatewayView, Readiness, RunView, ServiceOptions}, store::Run}};
 use eframe::egui;
 use std::{sync::{Arc, Barrier, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
 
 fn frame(app: &mut desktop::Workbench, context: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
     let mut output = context.run_ui(egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100., 1400.))),
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100., 2000.))),
         events,
         ..Default::default()
     }, |ui| {
@@ -908,6 +908,7 @@ fn historical_ledger(state: LedgerState) -> ProvisionLedger {
         artifact_sha256: Some("a".repeat(64)), artifact_bytes: Some(6),
         created_at: 1, updated_at: 2, failure_code: None, failure_next_step: None,
         attempt_id: None, remote_root: None, remote_side_effects: None,
+        files: None, progress: None,
     }
 }
 
@@ -983,6 +984,8 @@ fn initial_onboarding_form_shows_safe_section_and_field_hints() {
 
 fn project_snapshot(id: &str, confirmed: bool) -> ProjectSnapshot {
     ProjectSnapshot {
+        direct: None,
+        plan: vec![PlanStep { path: "index.html".into(), responsibility: "页面".into() }],
         id: id.into(),
         name: "结算项目".into(),
         phase: if confirmed { "confirmed" } else { "document_review" }.into(),
@@ -1259,7 +1262,7 @@ fn readiness_click_submit(snapshot: &AppSnapshot, pending: &desktop::pending::Pe
     let scope = egui::Id::unique(("agentranch", "project-action", "project:fresh-project:work-submit"));
     let button = context.read_response(egui::Id::unique(scope.value().wrapping_add(1))).expect("production submit action");
     let position = button.rect.center();
-    assert!(button.rect.intersects(output.shapes.iter().find_map(|s| label_center(&s.shape, "提交项目").map(|_| s.clip_rect)).unwrap()), "submit button must be visible");
+    assert!(button.rect.intersects(["提交项目", "继续未完成步骤"].iter().find_map(|label| output.shapes.iter().find_map(|s| label_center(&s.shape, label).map(|_| s.clip_rect))).expect("submit action label")), "submit button must be visible");
     let mut clicked_commands = vec![];
     for pressed in [true, false] {
         clicked_commands.extend(paint(vec![egui::Event::PointerMoved(position), egui::Event::PointerButton {
@@ -1410,4 +1413,56 @@ fn novice_view_hides_project_internals_while_diagnostics_keeps_legacy_controls()
     assert!(diagnostics.contains("sum-v1"), "diagnostics template selector missing: {diagnostics}");
     assert!(diagnostics.contains("创建任务"), "diagnostics task control missing: {diagnostics}");
     assert!(diagnostics.contains("节点与依赖"), "diagnostics dependency panel missing: {diagnostics}");
+}
+
+// Observed 2026-12-14: after "放弃任务并释放名额" the toolbar kept reading
+// "远端任务执行中", so the Worker still looked busy after its slot was released.
+#[test]
+fn abandoned_project_run_no_longer_reads_as_a_running_task() {
+    for (preflight, credentials, expected) in [
+        (true, true, "Worker 已连接，可提交项目"),
+        (false, false, "Worker 已连接，等待远端就绪"),
+    ] {
+        let mut state = snapshot(Some(readiness_gateway(preflight, credentials, 0)));
+        state.projects.push(project_snapshot("old-project", true));
+        state.runs.push(project_run("old-project", "abandoned", project_work_detail("old-project")));
+        assert_eq!(
+            desktop::provisioning_status_copy(&state, &Default::default(), None, None), expected,
+            "preflight={preflight} credentials={credentials}: an abandoned task is not running"
+        );
+    }
+    // A released slot reopens submission for other projects...
+    let mut state = snapshot(Some(readiness_gateway(true, true, 0)));
+    state.projects.push(project_snapshot("old-project", true));
+    state.runs.push(project_run("old-project", "abandoned", project_work_detail("old-project")));
+    state.projects.push(project_snapshot("fresh-project", true));
+    readiness_click_submit(&state, &Default::default(), true);
+
+    // ...and the abandoned project itself can resume without a fresh ledger
+    // (the service still waits N seconds after the old run's assigned_at).
+    let mut state = snapshot(Some(readiness_gateway(true, true, 0)));
+    state.projects.push(project_snapshot("fresh-project", true));
+    state.runs.push(project_run("fresh-project", "abandoned", project_work_detail("fresh-project")));
+    let text = readiness_click_submit(&state, &Default::default(), true);
+    for expected in ["已放弃", "名额已释放", "继续未完成步骤"] {
+        assert!(text.contains(expected), "an abandoned project needs {expected:?}: {text}");
+    }
+    for stale in ["执行中", "结果未知", "名额保留", "放弃任务并释放名额", "请新建项目"] {
+        assert!(!text.contains(stale), "an abandoned project must not read {stale:?}: {text}");
+    }
+}
+
+// Observed 2026-12-14: the settings hint told the user to restart the
+// workbench to replace a connected Worker, while the service replaces it as
+// soon as no task holds a slot. The two texts contradicted each other.
+#[test]
+fn settings_say_how_a_connected_worker_is_replaced_without_restarting() {
+    let context = egui::Context::default();
+    let mut workbench = app(&context);
+    workbench.set_snapshot_for_test(snapshot(Some(readiness_gateway(true, true, 0))));
+    open_settings(&mut workbench, &context);
+    let text = rendered(&mut workbench, &context);
+    assert!(text.contains("无需重启工作台"), "the settings must not send the user to a restart: {text}");
+    assert!(text.contains("先在项目页取消或放弃"), "the settings must name the real recovery step: {text}");
+    assert!(!text.contains("请关闭并重新打开工作台"), "restart is not the way to replace a connected Worker: {text}");
 }

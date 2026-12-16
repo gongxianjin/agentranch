@@ -43,6 +43,41 @@ fn wait_for_snapshot_run(service: &mut ServiceHandle, run_id: &str) -> Arc<agent
     }
 }
 
+fn wait_for_run_status(service: &mut ServiceHandle, run_id: &str, status: &str) -> Arc<agentranch::core::service::AppSnapshot> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let snapshot = service.snapshot();
+        if snapshot.runs.iter().any(|view| view.run.id == run_id && view.run.status == status) { return snapshot; }
+        assert!(Instant::now() < deadline, "service snapshot did not publish run {run_id} as {status}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Submits the project and waits until the ledger has published the run as
+/// `unknown`, i.e. the state in which a novice is told to release the slot.
+fn submit_until_unknown(mut service: &mut ServiceHandle, project_id: &str) -> String {
+    let request = service.try_submit(UiCommand::ProjectWorkSubmit { project_id: project_id.into() }).unwrap();
+    let result = wait_for(&mut service, request).result.unwrap();
+    assert_eq!(result["status"], "unknown");
+    let run_id = result["run_id"].as_str().unwrap().to_string();
+    wait_for_run_status(service, &run_id, "unknown");
+    run_id
+}
+
+/// Sends the abandon the project page sends and returns the receipt. The
+/// workbench reopens that project's submit barrier from
+/// `detail.project_work.project_id` in this receipt, so the contract is pinned
+/// here rather than assumed.
+fn abandon_unknown_run(mut service: &mut ServiceHandle, run_id: &str) -> serde_json::Value {
+    let request = service.try_submit(UiCommand::RunAbandon {
+        run_id: run_id.into(), reason: "用户在项目页放弃占用名额的任务".into(), force: true, query_message_id: None,
+    }).unwrap();
+    let run = wait_for(&mut service, request).result.unwrap();
+    assert_eq!(run["status"], "abandoned");
+    assert!(run["detail"]["project_work"]["project_id"].is_string(), "an abandon receipt must name the project it releases: {run}");
+    run
+}
+
 fn create_project(projects: &mut Projects) -> String {
     projects.command(UiCommand::ProjectCreate { name: "direct project work".into() })
         .unwrap()["id"].as_str().unwrap().into()
@@ -69,6 +104,38 @@ fn confirmed_document_accessor_returns_immutable_verified_identity() {
     assert_eq!(document.text, text);
     assert_eq!(document.sha256, hex::encode(Sha256::digest(text.as_bytes())));
 
+}
+
+#[test]
+fn file_plan_is_generated_validated_and_editable_before_submit() {
+    let root = tempfile::tempdir().unwrap();
+    let mut projects = Projects::open(root.path()).unwrap();
+    let id = create_project(&mut projects);
+    // The document table names a file plus extra words in one cell: §6.1 keeps
+    // the raw cell so the page can mark it and the user must correct it.
+    import_and_confirm(&mut projects, &id,
+        "# 站点\n\n| 文件 | 职责 |\n| --- | --- |\n| js/app.js three.js | 逻辑 |\n");
+    let plan = projects.snapshots().into_iter().find(|project| project.id == id).unwrap().plan;
+    assert_eq!(plan.len(), 1);
+    assert_eq!(plan[0].path, "js/app.js three.js");
+    assert!(agentranch::core::direct_work::validate_plan(&plan).is_err());
+
+    projects.command(UiCommand::ProjectPlanSet {
+        project_id: id.clone(),
+        paths: vec!["index.html".into(), "js/app.js".into()],
+    }).unwrap();
+    let plan = projects.snapshots().into_iter().find(|project| project.id == id).unwrap().plan;
+    assert_eq!(plan.iter().map(|step| step.path.as_str()).collect::<Vec<_>>(), ["index.html", "js/app.js"]);
+    assert!(agentranch::core::direct_work::validate_plan(&plan).is_ok());
+
+    let duplicate = projects.command(UiCommand::ProjectPlanSet {
+        project_id: id.clone(), paths: vec!["index.html".into(), "INDEX.HTML".into()],
+    });
+    assert!(duplicate.is_err(), "duplicate paths must be rejected: {duplicate:?}");
+    let unsafe_path = projects.command(UiCommand::ProjectPlanSet {
+        project_id: id, paths: vec!["../evil.js".into()],
+    });
+    assert!(unsafe_path.is_err(), "unsafe paths must be rejected: {unsafe_path:?}");
 }
 
 #[test]
@@ -194,10 +261,10 @@ impl agentranch::core::provision::Provisioner for FixtureProvisioner {
             "state_dir":output.join("controller-state"),"nodes":[{"id":"worker-b","address":"192.0.2.10:22","key_file":output.join("protocol.key"),"slots":1,"templates":["sum-v1","control-v1","project-work-v1"],"admitted":true,"healthy":false,"draining":false}]
         }));
         write_json(&output.join("gateway.json"), &json!({
-            "schema":"native-ssh-gateway/1","deployment":"direct-project-fixture","worker_id":"worker-b","host":"192.0.2.10","port":22,"user":"operator","known_hosts":self.bundle.join("known_hosts"),"identity_file":output.join("ordinary-user-rsa"),"controller_config":output.join("controller.json"),"key_file":output.join("protocol.key"),"state_dir":output.join("gateway-state"),"remote_worker":"/home/operator/cross-runtime-direct-project/aw-cli","remote_config":"/home/operator/cross-runtime-direct-project/worker.json","artifact_sha256":sha(b"worker"),"artifact_bytes":6,"timeout_secs":300,"launch_mode":"delegated-user-service","expected_worker_timeout_secs":270,"remote_library_path":"/home/operator/cross-runtime-direct-project/lib","remote_library_sha256":sha(b"loader"),"remote_library_bytes":6
+            "schema":"native-ssh-gateway/1","deployment":"direct-project-fixture","worker_id":"worker-b","host":"192.0.2.10","port":22,"user":"operator","known_hosts":self.bundle.join("known_hosts"),"identity_file":output.join("ordinary-user-rsa"),"controller_config":output.join("controller.json"),"key_file":output.join("protocol.key"),"state_dir":output.join("gateway-state"),"remote_worker":"/home/operator/cross-runtime-direct-project/aw-cli","remote_config":"/home/operator/cross-runtime-direct-project/worker.json","artifact_sha256":sha(b"worker"),"artifact_bytes":6,"timeout_secs":660,"launch_mode":"delegated-user-service","expected_worker_timeout_secs":630,"remote_library_path":"/home/operator/cross-runtime-direct-project/lib","remote_library_sha256":sha(b"loader"),"remote_library_bytes":6
         }));
-        write_json(&output.join("worker.json"), &json!({"schema":"native-worker-config/1","deployment":"direct-project-fixture","worker_id":"worker-b","key_file":"protocol.key","cgroup_root":"/sys/fs/cgroup/user.slice/user-1007.slice/user@1007.service","cgroup_root_mode":"current-unit","artifact_sha256":sha(b"worker"),"timeout_secs":270}));
-        write_json(&output.join("model-endpoint.json"), &json!({"schema":"model-endpoint/1","base_url":"https://model.example","model":"fixture-model","certificate_pem":"-----BEGIN CERTIFICATE-----\nsynthetic\n-----END CERTIFICATE-----\n","timeout_secs":240}));
+        write_json(&output.join("worker.json"), &json!({"schema":"native-worker-config/1","deployment":"direct-project-fixture","worker_id":"worker-b","key_file":"protocol.key","cgroup_root":"/sys/fs/cgroup/user.slice/user-1007.slice/user@1007.service","cgroup_root_mode":"current-unit","artifact_sha256":sha(b"worker"),"timeout_secs":630}));
+        write_json(&output.join("model-endpoint.json"), &json!({"schema":"model-endpoint/1","base_url":"https://model.example","model":"fixture-model","certificate_pem":"-----BEGIN CERTIFICATE-----\nsynthetic\n-----END CERTIFICATE-----\n","timeout_secs":600}));
         let value = json!({"schema":"worker-provision/1","status":"PASS_WORKER_PROVISION","preflight":true,"gateway_path":output.join("gateway.json"),"host":request.host,"worker_id":"worker-b","artifact_sha256":sha(b"worker"),"artifact_bytes":6,"attempt_id":context.attempt_id()});
         let raw = serde_json::to_vec(&value).unwrap();
         let key = b"synthetic-private-key";
@@ -216,34 +283,49 @@ fn bundle(root: &Path) -> PathBuf {
     bundle
 }
 
-struct Port;
+struct Port(Option<Value>);
 impl OwnedProcessPort for Port {
     fn owner_identity(&self) -> Result<agentranch::core::worker_owner::OwnerProcessIdentity> { Ok(agentranch::core::worker_owner::OwnerProcessIdentity { pid: 100, start_ticks: 1000 }) }
     fn launch(&mut self, _: &OwnerLaunchPlan) -> Result<LaunchFacts> { Ok(LaunchFacts { child_pid: 200, child_start_ticks: 2000, pgid: 200 }) }
-    fn wait_terminal(&mut self) -> Result<TerminalFacts> { let stream = StreamReadOutcome { prefix: vec![], total_read_bytes: 0, eof: true, error: None }; Ok(TerminalFacts { wait_completed: true, wait_method: "child_wait".into(), raw_wait_status: 0, stdout: stream.clone(), stderr: stream, cleanup: CleanupFacts { proc_scan_complete: true, process_group_scan_complete: true, cgroup_scan_complete: true, process_group_members: 0, cgroup_members: 0, error: None } }) }
+    fn wait_terminal(&mut self) -> Result<TerminalFacts> { let stream = StreamReadOutcome { prefix: vec![], total_read_bytes: 0, eof: true, error: None }; Ok(TerminalFacts { wait_completed: true, wait_method: "child_wait".into(), raw_wait_status: if self.0.is_some() { 2 << 8 } else { 0 }, stdout: if let Some(error) = &self.0 {
+        let prefix = serde_json::to_vec(error)?;
+        StreamReadOutcome { total_read_bytes: prefix.len() as u64, prefix, eof: true, error: None }
+    } else { stream.clone() }, stderr: stream, cleanup: CleanupFacts { proc_scan_complete: true, process_group_scan_complete: true, cgroup_scan_complete: true, process_group_members: 0, cgroup_members: 0, error: None } }) }
 }
 
 #[derive(Clone, Copy)]
-enum FixtureOutcome { Done, Eof }
+enum FixtureOutcome { Done, Eof, FailOnce, FailTwice, FailHttp, FailLengthTwice, DisconnectSecond }
 
 struct TerminalTransport { captured: Arc<Mutex<Option<Value>>>, calls: Arc<AtomicUsize>, outcome: FixtureOutcome }
 impl WorkerTransport for TerminalTransport {
     fn exchange(&mut self, request: &[u8], _: u64) -> Result<TransportOutput> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
         let start: Envelope = serde_json::from_slice(request.strip_suffix(b"\n").unwrap()).unwrap();
         let work = start.payload["project_work"].clone();
         *self.captured.lock().unwrap() = Some(work.clone());
-        if matches!(self.outcome, FixtureOutcome::Eof) {
+        if matches!(self.outcome, FixtureOutcome::Eof) || (matches!(self.outcome, FixtureOutcome::DisconnectSecond) && call == 1) {
             return Ok(TransportOutput { stdout: vec![], stderr: vec![], exit_code: Some(0), failure: None });
         }
         let identity = start.execution_identity().unwrap();
         let session = format!("native-{}", start.message_id);
         let mut expected_identity = identity.clone(); expected_identity.session = Some(session.clone());
         let plan = OwnerLaunchPlan { execution: expected_identity.clone(), node_id: "worker-b".into(), instance_id: "123e4567-e89b-42d3-a456-426614174000".into(), boot_id: "123e4567-e89b-12d3-a456-426614174001".into(), request_bytes: canonical(&start.payload).unwrap() };
-        let production = produce_owner_evidence(&mut Port, &plan).unwrap();
+        let failure = match self.outcome {
+            FixtureOutcome::FailOnce if call == 0 => Some(json!({"schema":"native-project-failure/1","template":"project-work-v1","code":"model_stream","detail":"model stream idle timeout after 120s"})),
+            FixtureOutcome::FailTwice if call < 2 => Some(json!({"schema":"native-project-failure/1","template":"project-work-v1","code":"model_stream","detail":"model stream idle timeout after 120s"})),
+            FixtureOutcome::FailHttp => Some(json!({"schema":"native-project-failure/1","template":"project-work-v1","code":"model_http","detail":"model HTTP status 401"})),
+            FixtureOutcome::FailLengthTwice if call < 2 => Some(json!({"schema":"native-project-failure/1","template":"project-work-v1","code":"model_length","detail":"model SSE did not finish normally (finish_reason=length)"})),
+            _ => None,
+        };
+        let production = produce_owner_evidence(&mut Port(failure.clone()), &plan).unwrap();
         let artifact = b"fixture artifact";
-        let report = json!({"project_result":{"schema":"project-result/1","project_id":work["project_id"],"action_id":work["action_id"],"stage":"develop","document_version":work["document"]["version"],"document_sha256":work["document"]["sha256"]},"artifact":{"schema":"project-artifact-package/1","project_id":work["project_id"],"action_id":work["action_id"],"document_version":work["document"]["version"],"document_sha256":work["document"]["sha256"],"files":[{"path":"index.html","size":artifact.len(),"sha256":sha(artifact),"content_hex":hex::encode(artifact)}]}});
-        let verification = OwnerVerification { passed: true, state: "verified".into(), details: json!({"meaning":"LOCAL synthetic fixture only; not real SSH/model"}) };
+        // P3 single-file steps: the fixture must answer with the step's planned
+        // target path, exactly one file, or admission fails by design.
+        let path = work["target_path"].as_str().map(str::to_owned).unwrap_or_else(|| "index.html".into());
+        let report = json!({"project_result":{"schema":"project-result/1","project_id":work["project_id"],"action_id":work["action_id"],"stage":"develop","document_version":work["document"]["version"],"document_sha256":work["document"]["sha256"]},"artifact":{"schema":"project-artifact-package/1","project_id":work["project_id"],"action_id":work["action_id"],"document_version":work["document"]["version"],"document_sha256":work["document"]["sha256"],"files":[{"path":path,"size":artifact.len(),"sha256":sha(artifact),"content_hex":hex::encode(artifact)}]}});
+        let passed = failure.is_none();
+        let report = failure.unwrap_or(report);
+        let verification = OwnerVerification { passed, state: if passed { "verified" } else { "failed" }.into(), details: json!({"meaning":"LOCAL synthetic fixture only; not real SSH/model"}) };
         let reference = OwnerEvidenceReference { schema: "owner-evidence-reference/1".into(), binding_sha256: owner_binding_sha256(&production.binding).unwrap(), bundle_sha256: owner_bundle_sha256(&production.bundle).unwrap(), record_sha256: production.bundle.record_sha256.clone(), report_sha256: owner_report_sha256(&expected_identity, &report, &verification).unwrap() };
         let launch = signed_event(&start, json!({"schema":"owner-evidence-launch/1","phase":"launch","session":session,"binding":production.binding}));
         let proof = ExitProof { run_id: start.run_id.clone(), attempt: start.attempt, epoch: start.epoch.clone(), session: Some(session.clone()), empty: true, observer_alive: true, not_started: false, owner_evidence: Some(reference.clone()) };
@@ -304,7 +386,8 @@ fn streaming_service_with_final_barrier(root: &Path, release: Arc<AtomicBool>, f
         Arc::new(|| {}), Box::new(FixtureProvisioner { bundle: bundle(root) }), Arc::new(StreamingFactory { release, finish_release, fail }), Arc::new(|| {}),
     ).unwrap();
     let activate = service.try_submit(UiCommand::ProvisionWorker { request: request() }).unwrap();
-    assert!(wait_for(&mut service, activate).result.is_ok());
+    let activated = wait_for(&mut service, activate).result;
+    assert!(activated.is_ok(), "provision activation failed: {activated:?}");
     // Provision receipt precedes loop-tail project projection; wait for the
     // actual view instead of assuming the receipt publishes project cards.
     let deadline=Instant::now()+Duration::from_secs(3);
@@ -369,7 +452,7 @@ fn collected_receipt_includes_all_preceding_live_text_in_one_ui_poll() {
 #[cfg(feature = "gui")]
 fn paint_text(app: &mut desktop::Workbench, ctx: &eframe::egui::Context) -> String {
     use eframe::egui;
-    let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200., 1800.))), ..Default::default() }, |ui| {
+    let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200., 2600.))), ..Default::default() }, |ui| {
         egui::CentralPanel::default().show(ui, |ui| app.show(ui));
     });
     output.textures_delta.clear();
@@ -822,6 +905,237 @@ fn paint_projects_frame(
     (painted_text.join("\n"), enabled, painted_text)
 }
 
+#[cfg(feature = "gui")]
+fn label_center(shape: &eframe::egui::epaint::Shape, label: &str) -> Option<eframe::egui::Pos2> {
+    match shape {
+        eframe::egui::epaint::Shape::Text(value) if value.galley.job.text == label => Some(value.pos + value.galley.size() / 2.),
+        eframe::egui::epaint::Shape::Vec(values) => values.iter().find_map(|value| label_center(value, label)),
+        _ => None,
+    }
+}
+
+/// Paints the whole workbench once and reports whether this project's
+/// "提交项目" action was enabled for the user in that frame.
+#[cfg(feature = "gui")]
+fn workbench_submit_enabled(app: &mut desktop::Workbench, ctx: &eframe::egui::Context, project_id: &str) -> bool {
+    workbench_submit_state(app, ctx, project_id).expect("project submit button")
+}
+
+/// Like `workbench_submit_enabled`, but `None` when this project's page was
+/// not the one on screen in that frame.
+#[cfg(feature = "gui")]
+fn workbench_submit_state(app: &mut desktop::Workbench, ctx: &eframe::egui::Context, project_id: &str) -> Option<bool> {
+    let _ = paint_text(app, ctx);
+    let button_id = eframe::egui::Id::unique(egui_id(&format!("project:{project_id}:work-submit")).value().wrapping_add(1));
+    ctx.read_response(button_id).map(|response| response.enabled())
+}
+
+/// Like `streaming_service`, with another confirmed project created before the
+/// one that is submitted, so the first project is what an unknown selection
+/// falls back to.
+#[cfg(feature = "gui")]
+fn streaming_service_with_an_earlier_project(root: &Path, release: Arc<AtomicBool>) -> (ServiceHandle, String, String) {
+    let state = root.join("ui");
+    let mut projects = Projects::open(&state).unwrap();
+    let earlier = create_project(&mut projects);
+    import_and_confirm(&mut projects, &earlier, "# Design\nAn earlier project; a receipt about another project must not select it.\n");
+    let id = create_project(&mut projects);
+    import_and_confirm(&mut projects, &id, "# Design\nSynthetic local stream only.\n");
+    drop(projects);
+    let mut service = ServiceHandle::spawn_with_test_work_registration_hook(
+        ServiceOptions { mode: Mode::Real, state_dir: state, worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None },
+        Arc::new(|| {}), Box::new(FixtureProvisioner { bundle: bundle(root) }), Arc::new(StreamingFactory { release, finish_release: None, fail: true }), Arc::new(|| {}),
+    ).unwrap();
+    let activate = service.try_submit(UiCommand::ProvisionWorker { request: request() }).unwrap();
+    assert!(wait_for(&mut service, activate).result.is_ok());
+    (service, earlier, id)
+}
+
+#[cfg(feature = "gui")]
+fn poll_until_settled(app: &mut desktop::Workbench) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.pending_count() > 0 {
+        app.poll();
+        assert!(Instant::now() < deadline, "workbench request did not settle");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[cfg(feature = "gui")]
+fn poll_until_run_status(app: &mut desktop::Workbench, project_id: &str, status: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let published = app.snapshot().runs.iter()
+            .find(|view| view.run.template == "project-work-v1" && view.run.detail["project_work"]["project_id"] == project_id)
+            .filter(|view| view.run.status == status)
+            .map(|view| view.run.id.clone());
+        if let Some(run_id) = published { return run_id; }
+        app.poll();
+        assert!(Instant::now() < deadline, "status {status} was not published for project {project_id}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+// Observed 2026-12-14: after "放弃任务并释放名额" the task still read
+// "执行中" on its own page, and the page gave no next step.
+#[cfg(feature = "gui")]
+#[test]
+fn project_page_reports_an_abandoned_task_and_names_the_next_step() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut service, id) = streaming_service(root.path(), Arc::new(AtomicBool::new(true)), true);
+    let run_id = submit_until_unknown(&mut service, &id);
+    abandon_unknown_run(&mut service, &run_id);
+    let snapshot = wait_for_run_status(&mut service, &run_id, "abandoned");
+    let mut projects = desktop::projects::Projects::default();
+    projects.selected = Some(id.clone());
+    let (text, enabled) = paint_projects(&mut projects, &snapshot);
+    assert!(text.contains("任务：已放弃，名额已释放"), "the list must not call an abandoned task running: {text}");
+    assert!(text.contains("最终任务结果：已放弃"), "missing abandoned result: {text}");
+    assert!(text.contains("回执提示：名额已释放；可直接提交继续未完成步骤（需等旧任务结束）"), "missing abandoned receipt guidance: {text}");
+    assert!(text.contains("现在做：点“提交项目”继续未完成步骤；若旧任务仍在 Worker 上，会等待其结束（最多 690 秒）"), "the page must name the recovery step: {text}");
+    assert!(text.contains("该任务已放弃或取消，Worker 名额已释放。提交会从第一个未完成步骤继续；若旧任务仍在 Worker 上运行，提交会被挡住并显示剩余等待时间（最多 690 秒）。"), "missing abandoned submit guidance: {text}");
+    for stale in ["执行中", "结果未知", "名额保留", "放弃任务并释放名额", "请新建项目"] {
+        assert!(!text.contains(stale), "an abandoned page must not say {stale:?}: {text}");
+    }
+    assert!(enabled, "an abandoned run may resume without re-preparing the Worker");
+    assert_eq!(snapshot.runs.len(), 1, "control: the fixture ledger holds exactly the abandoned run");
+    service.stop();
+}
+
+// The recovery a novice is told to follow ("放弃任务并释放名额", then
+// re-prepare the Worker) must work inside one session. Before the fix the
+// abandoned task still read as "执行中", the session-local submit barrier
+// stayed closed and re-preparing was refused, so only restarting helped.
+#[cfg(feature = "gui")]
+#[test]
+fn abandoned_project_task_stops_blocking_and_resubmits_after_the_worker_is_reprepared() {
+    let root = tempfile::tempdir().unwrap();
+    let (service, id) = streaming_service(root.path(), Arc::new(AtomicBool::new(true)), true);
+    let ctx = eframe::egui::Context::default();
+    let mut app = desktop::Workbench::from_service(service, &ctx, root.path().join("ui").display().to_string());
+
+    app.send(format!("work-submit:{id}"), UiCommand::ProjectWorkSubmit { project_id: id.clone() });
+    let run_id = poll_until_run_status(&mut app, &id, "unknown");
+    poll_until_settled(&mut app);
+    let unknown = paint_text(&mut app, &ctx);
+    assert!(unknown.contains("结果未知"), "control: the task must be unknown before abandon: {unknown}");
+    assert!(unknown.contains("名额保留；不要手动释放或自动重跑"), "control: an unknown task keeps its slot: {unknown}");
+    assert!(!workbench_submit_enabled(&mut app, &ctx, &id), "control: an unknown task blocks submission");
+
+    app.send(format!("abandon:{run_id}"), UiCommand::RunAbandon {
+        run_id: run_id.clone(), reason: "用户在项目页放弃占用名额的任务".into(), force: true, query_message_id: None,
+    });
+    poll_until_settled(&mut app);
+    poll_until_run_status(&mut app, &id, "abandoned");
+    let abandoned = paint_text(&mut app, &ctx);
+    assert!(abandoned.contains("已放弃"), "an abandoned task must say so instead of 执行中: {abandoned}");
+    assert!(abandoned.contains("继续未完成步骤"), "the page must name the resume step: {abandoned}");
+    assert!(!abandoned.contains("执行中"), "an abandoned task is not running: {abandoned}");
+    assert!(!abandoned.contains("结果未知"), "an abandoned task is no longer unknown: {abandoned}");
+    assert!(!abandoned.contains("名额保留"), "an abandoned task no longer holds a slot: {abandoned}");
+    assert!(!abandoned.contains("放弃任务并释放名额"), "an abandoned task has nothing left to abandon: {abandoned}");
+    assert!(workbench_submit_enabled(&mut app, &ctx, &id), "an abandoned run may resume without re-preparing the Worker");
+
+    app.send("worker-provision".into(), UiCommand::ProvisionWorker { request: request() });
+    poll_until_settled(&mut app);
+    assert!(app.snapshot().gateway.as_ref().is_some_and(|gateway| gateway.preflight_passed), "re-preparing after abandon must succeed in the same session");
+    let reprepared = paint_text(&mut app, &ctx);
+    assert!(reprepared.contains("Worker 已连接，可提交项目"), "re-preparing must reopen submission for the project: {reprepared}");
+    assert!(workbench_submit_enabled(&mut app, &ctx, &id), "the abandoned session-local output must not block the resubmission");
+
+    app.send(format!("work-submit:{id}"), UiCommand::ProjectWorkSubmit { project_id: id.clone() });
+    let rerun = poll_until_run_status(&mut app, &id, "unknown");
+    assert_ne!(rerun, run_id, "the project must dispatch as a new run after re-preparing");
+    assert_eq!(app.snapshot().runs.len(), 1, "the re-prepared Worker starts a fresh isolated ledger");
+}
+
+// The abandon receipt is a run, and a run id is no project: the page used to
+// fall back to the first project right after "放弃任务并释放名额". With two
+// or more projects the novice is then told to submit "this project" again
+// while looking at another project's page, whose "提交项目" is enabled.
+#[cfg(feature = "gui")]
+#[test]
+fn abandoning_keeps_the_page_on_the_project_whose_task_was_abandoned() {
+    let root = tempfile::tempdir().unwrap();
+    let (service, earlier, id) = streaming_service_with_an_earlier_project(root.path(), Arc::new(AtomicBool::new(true)));
+    let ctx = eframe::egui::Context::default();
+    let mut app = desktop::Workbench::from_service(service, &ctx, root.path().join("ui").display().to_string());
+    {
+        let snapshot = app.snapshot();
+        assert_eq!(snapshot.projects.len(), 2, "control: the fixture holds two projects");
+        assert_eq!(snapshot.projects[0].id, earlier, "control: the earlier project is first in the list");
+    }
+    app.send(format!("work-submit:{id}"), UiCommand::ProjectWorkSubmit { project_id: id.clone() });
+    let run_id = poll_until_run_status(&mut app, &id, "unknown");
+    poll_until_settled(&mut app);
+    assert_eq!(workbench_submit_state(&mut app, &ctx, &earlier), None, "control: only the submitted project's page is on screen");
+
+    app.send(format!("abandon:{run_id}"), UiCommand::RunAbandon {
+        run_id: run_id.clone(), reason: "用户在项目页放弃占用名额的任务".into(), force: true, query_message_id: None,
+    });
+    poll_until_settled(&mut app);
+    poll_until_run_status(&mut app, &id, "abandoned");
+
+    let jumped_to = workbench_submit_state(&mut app, &ctx, &earlier);
+    assert!(jumped_to.is_none(), "the abandon receipt moved the page to project {earlier}; its 提交项目 would be enabled: {jumped_to:?}");
+    assert_eq!(workbench_submit_state(&mut app, &ctx, &id), Some(true), "the abandoned project's page must stay on screen and offer resume");
+    let text = paint_text(&mut app, &ctx);
+    assert!(text.contains("该任务已放弃或取消，Worker 名额已释放"), "the page must stay on the abandoned task's project: {text}");
+
+    // The next step the page names must work for that same project.
+    app.send("worker-provision".into(), UiCommand::ProvisionWorker { request: request() });
+    poll_until_settled(&mut app);
+    assert_eq!(workbench_submit_state(&mut app, &ctx, &earlier), None, "re-preparing must not move the page either");
+    assert!(workbench_submit_enabled(&mut app, &ctx, &id), "the abandoned project must be the one that can be submitted again");
+}
+
+// The recovery button itself: one click emits exactly the abandon command for
+// the run that holds the slot, and only while the run still holds it.
+#[cfg(feature = "gui")]
+#[test]
+fn project_page_abandon_button_releases_only_a_slot_holding_task() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut service, id) = streaming_service(root.path(), Arc::new(AtomicBool::new(true)), true);
+    let run_id = submit_until_unknown(&mut service, &id);
+    let ctx = eframe::egui::Context::default();
+    let click_abandon = |snapshot: &agentranch::core::service::AppSnapshot| {
+        let mut projects = desktop::projects::Projects::default();
+        projects.selected = Some(id.clone());
+        let paint = |projects: &mut desktop::projects::Projects, events: Vec<eframe::egui::Event>| {
+            let mut commands = vec![];
+            let mut output = ctx.run_ui(eframe::egui::RawInput {
+                screen_rect: Some(eframe::egui::Rect::from_min_size(eframe::egui::Pos2::ZERO, eframe::egui::vec2(1200., 1800.))),
+                events, ..Default::default()
+            }, |ui| { commands = projects.show(ui, snapshot, &desktop::pending::Pending::default(), &[], false); });
+            output.textures_delta.clear();
+            (output, commands)
+        };
+        for _ in 0..3 { assert!(paint(&mut projects, vec![]).1.is_empty()); }
+        let (output, commands) = paint(&mut projects, vec![]);
+        assert!(commands.is_empty(), "idle frames must not emit: {commands:?}");
+        let mut clicked = vec![];
+        if let Some(position) = output.shapes.iter().find_map(|shape| label_center(&shape.shape, "放弃任务并释放名额")) {
+            for pressed in [true, false] {
+                clicked.extend(paint(&mut projects, vec![
+                    eframe::egui::Event::PointerMoved(position),
+                    eframe::egui::Event::PointerButton { pos: position, button: eframe::egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+                ]).1);
+            }
+        }
+        clicked
+    };
+    let unknown = (*wait_for_run_status(&mut service, &run_id, "unknown")).clone();
+    let clicked = click_abandon(&unknown);
+    assert_eq!(clicked.len(), 1, "the recovery button must emit one command: {clicked:?}");
+    assert!(matches!(&clicked[0].1, UiCommand::RunAbandon { run_id: clicked_run, force: true, .. } if *clicked_run == run_id), "unexpected command: {:?}", clicked[0].1);
+    assert_eq!(clicked[0].0, format!("abandon:{run_id}"));
+
+    abandon_unknown_run(&mut service, &run_id);
+    let abandoned = (*wait_for_run_status(&mut service, &run_id, "abandoned")).clone();
+    assert!(click_abandon(&abandoned).is_empty(), "an abandoned task must not offer the abandon button again");
+    service.stop();
+}
+
 // Catches overriding the SSE with a different project's/template's terminal
 // result, or accepting a nonterminal published value as a final result.
 #[cfg(feature = "gui")]
@@ -859,7 +1173,7 @@ fn live_result_projection_uses_only_matching_published_terminal_status() {
         assert!(sse.contains(&format!("最终任务结果：{expected}\n")), "status={status}, project_match={project_match}, template_match={template_match}: {sse}");
         assert!(sse.contains("preserved synthetic body"));
         assert!(sse.contains("本次操作失败"));
-        if project_match && template_match {
+        if project_match && template_match && !matches!(status, "cancelled" | "abandoned") {
             assert!(!enabled, "published run must still block duplicate submit");
         }
         if status == "unknown" {
@@ -1018,6 +1332,35 @@ fn project_list_prefers_terminal_run_result_without_local_activity() {
     service.stop();
 }
 
+// The progress note ends the reason, and the list shortens the reason before
+// showing it. The next step must still be read from the whole text.
+#[cfg(feature = "gui")]
+#[test]
+fn a_long_failure_reason_keeps_the_next_step_from_its_progress_note() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut service, id) = streaming_service(root.path(), Arc::new(AtomicBool::new(true)), false);
+    let request = service.try_submit(UiCommand::ProjectWorkSubmit { project_id: id.clone() }).unwrap();
+    let result = wait_for(&mut service, request).result.unwrap();
+    let run_id = result["run_id"].as_str().unwrap();
+    let mut snapshot = (*wait_for_snapshot_run(&mut service, run_id)).clone();
+    service.stop();
+    let note = "（stream progress: bytes=900000 deltas=300 content_bytes=150000 reasoning_bytes=0 elapsed_ms=242013 idle_ms=1200 delta_idle_ms=1200 stop_seen=false）";
+    let reason = format!(
+        "native owner UNKNOWN: native owner failed: code=model_stream detail=model SSE read failed: {}operation timed out{note}",
+        "request or response body error: ".repeat(16)
+    );
+    // Control: the note is not within the part the list can show.
+    assert!(!reason.chars().take(400).collect::<String>().contains("stream progress"));
+    let run = snapshot.runs.iter_mut().find(|view| view.run.id == run_id).unwrap();
+    run.run.status = "unknown".into();
+    run.run.detail["reason"] = json!(reason);
+    let mut projects = desktop::projects::Projects::default();
+    projects.selected = Some(id.clone());
+    let text = paint_project_list_item(&mut projects, &snapshot, &id);
+    assert!(text.contains("拆小设计文档"), "the note past the shown 400 characters must still decide the next step: {text}");
+    assert!(!text.contains("没有记录输出进度"), "{text}");
+}
+
 #[cfg(feature = "gui")]
 #[test]
 fn project_list_prefers_local_activity_while_run_is_active() {
@@ -1132,18 +1475,27 @@ fn terminal_project_run_disables_duplicate_submission() {
     let result = wait_for(&mut service, request).result.unwrap();
     let run_id = result["run_id"].as_str().unwrap();
     let base = (*wait_for_snapshot_run(&mut service, run_id)).clone();
-    for status in ["done", "failed", "cancelled"] {
+    for status in ["done", "failed"] {
         let mut snapshot = base.clone();
         let run = snapshot.runs.iter_mut().find(|run| run.run.id == run_id).unwrap();
         run.run.status = status.into();
         let mut projects = desktop::projects::Projects::default();
         projects.selected = Some(id.clone());
         let (text, enabled) = paint_projects(&mut projects, &snapshot);
-        assert!(text.contains("本项目已有任务结果；如需再次执行，请新建项目。"), "missing terminal boundary for {status}: {text}");
+        assert!(text.contains("该文档版本已有结果；已完成步骤不会重复派工。"), "missing terminal boundary for {status}: {text}");
         assert!(!text.contains("Worker 已连接，可提交项目"), "terminal {status} must not invite duplicate submission: {text}");
         assert!(!text.contains("完成 Worker 准备后再提交项目"), "terminal {status} must not suggest resubmission: {text}");
         assert!(!enabled, "terminal {status} must disable duplicate submission");
     }
+    // P1 §6.6: a cancelled run is resumable after the wait; it must invite a new
+    // run instead of pretending the document version is finished.
+    let mut snapshot = base.clone();
+    snapshot.runs.iter_mut().find(|run| run.run.id == run_id).unwrap().run.status = "cancelled".into();
+    let mut projects = desktop::projects::Projects::default();
+    projects.selected = Some(id.clone());
+    let (text, enabled) = paint_projects(&mut projects, &snapshot);
+    assert!(text.contains("该任务已放弃或取消"), "cancelled must offer resume: {text}");
+    assert!(enabled, "a cancelled run may resume without re-preparing the Worker");
     service.stop();
 }
 
@@ -1553,6 +1905,230 @@ impl GatewayTransportFactory for FixtureFactory {
     }
 }
 
+fn direct_service(root: &Path, factory: Arc<FixtureFactory>) -> ServiceHandle {
+    ServiceHandle::spawn_with_test_work_registration_hook(
+        ServiceOptions { mode: Mode::Real, state_dir: root.join("ui"), worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None },
+        Arc::new(|| {}), Box::new(FixtureProvisioner { bundle: if root.join("bundle").exists() { root.join("bundle") } else { bundle(root) } }), factory, Arc::new(|| {}),
+    ).unwrap()
+}
+
+fn activate_direct(service: &mut ServiceHandle) {
+    let activate = service.try_submit(UiCommand::ProvisionWorker { request: request() }).unwrap();
+    wait_for(service, activate).result.unwrap();
+}
+
+#[test]
+fn offline_recovery_rebuilds_only_the_admitted_files_and_rejects_a_changed_package() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("ui");
+    let mut projects = Projects::open(&state).unwrap();
+    let id = create_project(&mut projects);
+    import_and_confirm(&mut projects, &id, "# Files");
+    drop(projects);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let factory = Arc::new(FixtureFactory { captured: Arc::new(Mutex::new(None)), calls: calls.clone(), outcome: FixtureOutcome::Done });
+    let mut service = direct_service(root.path(), factory.clone());
+    activate_direct(&mut service);
+    let submit = || UiCommand::ProjectWorkSubmit { project_id: id.clone() };
+    let fault = state.join("artifacts");
+    std::fs::write(&fault, b"fault").unwrap();
+    let req = service.try_submit(submit()).unwrap();
+    let error = wait_for(&mut service, req).result.unwrap_err();
+    assert!(error.message.contains("物化"));
+    let snapshot = service.snapshot();
+    let progress = snapshot.projects[0].direct.as_ref().unwrap();
+    assert!(progress.pending_save.is_some() && progress.completed.is_empty());
+    assert_eq!(snapshot.gateway.as_ref().unwrap().used_slots, 0);
+    service.stop();
+    drop(service);
+    std::fs::rename(&fault, state.join("fault-fixture")).unwrap();
+    let mut service = direct_service(root.path(), factory);
+    let req = service.try_submit(submit()).unwrap();
+    let first = wait_for(&mut service, req).result.unwrap();
+    assert!(service.snapshot().gateway.is_none());
+    let dir = Path::new(first["artifact_dir"].as_str().unwrap());
+    assert_eq!(std::fs::read(dir.join("index.html")).unwrap(), b"fixture artifact");
+    std::fs::write(dir.join("index.html"), b"user edit").unwrap();
+    std::fs::write(dir.join("extra.txt"), b"not admitted").unwrap();
+    let req = service.try_submit(submit()).unwrap();
+    let second = wait_for(&mut service, req).result.unwrap();
+    let clean = Path::new(second["artifact_dir"].as_str().unwrap());
+    assert!(!clean.join("extra.txt").exists());
+    assert_eq!(std::fs::read(clean.join("index.html")).unwrap(), b"fixture artifact");
+    assert_eq!(std::fs::read(dir.join("index.html")).unwrap(), b"user edit");
+    let db = rusqlite::Connection::open(state.join("project-workflow/controller.sqlite")).unwrap();
+    assert_eq!(db.execute("UPDATE direct_packages SET package=json_set(package,'$.files[0].path','other.txt')", []).unwrap(), 1);
+    let req = service.try_submit(submit()).unwrap();
+    assert!(wait_for(&mut service, req).result.is_err(), "file hashes alone cannot bind the admitted paths");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    service.stop();
+}
+
+#[test]
+fn resume_remaining_steps_after_disconnect_restart_and_explicit_abandonment() {
+    let root = tempfile::tempdir().unwrap();
+    let mut projects = Projects::open(&root.path().join("ui")).unwrap();
+    let id = create_project(&mut projects);
+    import_and_confirm(&mut projects, &id,
+        "# Library\n\n| 文件 | 职责 |\n| --- | --- |\n| index.html | 页面 |\n| css/style.css | 样式 |\n| js/app.js | 逻辑 |\n");
+    drop(projects);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let captured = Arc::new(Mutex::new(None));
+    let factory = Arc::new(FixtureFactory { captured: captured.clone(), calls: calls.clone(), outcome: FixtureOutcome::DisconnectSecond });
+    let submit = || UiCommand::ProjectWorkSubmit { project_id: id.clone() };
+    let mut service = direct_service(root.path(), factory.clone());
+    activate_direct(&mut service);
+    let request_id = service.try_submit(submit()).unwrap();
+    let interrupted = wait_for(&mut service, request_id).result.unwrap();
+    assert_eq!(interrupted["status"], "unknown");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let run_id = interrupted["run_id"].as_str().unwrap();
+    // The second exchange is the second planned file; the first step's file is
+    // carried in full as untrusted data, not truncated into the description.
+    let second = captured.lock().unwrap().clone().unwrap();
+    assert_eq!(second["target_task"], second["tasks"][1]["id"]);
+    assert_eq!(second["target_path"], "css/style.css");
+    assert_eq!(second["completed_files"][0]["path"], "index.html");
+    assert_eq!(second["completed_files"][0]["content"], "fixture artifact");
+    assert!(!second["tasks"][1]["description"].as_str().unwrap().contains("fixture artifact"));
+    service.stop();
+    drop(service);
+    let mut service = direct_service(root.path(), factory);
+    let prepare = service.try_submit(UiCommand::ProvisionWorker { request: request() }).unwrap();
+    assert!(wait_for(&mut service, prepare).result.is_err(), "restart must not bypass a held slot");
+    assert!(service.snapshot().gateway.is_none());
+    wait_for_run_status(&mut service, run_id, "unknown");
+    abandon_unknown_run(&mut service, run_id);
+    activate_direct(&mut service);
+    let request_id = service.try_submit(submit()).unwrap();
+    let result = wait_for(&mut service, request_id).result.unwrap();
+    assert_eq!(result["status"], "done");
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    let dir = Path::new(result["artifact_dir"].as_str().unwrap());
+    for name in ["index.html", "css/style.css", "js/app.js"] {
+        assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"fixture artifact");
+    }
+    assert_eq!(result["steps_completed"], 3);
+    assert_eq!(result["steps_total"], 3);
+    let duplicate = service.try_submit(submit()).unwrap();
+    let _ = wait_for(&mut service, duplicate);
+    assert_eq!(calls.load(Ordering::SeqCst), 4, "admitted steps must not be rerun");
+    service.stop();
+}
+
+#[test]
+fn proven_retryable_failure_retries_automatically_once_and_completes() {
+    let root = tempfile::tempdir().unwrap();
+    let mut projects = Projects::open(&root.path().join("ui")).unwrap();
+    let id = create_project(&mut projects);
+    import_and_confirm(&mut projects, &id, "# Build a library");
+    drop(projects);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut service = direct_service(root.path(), Arc::new(FixtureFactory {
+        captured: Arc::new(Mutex::new(None)), calls: calls.clone(), outcome: FixtureOutcome::FailOnce,
+    }));
+    activate_direct(&mut service);
+    let submit = service.try_submit(UiCommand::ProjectWorkSubmit { project_id: id.clone() }).unwrap();
+    let result = wait_for(&mut service, submit).result.unwrap();
+    assert_eq!(result["status"], "done", "a proven retryable failure is retried without a click");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let new_run_id = result["run_id"].as_str().unwrap().to_owned();
+    assert!(Path::new(result["artifact_dir"].as_str().unwrap()).join("index.html").is_file());
+    let snapshot = wait_for_run_status(&mut service, &new_run_id, "done");
+    assert_eq!(snapshot.runs.len(), 2, "the failed run is kept as evidence");
+    let failed = snapshot.runs.iter().find(|view| view.run.status == "failed").expect("failed run evidence");
+    assert_eq!(failed.run.detail["retry_safe"], true);
+    assert!(failed.run.detail["exit_proof"]["owner_evidence"].is_object());
+    assert!(failed.run.detail["reason"].as_str().unwrap_or_default().contains("code=model_stream"));
+    let progress = snapshot.projects.iter().find(|project| project.id == id).and_then(|project| project.direct.clone()).unwrap();
+    assert_eq!(progress.completed.len(), 1);
+    assert!(progress.failed.is_none());
+    assert_eq!(progress.step_attempts.get("step-1"), Some(&2));
+    assert_eq!(progress.project_requests, 2);
+    // The superseded failed run no longer accepts a manual retry.
+    let retry = service.try_submit(UiCommand::Retry { run_id: failed.run.id.clone(), attempt: 1 }).unwrap();
+    assert!(wait_for(&mut service, retry).result.is_err(), "a retried run cannot be retried again as the current step");
+    service.stop();
+}
+
+#[test]
+fn retryable_failure_stops_after_one_automatic_retry() {
+    let root = tempfile::tempdir().unwrap();
+    let mut projects = Projects::open(&root.path().join("ui")).unwrap();
+    let id = create_project(&mut projects);
+    import_and_confirm(&mut projects, &id, "# Build a library");
+    drop(projects);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut service = direct_service(root.path(), Arc::new(FixtureFactory {
+        captured: Arc::new(Mutex::new(None)), calls: calls.clone(), outcome: FixtureOutcome::FailTwice,
+    }));
+    activate_direct(&mut service);
+    let submit = service.try_submit(UiCommand::ProjectWorkSubmit { project_id: id.clone() }).unwrap();
+    let result = wait_for(&mut service, submit).result.unwrap();
+    assert_eq!(result["status"], "failed");
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "exactly the first attempt plus one automatic retry");
+    let run_id = result["run_id"].as_str().unwrap().to_owned();
+    let snapshot = wait_for_run_status(&mut service, &run_id, "failed");
+    let progress = snapshot.projects.iter().find(|project| project.id == id).and_then(|project| project.direct.clone()).unwrap();
+    assert_eq!(progress.failed.as_ref().and_then(|failure| failure.code.as_deref()), Some("model_stream"));
+    assert_eq!(progress.step_attempts.get("step-1"), Some(&2));
+    assert_eq!(progress.project_requests, 2);
+    let again = service.try_submit(UiCommand::ProjectWorkSubmit { project_id: id }).unwrap();
+    let blocked = wait_for(&mut service, again).result.unwrap_err();
+    assert!(blocked.message.contains("本步已有失败记录"), "an exhausted step waits for an explicit retry: {blocked:?}");
+    service.stop();
+}
+
+#[test]
+fn non_retryable_failure_is_not_retried_automatically() {
+    let root = tempfile::tempdir().unwrap();
+    let mut projects = Projects::open(&root.path().join("ui")).unwrap();
+    let id = create_project(&mut projects);
+    import_and_confirm(&mut projects, &id, "# Build a library");
+    drop(projects);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut service = direct_service(root.path(), Arc::new(FixtureFactory {
+        captured: Arc::new(Mutex::new(None)), calls: calls.clone(), outcome: FixtureOutcome::FailHttp,
+    }));
+    activate_direct(&mut service);
+    let submit = service.try_submit(UiCommand::ProjectWorkSubmit { project_id: id.clone() }).unwrap();
+    let result = wait_for(&mut service, submit).result.unwrap();
+    assert_eq!(result["status"], "failed");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "401/403/404 must not send a second request");
+    let run_id = result["run_id"].as_str().unwrap().to_owned();
+    let snapshot = wait_for_run_status(&mut service, &run_id, "failed");
+    let progress = snapshot.projects.iter().find(|project| project.id == id).and_then(|project| project.direct.clone()).unwrap();
+    assert_eq!(progress.failed.as_ref().and_then(|failure| failure.code.as_deref()), Some("model_http"));
+    service.stop();
+}
+
+#[test]
+fn consecutive_length_failures_stop_after_one_retry() {
+    let root = tempfile::tempdir().unwrap();
+    let mut projects = Projects::open(&root.path().join("ui")).unwrap();
+    let id = create_project(&mut projects);
+    import_and_confirm(&mut projects, &id, "# Build a library");
+    drop(projects);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut service = direct_service(root.path(), Arc::new(FixtureFactory {
+        captured: Arc::new(Mutex::new(None)), calls: calls.clone(), outcome: FixtureOutcome::FailLengthTwice,
+    }));
+    activate_direct(&mut service);
+    let submit = service.try_submit(UiCommand::ProjectWorkSubmit { project_id: id.clone() }).unwrap();
+    let result = wait_for(&mut service, submit).result.unwrap();
+    assert_eq!(result["status"], "failed");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let run_id = result["run_id"].as_str().unwrap().to_owned();
+    let snapshot = wait_for_run_status(&mut service, &run_id, "failed");
+    let progress = snapshot.projects.iter().find(|project| project.id == id).and_then(|project| project.direct.clone()).unwrap();
+    assert_eq!(progress.failed.as_ref().and_then(|failure| failure.code.as_deref()), Some("model_length"));
+    assert_eq!(progress.previous_failure_code.as_deref(), Some("model_length"));
+    let retry = service.try_submit(UiCommand::Retry { run_id, attempt: 1 }).unwrap();
+    let blocked = wait_for(&mut service, retry).result.unwrap_err();
+    assert!(blocked.message.contains("连续两次因 token 上限"), "two consecutive length stops must not be retried: {blocked:?}");
+    service.stop();
+}
+
 #[test]
 fn activated_direct_submit_captures_stored_identity_and_materializes_admitted_fixture_artifact() {
     let root = tempfile::tempdir().unwrap();
@@ -1704,5 +2280,120 @@ fn project_work_submit_with_no_available_slot_does_not_leave_queued_orphan_run()
     assert_eq!(snapshot.runs[0].run.status, "unknown");
     assert_eq!(snapshot.runs[0].run.detail["project_work"]["project_id"], first);
     assert_eq!(calls.load(Ordering::SeqCst), 1, "the rejected project must not reach transport");
+    service.stop();
+}
+
+/// A real-mode service whose Worker transport returns no terminal evidence, so
+/// every submitted project ends `unknown` and keeps its slot.
+fn unknown_holding_service(root: &Path) -> (ServiceHandle, String, Arc<AtomicUsize>) {
+    let state = root.join("ui");
+    let mut projects = Projects::open(&state).unwrap();
+    let id = create_project(&mut projects);
+    let _ = import_and_confirm(&mut projects, &id, "# Confirmed\nAbandon must free the Worker for re-preparation.\n");
+    drop(projects);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let factory = Arc::new(FixtureFactory { captured: Arc::new(Mutex::new(None)), calls: calls.clone(), outcome: FixtureOutcome::Eof });
+    let mut service = ServiceHandle::spawn_with_test_work_registration_hook(
+        ServiceOptions { mode: Mode::Real, state_dir: state, worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None },
+        Arc::new(|| {}), Box::new(FixtureProvisioner { bundle: bundle(root) }), factory, Arc::new(|| {}),
+    ).unwrap();
+    let activate = service.try_submit(UiCommand::ProvisionWorker { request: request() }).unwrap();
+    assert!(wait_for(&mut service, activate).result.is_ok());
+    (service, id, calls)
+}
+
+// `unfinished` feeds the Worker replacement gate and the close confirmation.
+// An abandoned run stays in the ledger as a record but is finished work.
+#[test]
+fn abandoned_run_is_finished_work_in_its_own_ledger() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut service, id, _) = unknown_holding_service(root.path());
+    let run_id = submit_until_unknown(&mut service, &id);
+    let held = wait_for_run_status(&mut service, &run_id, "unknown");
+    assert_eq!(held.unfinished, 1, "control: an unknown run is unfinished work");
+    assert_eq!(held.gateway.as_ref().unwrap().used_slots, 1, "control: an unknown run holds its slot");
+    assert!(held.runs[0].can_abandon, "control: an unknown run offers the abandon recovery");
+
+    abandon_unknown_run(&mut service, &run_id);
+    let abandoned = wait_for_run_status(&mut service, &run_id, "abandoned");
+    assert_eq!(abandoned.runs.len(), 1, "the ledger must keep the abandoned run as a record");
+    assert!(!abandoned.runs[0].can_abandon, "an abandoned run cannot be abandoned twice");
+    assert_eq!(abandoned.gateway.as_ref().unwrap().used_slots, 0, "an abandoned run holds no slot");
+    assert_eq!(abandoned.unfinished, 0, "an abandoned run is finished work, not unfinished: {:?}", abandoned.runs[0].run.status);
+    service.stop();
+}
+
+#[test]
+fn abandoned_run_waits_gateway_timeout_plus_30_before_a_new_run() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut service, id, _) = unknown_holding_service(root.path());
+    let run_id = submit_until_unknown(&mut service, &id);
+    abandon_unknown_run(&mut service, &run_id);
+    wait_for_run_status(&mut service, &run_id, "abandoned");
+
+    let blocked = service.try_submit(UiCommand::ProjectWorkSubmit { project_id: id.clone() }).unwrap();
+    let blocked = wait_for(&mut service, blocked).result.unwrap_err();
+    assert!(blocked.message.contains("等待 Worker 上的旧任务结束"), "immediate resubmit must wait for the old child: {blocked:?}");
+
+    let state = root.path().join("ui");
+    let ledger = agentranch::core::provision_ledger::ProvisionLedger::load(&state).unwrap().unwrap();
+    let db = rusqlite::Connection::open(
+        ledger.output_dir.unwrap().join("controller-state/controller.sqlite"),
+    ).unwrap();
+    db.busy_timeout(Duration::from_secs(2)).unwrap();
+    let body: String = db.query_row("SELECT body FROM runs WHERE id=?1", [&run_id], |row| row.get(0)).unwrap();
+    let mut value: Value = serde_json::from_str(&body).unwrap();
+    value["detail"]["assigned_at"] = json!(0);
+    db.execute("UPDATE runs SET body=?1 WHERE id=?2", rusqlite::params![serde_json::to_string(&value).unwrap(), run_id]).unwrap();
+    drop(db);
+
+    let again = service.try_submit(UiCommand::ProjectWorkSubmit { project_id: id }).unwrap();
+    let result = wait_for(&mut service, again).result.unwrap();
+    assert_ne!(result["run_id"].as_str(), Some(run_id.as_str()), "after the wait the project must dispatch a new run");
+    service.stop();
+}
+
+// Observed 2026-12-14 12:11: a run was abandoned (slot released) and every
+// later "准备 Worker" in that session was still refused with
+// "当前 Worker 仍占用任务名额" until the workbench was restarted.
+#[test]
+fn abandoning_the_unknown_run_lets_the_worker_be_reprepared_in_the_same_session() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut service, id, calls) = unknown_holding_service(root.path());
+    let state = root.path().join("ui");
+    let run_id = submit_until_unknown(&mut service, &id);
+
+    // Negative control: while the unknown run still holds its slot, the
+    // connection must not be replaced.
+    let refused = service.try_submit(UiCommand::ProvisionWorker { request: request() }).unwrap();
+    let refused = wait_for(&mut service, refused).result.unwrap_err();
+    assert_eq!(refused.code, "provision_error");
+    assert!(refused.message.contains("仍占用任务名额"), "slot must still be held before abandon: {refused:?}");
+
+    abandon_unknown_run(&mut service, &run_id);
+
+    let reprepare = service.try_submit(UiCommand::ProvisionWorker { request: request() }).unwrap();
+    let reprepared = wait_for(&mut service, reprepare).result;
+    assert!(reprepared.is_ok(), "an abandoned run must not block re-preparing the Worker: {reprepared:?}");
+    // A refused replacement is Manager-local and used to leave no trace at all;
+    // the log must now tell the two attempts apart.
+    let diag = std::fs::read_to_string(state.join("manager-diag.log")).unwrap();
+    let refused: Vec<&str> = diag.lines().filter(|line| line.contains("\tprovision_refused\t")).collect();
+    assert_eq!(refused.len(), 1, "only the pre-abandon attempt may be refused: {diag}");
+    assert!(refused[0].contains("unfinished=1"), "the refusal must say what still held the slot: {refused:?}");
+    let replaced: Vec<&str> = diag.lines().filter(|line| line.contains("\tgateway_replaced\t")).collect();
+    assert_eq!(replaced.len(), 1, "exactly the post-abandon attempt may replace the connection: {diag}");
+    assert!(replaced[0].contains("ledger_idle=true") && replaced[0].contains("session_expired=false"), "the replacement after abandon must be recorded as ledger-idle: {replaced:?}");
+    let snapshot = service.snapshot();
+    assert!(snapshot.runs.is_empty(), "the re-prepared Worker starts a fresh isolated ledger: {:?}", snapshot.runs.iter().map(|view| &view.run.status).collect::<Vec<_>>());
+    assert_eq!(snapshot.gateway.as_ref().unwrap().used_slots, 0, "an abandoned run holds no slot");
+    assert_eq!(snapshot.unfinished, 0, "an abandoned run is finished work");
+    assert!(snapshot.gateway.as_ref().unwrap().preflight_passed);
+
+    let again = service.try_submit(UiCommand::ProjectWorkSubmit { project_id: id.clone() }).unwrap();
+    let again = wait_for(&mut service, again).result.unwrap();
+    assert_eq!(again["status"], "unknown", "control: the unchanged fixture still yields no terminal evidence");
+    assert_ne!(again["run_id"], run_id, "the project must dispatch as a new run");
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "the project must reach transport again");
     service.stop();
 }

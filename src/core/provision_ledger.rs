@@ -8,14 +8,50 @@ use crate::config::{valid_id, Config, Mode};
 
 pub const LEDGER_SCHEMA: &str = "worker-provision-ledger/1";
 const LEDGER_FILE: &str = "provisioning-ledger.json";
+const HISTORY_DIR: &str = "provisioning-history";
+const MAX_HISTORY_FILES: usize = 256;
 const MAX_LEDGER_BYTES: u64 = 64 * 1024;
 const FAILURE_CODES: &[&str] = &[
     "input_invalid", "helper_unavailable", "helper_process_error", "helper_timeout",
     "helper_result_invalid", "helper_io_bound_or_error", "fixture_invalid", "provision_error",
     "activation_blocked", "ledger_blocked", "attempt_identity_invalid", "remote_upload_failed",
+    // P0 6.5: stage-specific provisioning failures.
+    "connect_timeout", "upload_stalled", "upload_hash_mismatch", "preflight_timeout",
+    // Helper-stage codes preserved verbatim so the ledger can show the real
+    // cause instead of collapsing a misleading "root_ssh_unavailable" or a
+    // bundled-runtime failure into the generic provision_error.
+    "helper_runtime_unavailable", "prerequisites_descriptor_unavailable",
+    "prerequisites_descriptor_invalid", "assets_unavailable", "known_hosts_unavailable",
+    "tls_certificate_unavailable", "root_ssh_unavailable", "root_identity_invalid",
+    "ordinary_user_discovery_failed", "ordinary_user_identity_mismatch",
+    "ordinary_key_install_failed", "ordinary_key_login_failed", "ordinary_key_login_invalid",
+    "output_dir_mismatch", "model_endpoint_invalid", "remote_preflight_failed",
+    "remote_preflight_invalid", "remote_upload_invalid", "remote_cli_identity_invalid",
+    "orchestration_failed",
 ];
 const REMOTE_SIDE_EFFECTS: &[&str] = &["present", "absent"];
+const REMOTE_FILE_NAMES: &[&str] = &["aw-cli", "libsqlite3.so.0", "worker.json", "model-endpoint.json", "protocol.key"];
+const PROGRESS_STAGES: &[&str] = &["connect", "root", "upload", "verify", "preflight", "cleanup"];
 const SAFE_NEXT_STEP: &str = "重新输入秘密并重试 Worker 准备；不要手工猜测旧 Gateway";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteFileFact {
+    pub name: String,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProgressFact {
+    pub stage: String,
+    #[serde(default)] pub file: Option<String>,
+    #[serde(default)] pub bytes: Option<u64>,
+    #[serde(default)] pub total: Option<u64>,
+    #[serde(default)] pub elapsed_ms: Option<u64>,
+    #[serde(default)] pub remote_root: Option<String>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -39,6 +75,10 @@ pub struct ProvisionLedger {
     pub attempt_id: Option<String>,
     pub remote_root: Option<String>,
     pub remote_side_effects: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<RemoteFileFact>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ProgressFact>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,6 +97,8 @@ pub struct ProvisionLedgerFacts {
     pub attempt_id: Option<String>,
     pub remote_root: Option<String>,
     pub remote_side_effects: Option<String>,
+    pub files: Option<Vec<RemoteFileFact>>,
+    pub progress: Option<ProgressFact>,
 }
 
 #[derive(Debug)]
@@ -93,6 +135,23 @@ impl ProvisionLedger {
         let ledger = Self::from_facts(&state_root, facts)?;
         let target = state_root.join(LEDGER_FILE);
         atomic_write(&target, &serde_json::to_vec_pretty(&ledger)?)?;
+        // Append-only attempt history: the single ledger above is overwritten by
+        // the next attempt, but cleanup/resume need the failed attempt's
+        // remote_root later. Auxiliary; never fail provisioning over it.
+        if let Some(attempt_id) = &ledger.attempt_id {
+            if valid_attempt_id(attempt_id) {
+                let directory = state_root.join(HISTORY_DIR);
+                if fs::create_dir_all(&directory).is_ok()
+                    && ensure_no_reparse_ancestors(&directory).is_ok()
+                    && ensure_no_reparse_ancestors(&directory.join(format!("{attempt_id}.json"))).is_ok()
+                {
+                    let path = directory.join(format!("{attempt_id}.json"));
+                    if let Ok(bytes) = serde_json::to_vec_pretty(&ledger) {
+                        let _ = atomic_write(&path, &bytes);
+                    }
+                }
+            }
+        }
         Ok(target)
     }
 
@@ -122,6 +181,7 @@ impl ProvisionLedger {
             failure_code: facts.failure_code, failure_next_step: facts.failure_next_step,
             attempt_id: facts.attempt_id, remote_root: facts.remote_root,
             remote_side_effects: facts.remote_side_effects,
+            files: facts.files, progress: facts.progress,
         };
         ledger.validate(state_root)?;
         Ok(ledger)
@@ -176,6 +236,36 @@ impl ProvisionLedger {
         }
         if let Some(remote_root) = &self.remote_root {
             if !valid_remote_root(remote_root) { return Err(blocked("invalid remote staging root")); }
+        }
+        if let Some(files) = &self.files {
+            if files.len() > REMOTE_FILE_NAMES.len() { return Err(blocked("ledger remote file list is oversized")); }
+            let mut seen = std::collections::BTreeSet::new();
+            for file in files {
+                if !REMOTE_FILE_NAMES.contains(&file.name.as_str()) || !seen.insert(file.name.as_str()) {
+                    return Err(blocked("ledger remote file name is not unique or not allowlisted"));
+                }
+                if file.bytes == 0 || file.sha256.len() != 64
+                    || !file.sha256.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) {
+                    return Err(blocked("ledger remote file identity is invalid"));
+                }
+            }
+        }
+        if let Some(progress) = &self.progress {
+            if !PROGRESS_STAGES.contains(&progress.stage.as_str()) { return Err(blocked("ledger progress stage is not allowlisted")); }
+            if let Some(file) = &progress.file {
+                if !REMOTE_FILE_NAMES.contains(&file.as_str()) { return Err(blocked("ledger progress file is not allowlisted")); }
+            }
+            if let (Some(bytes), Some(total)) = (progress.bytes, progress.total) {
+                if bytes > total { return Err(blocked("ledger progress bytes exceed total")); }
+            }
+            if progress.bytes.is_some_and(|bytes| bytes > 1 << 40)
+                || progress.total.is_some_and(|total| total > 1 << 40)
+                || progress.elapsed_ms.is_some_and(|elapsed| elapsed > 24 * 60 * 60 * 1000) {
+                return Err(blocked("ledger progress value is out of bounds"));
+            }
+            if let (Some(root), Some(progress_root)) = (&self.remote_root, &progress.remote_root) {
+                if root != progress_root { return Err(blocked("ledger progress root differs from provisioning root")); }
+            }
         }
         if let Some(side_effects) = &self.remote_side_effects {
             if !REMOTE_SIDE_EFFECTS.contains(&side_effects.as_str()) { return Err(blocked("remote side-effect state is not allowlisted")); }
@@ -264,16 +354,106 @@ impl ProvisionLedgerFacts {
         Self::failure_with_remote(code, created_at, updated_at, output_dir, attempt_id, None, None)
     }
     pub fn failure_with_remote(code: &str, created_at: u64, updated_at: u64, output_dir: Option<PathBuf>, attempt_id: Option<String>, remote_root: Option<String>, remote_side_effects: Option<String>) -> Self {
-        Self { state: LedgerState::Failed, output_dir, gateway_path: None, worker_id: None, host: None, artifact_sha256: None, artifact_bytes: None, created_at, updated_at, failure_code: Some(if FAILURE_CODES.contains(&code) { code.into() } else { "provision_error".into() }), failure_next_step: Some(SAFE_NEXT_STEP.into()), attempt_id, remote_root, remote_side_effects }
+        Self { state: LedgerState::Failed, output_dir, gateway_path: None, worker_id: None, host: None, artifact_sha256: None, artifact_bytes: None, created_at, updated_at, failure_code: Some(if FAILURE_CODES.contains(&code) { code.into() } else { "provision_error".into() }), failure_next_step: Some(SAFE_NEXT_STEP.into()), attempt_id, remote_root, remote_side_effects, files: None, progress: None }
     }
     pub fn preflight(output_dir: PathBuf, gateway_path: PathBuf, worker_id: String, host: String, artifact_sha256: String, artifact_bytes: u64, now: u64) -> Self {
         Self::preflight_with_attempt(output_dir, gateway_path, worker_id, host, artifact_sha256, artifact_bytes, now, None)
     }
     pub fn preflight_with_attempt(output_dir: PathBuf, gateway_path: PathBuf, worker_id: String, host: String, artifact_sha256: String, artifact_bytes: u64, now: u64, attempt_id: Option<String>) -> Self {
-        Self { state: LedgerState::Preflight, output_dir: Some(output_dir), gateway_path: Some(gateway_path), worker_id: Some(worker_id), host: Some(host), artifact_sha256: Some(artifact_sha256), artifact_bytes: Some(artifact_bytes), created_at: now, updated_at: now, failure_code: None, failure_next_step: None, attempt_id, remote_root: None, remote_side_effects: None }
+        Self { state: LedgerState::Preflight, output_dir: Some(output_dir), gateway_path: Some(gateway_path), worker_id: Some(worker_id), host: Some(host), artifact_sha256: Some(artifact_sha256), artifact_bytes: Some(artifact_bytes), created_at: now, updated_at: now, failure_code: None, failure_next_step: None, attempt_id, remote_root: None, remote_side_effects: None, files: None, progress: None }
     }
 }
 
 pub fn safe_failure_next_step() -> &'static str { SAFE_NEXT_STEP }
 
 pub fn ledger_result<T>(result: std::result::Result<T, LedgerError>) -> Result<T> { result.map_err(|error| anyhow::anyhow!(error)) }
+
+/// Remote staging roots a new attempt may reuse (never dispatched) or clean
+/// (failed, no unfinished run). Derived only from Manager-owned history.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReuseCandidates {
+    pub resume_roots: Vec<String>,
+    pub cleanup_roots: Vec<String>,
+}
+
+/// Read the bounded attempt history. Invalid entries are skipped; history is
+/// diagnostic/reuse input, never authorization.
+pub fn history(state_dir: &Path) -> Vec<ProvisionLedger> {
+    let Ok(root) = state_root(state_dir) else { return Vec::new() };
+    let directory = root.join(HISTORY_DIR);
+    if !directory.is_dir() { return Vec::new(); }
+    let Ok(entries) = fs::read_dir(&directory) else { return Vec::new() };
+    let mut ledgers = Vec::new();
+    for entry in entries.flatten().take(MAX_HISTORY_FILES) {
+        let path = entry.path();
+        if path.extension().and_then(|value| value.to_str()) != Some("json") { continue; }
+        if !path.is_file() { continue; }
+        let Ok(metadata) = fs::symlink_metadata(&path) else { continue };
+        if metadata.file_type().is_symlink() || metadata.len() > MAX_LEDGER_BYTES { continue; }
+        let mut raw = Vec::new();
+        let Ok(file) = fs::File::open(&path) else { continue };
+        if file.take(MAX_LEDGER_BYTES + 1).read_to_end(&mut raw).is_err() { continue; }
+        if raw.len() as u64 > MAX_LEDGER_BYTES { continue; }
+        let Ok(ledger) = serde_json::from_slice::<ProvisionLedger>(&raw) else { continue };
+        if ledger.validate(&root).is_ok() { ledgers.push(ledger); }
+    }
+    ledgers
+}
+
+/// Attempt controller-ledger classification. A missing ledger means "no run
+/// was ever dispatched" for resume purposes, but it must never authorize a
+/// remote deletion (宁留勿删).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttemptRuns { NoLedger, NoRuns, Dispatched { unfinished: bool } }
+
+fn attempt_run_facts(output_dir: &Path) -> AttemptRuns {
+    let path = output_dir.join("controller-state").join("controller.sqlite");
+    if !path.is_file() { return AttemptRuns::NoLedger; }
+    // The ledger exists but cannot be read: treat it as possibly dispatched
+    // and unfinished. Resuming from or deleting such a directory is unsafe.
+    let Ok(connection) = rusqlite::Connection::open_with_flags(
+        &path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else { return AttemptRuns::Dispatched { unfinished: true } };
+    let _ = connection.busy_timeout(std::time::Duration::from_millis(100));
+    let Ok(mut statement) = connection.prepare("SELECT status FROM runs") else { return AttemptRuns::Dispatched { unfinished: true } };
+    let Ok(statuses) = statement.query_map([], |row| row.get::<_, String>(0)) else { return AttemptRuns::Dispatched { unfinished: true } };
+    let mut any = false;
+    let mut unfinished = false;
+    for status in statuses.flatten() {
+        any = true;
+        if !matches!(status.as_str(), "done" | "failed" | "cancelled" | "abandoned") {
+            unfinished = true;
+        }
+    }
+    if any { AttemptRuns::Dispatched { unfinished } } else { AttemptRuns::NoRuns }
+}
+
+pub fn reuse_candidates(state_dir: &Path, current_attempt: &str) -> ReuseCandidates {
+    let mut latest: std::collections::BTreeMap<String, ProvisionLedger> = std::collections::BTreeMap::new();
+    for ledger in history(state_dir) {
+        if ledger.attempt_id.as_deref() == Some(current_attempt) { continue; }
+        let Some(root) = ledger.remote_root.clone() else { continue };
+        let replace = latest.get(&root).is_none_or(|prior| ledger.updated_at >= prior.updated_at);
+        if replace { latest.insert(root, ledger); }
+    }
+    let mut resume_roots = Vec::new();
+    let mut cleanup_roots = Vec::new();
+    for (root, ledger) in latest {
+        // The newest record for a root decides. A later success means the
+        // directory is live evidence, never a resume source or a cleanup target.
+        if ledger.state != LedgerState::Failed { continue; }
+        let Some(output_dir) = ledger.output_dir.as_deref() else { continue };
+        match attempt_run_facts(output_dir) {
+            AttemptRuns::NoLedger | AttemptRuns::NoRuns => resume_roots.push(root),
+            AttemptRuns::Dispatched { unfinished: false } => cleanup_roots.push(root),
+            AttemptRuns::Dispatched { unfinished: true } => {}
+        }
+    }
+    cleanup_roots.retain(|root| !resume_roots.contains(root));
+    resume_roots.sort();
+    cleanup_roots.sort();
+    resume_roots.truncate(64);
+    cleanup_roots.truncate(64);
+    ReuseCandidates { resume_roots, cleanup_roots }
+}

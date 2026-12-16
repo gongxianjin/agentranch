@@ -121,11 +121,11 @@ processes/removal failure yield UNKNOWN, not manufactured terminal. Drop is only
 best effort. This cooperative same-UID test runtime is not hostile same-user
 isolation or general DBus unit management.
 
-DELEGATED DEADLINES (coordinator ruling, 2026-11-11)
-Delegated expected_worker_timeout_secs W is required, 1..270; direct rejects it.
-Gateway timeout_secs T remains 1..300 and requires T>=W+30. R=W+5 is RuntimeMaxSec,
-S=5 stop, A=15 setup, H=A+R+S=W+25 helper total, L=5 local margin. W270/T300 is
-accepted; W271 or insufficient T rejects. Metadata timeout_secs=H plus paired
+DELEGATED DEADLINES (coordinator ruling, 2026-11-11; P3-L T=600/630/660)
+Delegated expected_worker_timeout_secs W is required, 1..630; direct rejects it.
+Gateway timeout_secs T is 1..660 and requires T>=W+30. R=W+5 is RuntimeMaxSec,
+S=5 stop, A=15 setup, H=A+R+S=W+25 helper total, L=5 local margin. W630/T660 is
+accepted; W631 or insufficient T rejects. Metadata timeout_secs=H plus paired
 setup_timeout_secs=15 and channel_timeout_secs=R+S; pairing/arithmetic reject
 invalid inputs. Direct frame shape/command and helper timing are unchanged.
 

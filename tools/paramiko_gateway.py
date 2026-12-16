@@ -151,7 +151,7 @@ def _require_metadata(metadata: dict[str, Any]) -> tuple[str, int, str, str, str
     if delegated:
         if not isinstance(setup_timeout, int) or setup_timeout != 15:
             raise ValueError("delegated setup timeout must be 15 seconds")
-        if type(channel_timeout) is not int or not 11 <= channel_timeout <= 280:
+        if type(channel_timeout) is not int or not 11 <= channel_timeout <= 640:
             raise ValueError("delegated channel timeout is invalid")
         if timeout_secs != setup_timeout + channel_timeout:
             raise ValueError("delegated deadline arithmetic mismatch")
@@ -165,7 +165,7 @@ def _require_metadata(metadata: dict[str, Any]) -> tuple[str, int, str, str, str
         raise ValueError("known_hosts is required")
     if not isinstance(remote_command, str) or not remote_command:
         raise ValueError("remote command is required")
-    if not isinstance(timeout_secs, int) or not 1 <= timeout_secs <= 300:
+    if not isinstance(timeout_secs, int) or not 1 <= timeout_secs <= 660:
         raise ValueError("invalid SSH timeout")
     if not isinstance(request, str) or not request.endswith("\n"):
         raise ValueError("signed request must be newline framed")
@@ -183,6 +183,44 @@ def _write(stream, value: bytes) -> None:
     stream.flush()
 
 
+def _live_wire(wire: bytes, secrets: list[bytes]) -> bytes | None:
+    """Validate the worker's LiveOutput shape and redact its decoded strings."""
+    event = json.loads(wire[len(LIVE_PREFIX):].decode("utf-8"))
+    if not isinstance(event, dict):
+        return None
+    kind = event.get("kind")
+    if kind in ("connected", "model_finished"):
+        return wire if set(event) == {"kind"} else None
+    if set(event) != {"kind", "text"}:
+        return None
+    if kind in ("delta", "error"):
+        payload, fields = event, ("text",)
+    elif kind == "stage":
+        payload = event["text"]
+        if not isinstance(payload, dict) or set(payload) != {"stage", "elapsed_ms", "detail"}:
+            return None
+        elapsed = payload["elapsed_ms"]
+        if type(elapsed) is not int or not 0 <= elapsed < 2**64:
+            return None
+        fields = ("stage", "detail")
+    else:
+        return None
+
+    changed = False
+    for field in fields:
+        if not isinstance(payload[field], str):
+            return None
+        original = text = payload[field].encode("utf-8")
+        for secret in secrets:
+            text = redact_output(text, secret)
+        if text != original:
+            payload[field] = text.decode("utf-8")
+            changed = True
+    if not changed:
+        return wire
+    return LIVE_PREFIX + json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+
+
 def _forward_stderr_chunk(chunk: bytes, pending: bytearray, err: BoundedBuffer, secrets: list[bytes]) -> None:
     """Forward complete AO-LIVE lines immediately; retain all other stderr.
 
@@ -197,23 +235,12 @@ def _forward_stderr_chunk(chunk: bytes, pending: bytearray, err: BoundedBuffer, 
         wire = line + b"\n"
         if wire.startswith(LIVE_PREFIX):
             try:
-                event = json.loads(wire[len(LIVE_PREFIX):].decode("utf-8"))
-                kind = event.get("kind") if isinstance(event, dict) else None
-                expected_keys = {"kind"} if kind in {"connected", "model_finished"} else {"kind", "text"} if kind in {"delta", "error"} else None
-                if expected_keys is not None and set(event) == expected_keys and (kind in {"connected", "model_finished"} or isinstance(event.get("text"), str)):
-                    # Preserve existing exact-known-secret replacement on this
-                    # immediate path too, including JSON-escaped newlines.
-                    if isinstance(event.get("text"), str):
-                        text = event["text"].encode("utf-8")
-                        for secret in secrets:
-                            text = redact_output(text, secret)
-                        if text != event["text"].encode("utf-8"):
-                            event["text"] = text.decode("utf-8")
-                            wire = LIVE_PREFIX + json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
-                    _write(sys.stderr.buffer, wire)
-                    continue
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                pass
+                live = _live_wire(wire, secrets)
+            except (ValueError, RecursionError):
+                live = None  # malformed JSON or invalid UTF-8
+            if live is not None:
+                _write(sys.stderr.buffer, live)
+                continue
         err.append(wire)
     if len(pending) > MAX_STDERR:
         err.append(bytes(pending))

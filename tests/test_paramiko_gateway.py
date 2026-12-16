@@ -398,6 +398,56 @@ class ParamikoGatewayExchangeTests(unittest.TestCase):
         self.assertIn(live, bytes(forwarded))
         self.assertIn(b"ordinary diagnostic\n", result.stderr)
 
+    def test_stage_and_heartbeat_flush_in_order_before_next_receive(self):
+        stage = b'AO-LIVE {"kind":"stage","text":{"stage":"model_first_byte","elapsed_ms":1130,"detail":""}}\n'
+        delta = b'AO-LIVE {"kind":"delta","text":"first"}\n'
+        beat = b'AO-LIVE {"kind":"stage","text":{"stage":"heartbeat","elapsed_ms":3000,"detail":"model_first_byte"}}\n'
+        before_receive = []
+        helper = self.helper
+
+        class ObservedChannel(LocalChannel):
+            def recv_stderr(self, size):
+                before_receive.append(helper.sys.stderr.buffer.getvalue())
+                return super().recv_stderr(size)
+
+        channel = ObservedChannel([TERMINAL_BYTES], [
+            b"diagnostic\n" + stage[:17], stage[17:] + delta + beat[:-1], b"\n", b"tail\n",
+        ])
+        result = self.run_gateway(channel)
+        self.assertEqual(result.code, 0)
+        self.assertEqual(before_receive, [b"", b"", stage + delta, stage + delta + beat])
+        self.assertEqual(result.stderr, stage + delta + beat + b"diagnostic\ntail\n")
+        self.assertEqual(result.stdout, TERMINAL_BYTES)
+
+    def test_live_stage_redacts_known_secrets_after_json_decoding(self):
+        helper = self.helper
+        err = helper.BoundedBuffer(helper.MAX_STDERR)
+        wire = b'AO-LIVE {"kind":"stage","text":{"stage":"' + SYNTHETIC_KEY + b'","elapsed_ms":1,"detail":"message: token\\nline"}}\n'
+        output = io.BytesIO()
+        streams = types.SimpleNamespace(stderr=types.SimpleNamespace(buffer=output))
+        with mock.patch.object(helper, "sys", streams):
+            helper._forward_stderr_chunk(wire, bytearray(), err, [SYNTHETIC_KEY, b"token\nline"])
+        self.assertEqual(output.getvalue(), b'AO-LIVE {"kind":"stage","text":{"stage":"[REDACTED]","elapsed_ms":1,"detail":"message: [REDACTED]"}}\n')
+        self.assertEqual(err.value(), b"")
+
+    def test_invalid_stage_shapes_are_diagnostics_not_live_events(self):
+        helper = self.helper
+        err = helper.BoundedBuffer(helper.MAX_STDERR)
+        wire = b"".join(b'AO-LIVE {"kind":"stage","text":' + text + b'}\n' for text in [
+            b'"heartbeat"', b'{}', b'{"stage":1,"elapsed_ms":0,"detail":""}',
+            b'{"stage":"heartbeat","elapsed_ms":true,"detail":""}',
+            b'{"stage":"heartbeat","elapsed_ms":-1,"detail":""}',
+            b'{"stage":"heartbeat","elapsed_ms":18446744073709551616,"detail":""}',
+            b'{"stage":"heartbeat","elapsed_ms":0,"detail":{}}',
+            b'{"stage":"heartbeat","elapsed_ms":0,"detail":"","extra":true}',
+        ])
+        output = io.BytesIO()
+        streams = types.SimpleNamespace(stderr=types.SimpleNamespace(buffer=output))
+        with mock.patch.object(helper, "sys", streams):
+            helper._forward_stderr_chunk(wire, bytearray(), err, [])
+        self.assertEqual(output.getvalue(), b"")
+        self.assertEqual(err.value(), wire)
+
     def test_live_text_does_not_bypass_existing_known_secret_redaction(self):
         live = b'AO-LIVE {"kind":"delta","text":"' + SYNTHETIC_KEY + b'"}\n'
         result = self.run_gateway(LocalChannel([TERMINAL_BYTES], [live[:21], live[21:]]))

@@ -5,6 +5,21 @@ use sha2::{Digest, Sha256};
 
 pub const PROTOCOL: &str = "ao-reason-native/1";
 
+/// P3-L time chain after G1 failed at 240 s: model T, worker T+30, gateway T+60.
+/// These are shared by both ends of the envelope contract and by provisioning.
+pub const MODEL_TIMEOUT_SECS: u64 = 600;
+pub const WORKER_TIMEOUT_SECS: u64 = 630;
+pub const GATEWAY_TIMEOUT_SECS: u64 = 660;
+/// Envelope validity must be **strictly greater** than the gateway window: the
+/// Manager validates worker frames at `assigned_at + gateway_timeout`, and a
+/// worker frame signed at dispatch would otherwise already be expired there.
+pub const ENVELOPE_TTL_SECS: u64 = GATEWAY_TIMEOUT_SECS + 1;
+/// After abandoning/cancelling, wait the gateway window plus this margin before
+/// dispatching a new run on the same session.
+pub const LATE_RUN_WAIT_SECS: u64 = GATEWAY_TIMEOUT_SECS + 30;
+/// Run and worker-ledger deadline at dispatch; must stay >= T + 120.
+pub const RUN_DEADLINE_SECS: u64 = 900;
+
 /// Stable lifecycle identity shared by Controller, Runner and evidence records.
 ///
 /// `source_sha256` and `artifact_sha256` are optional so pre-project tasks and
@@ -193,7 +208,7 @@ impl Envelope {
             // controller `receive` path gates them out (design §4.1).
             |"query"|"fetch"|"query-result"|"fetch-result"),"unsupported message kind");
         anyhow::ensure!(self.attempt>0 && self.payload.is_object(),"invalid attempt/payload");
-        anyhow::ensure!(self.sent_at<=now.saturating_add(45) && self.expires_at>now && self.expires_at>self.sent_at && self.expires_at-self.sent_at<=300,"invalid envelope time");
+        anyhow::ensure!(self.sent_at<=now.saturating_add(45) && self.expires_at>now && self.expires_at>self.sent_at && self.expires_at-self.sent_at<=ENVELOPE_TTL_SECS,"invalid envelope time");
         anyhow::ensure!(serde_json::to_vec(self)?.len()<=65536,"envelope exceeds 64KiB");
         anyhow::ensure!(self.mac.len()==64 && self.mac.bytes().all(|b|b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),"invalid MAC encoding");
         let mut verifier=Hmac::<sha2::Sha256>::new_from_slice(key)?;
@@ -212,9 +227,10 @@ impl Envelope {
     ///   not 64 KiB.
     ///
     /// Everything else — schema, deployment, destination, ids, route, kind set,
-    /// attempt, payload, `expires_at > sent_at`, TTL ≤ 300, MAC encoding, MAC —
-    /// is retained unchanged. The MAC is the real defence: without the node key a
-    /// replayed frame cannot be forged, exactly as on the live path.
+    /// attempt, payload, `expires_at > sent_at`, TTL ≤ [`ENVELOPE_TTL_SECS`], MAC
+    /// encoding, MAC — is retained unchanged. The MAC is the real defence:
+    /// without the node key a replayed frame cannot be forged, exactly as on the
+    /// live path.
     pub fn verify_replay(&self, key: &[u8], deployment: &str, target: &str, assigned_at: u64, query_started_at: u64) -> Result<()> {
         use hmac::{Hmac,Mac};
         anyhow::ensure!(key.len()==32,"key must be 32 bytes");
@@ -226,11 +242,26 @@ impl Envelope {
         // Sent window: never before the run was assigned, never far in the future
         // of the query that is recovering it. `expires_at > now` is exempt.
         anyhow::ensure!(self.sent_at>=assigned_at && self.sent_at<=query_started_at.saturating_add(45),"replay_time");
-        anyhow::ensure!(self.expires_at>self.sent_at && self.expires_at-self.sent_at<=300,"replay_time");
+        anyhow::ensure!(self.expires_at>self.sent_at && self.expires_at-self.sent_at<=ENVELOPE_TTL_SECS,"replay_time");
         anyhow::ensure!(serde_json::to_vec(self)?.len()<=192*1024,"replay_frame_too_large");
         anyhow::ensure!(self.mac.len()==64 && self.mac.bytes().all(|b|b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),"replay_mac");
         let mut verifier=Hmac::<sha2::Sha256>::new_from_slice(key)?;
         verifier.update(&self.preimage()?);
         verifier.verify_slice(&hex::decode(&self.mac)?).map_err(|_| anyhow::anyhow!("replay_mac"))?; Ok(())
+    }
+}
+
+#[cfg(test)]
+mod p3l_time_chain {
+    use super::*;
+
+    #[test]
+    fn model_worker_gateway_and_envelope_bounds_are_consistent() {
+        assert_eq!(MODEL_TIMEOUT_SECS, 600);
+        assert_eq!(WORKER_TIMEOUT_SECS, MODEL_TIMEOUT_SECS + 30);
+        assert_eq!(GATEWAY_TIMEOUT_SECS, MODEL_TIMEOUT_SECS + 60);
+        assert!(ENVELOPE_TTL_SECS > GATEWAY_TIMEOUT_SECS, "a frame signed after dispatch must survive assigned_at + gateway");
+        assert!(RUN_DEADLINE_SECS >= MODEL_TIMEOUT_SECS + 120, "run deadline must cover T + 120");
+        assert_eq!(LATE_RUN_WAIT_SECS, GATEWAY_TIMEOUT_SECS + 30);
     }
 }

@@ -46,14 +46,14 @@ impl Provisioner for FixtureProvisioner {
             "port":22,"user":"operator","known_hosts":self.bundle.join("known_hosts"),"identity_file":output.join("ordinary-user-rsa"),
             "controller_config":output.join("controller.json"),"key_file":output.join("protocol.key"),"state_dir":output.join("gateway-state"),
             "remote_worker":"/home/operator/cross-runtime-test/aw-cli","remote_config":"/home/operator/cross-runtime-test/worker.json",
-            "artifact_sha256":sha(b"worker"),"artifact_bytes":6,"timeout_secs":300,"launch_mode":"delegated-user-service",
-            "expected_worker_timeout_secs":270,"remote_library_path":"/home/operator/cross-runtime-test/lib",
+            "artifact_sha256":sha(b"worker"),"artifact_bytes":6,"timeout_secs":660,"launch_mode":"delegated-user-service",
+            "expected_worker_timeout_secs":630,"remote_library_path":"/home/operator/cross-runtime-test/lib",
             "remote_library_sha256":sha(b"loader"),"remote_library_bytes":6});
         let mut worker=json!({"schema":"native-worker-config/1","deployment":"worker-test","worker_id":"worker-b","key_file":"protocol.key",
             "cgroup_root":"/sys/fs/cgroup/user.slice/user-1007.slice/user@1007.service","cgroup_root_mode":"current-unit",
-            "artifact_sha256":sha(b"worker"),"timeout_secs":270});
+            "artifact_sha256":sha(b"worker"),"timeout_secs":630});
         let mut endpoint=json!({"schema":"model-endpoint/1","base_url":"https://model.example","model":"test-model",
-            "certificate_pem":"-----BEGIN CERTIFICATE-----\nsynthetic\n-----END CERTIFICATE-----\n","timeout_secs":240});
+            "certificate_pem":"-----BEGIN CERTIFICATE-----\nsynthetic\n-----END CERTIFICATE-----\n","timeout_secs":600});
         match self.mutation {
             "host"=>gateway["host"]=json!("192.0.2.11"),
             "artifact"=>gateway["artifact_sha256"]=json!("ab".repeat(32)),

@@ -257,7 +257,7 @@ fn delegated_mode_paramiko_frame_preserves_signed_stdin_and_key_separation(){
 
 #[test]
 fn delegated_mode_timeout_bounds_follow_validated_gateway_timeout(){
-    for (worker, outer, valid) in [(1,31,true),(270,300,true),(271,300,false),(10,39,false)] {
+    for (worker, outer, valid) in [(1,31,true),(270,300,true),(630,660,true),(271,300,false),(631,660,false),(630,659,false),(10,39,false)] {
         let mut value=serde_json::to_value(config()).unwrap();
         value["launch_mode"]=json!("delegated-user-service");
         value["expected_worker_timeout_secs"]=json!(worker);

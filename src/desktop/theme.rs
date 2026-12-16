@@ -1,21 +1,77 @@
-//! Product visual tokens: one brand palette shared by every panel.
+//! Product visual tokens: one dark palette shared by every panel.
 //! Display-only; never gates or carries domain state.
 use eframe::egui;
 
-/// Primary brand color: main buttons, current-step markers, subtitles.
-pub(crate) const BRAND: egui::Color32 = egui::Color32::from_rgb(64, 96, 216);
-/// Completed-step green.
-pub(crate) const OK_GREEN: egui::Color32 = egui::Color32::from_rgb(38, 142, 96);
+/// App background behind panels and cards.
+pub(crate) const BG: egui::Color32 = egui::Color32::from_rgb(15, 17, 21);
+/// Card and modal surface.
+pub(crate) const CARD_BG: egui::Color32 = egui::Color32::from_rgb(24, 28, 37);
+/// Primary brand color: main buttons, current-step markers, links.
+pub(crate) const BRAND: egui::Color32 = egui::Color32::from_rgb(110, 139, 255);
+/// Completed-step / healthy green.
+pub(crate) const OK_GREEN: egui::Color32 = egui::Color32::from_rgb(61, 220, 151);
 /// Blocker/warning amber for ⚠ cards.
-pub(crate) const WARN: egui::Color32 = egui::Color32::from_rgb(176, 92, 20);
-/// Card border on the light panel background.
-pub(crate) const CARD_STROKE: egui::Color32 = egui::Color32::from_rgb(222, 229, 242);
+pub(crate) const WARN: egui::Color32 = egui::Color32::from_rgb(255, 176, 32);
+/// Secondary/helper text.
+pub(crate) const MUTED: egui::Color32 = egui::Color32::from_rgb(154, 164, 178);
+/// Primary text.
+pub(crate) const TEXT: egui::Color32 = egui::Color32::from_rgb(230, 234, 242);
+/// Subtle card border.
+pub(crate) const CARD_STROKE: egui::Color32 = egui::Color32::from_rgb(42, 50, 66);
 
-/// White rounded card used for the current-step panel and task groups.
+/// Install the dark commercial-style workspace visuals.
+pub(crate) fn apply(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = BG;
+    visuals.window_fill = CARD_BG;
+    visuals.extreme_bg_color = egui::Color32::from_rgb(11, 13, 17);
+    visuals.faint_bg_color = egui::Color32::from_rgb(20, 24, 31);
+    visuals.override_text_color = Some(TEXT);
+    visuals.hyperlink_color = BRAND;
+    visuals.selection.bg_fill = BRAND.gamma_multiply(0.35);
+    visuals.selection.stroke = egui::Stroke::new(1., BRAND);
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1., CARD_STROKE);
+    visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1., MUTED);
+    visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(30, 35, 46);
+    visuals.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(26, 31, 40);
+    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1., TEXT);
+    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(38, 45, 60);
+    visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(34, 40, 53);
+    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1., egui::Color32::WHITE);
+    visuals.widgets.active.bg_fill = BRAND;
+    visuals.widgets.active.weak_bg_fill = BRAND;
+    visuals.widgets.active.fg_stroke = egui::Stroke::new(1., egui::Color32::WHITE);
+    visuals.window_corner_radius = egui::CornerRadius::same(12);
+    ctx.set_theme(egui::ThemePreference::Dark);
+    ctx.set_visuals_of(egui::Theme::Dark, visuals);
+    let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
+    style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(16.));
+    style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(16.));
+    style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(22.));
+    style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(13.));
+    style.spacing.item_spacing = egui::vec2(10., 8.);
+    style.spacing.button_padding = egui::vec2(12., 6.);
+    ctx.set_style_of(egui::Theme::Dark, style);
+}
+
+/// Dark rounded card used for the current-step panel and task groups.
 pub(crate) fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::group(ui.style())
-        .fill(egui::Color32::WHITE)
+    egui::Frame::new()
+        .fill(CARD_BG)
         .stroke(egui::Stroke::new(1., CARD_STROKE))
-        .inner_margin(14)
+        .corner_radius(egui::CornerRadius::same(12))
+        .inner_margin(egui::Margin::same(16))
         .show(ui, content);
+}
+
+/// Compact status pill used for the live stage and terminal result.
+pub(crate) fn pill(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
+    egui::Frame::new()
+        .fill(color.gamma_multiply(0.18))
+        .stroke(egui::Stroke::new(1., color.gamma_multiply(0.55)))
+        .corner_radius(egui::CornerRadius::same(12))
+        .inner_margin(egui::Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).color(color).strong());
+        });
 }
