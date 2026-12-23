@@ -20,6 +20,10 @@ pub struct SessionsUi {
     label: String,
     directory: String,
     command: String,
+    /// P2 简单模式：一句话任务 → 非交互命令 → 附带 git diff。
+    simple_task: bool,
+    task_prompt: String,
+    template: String,
     input: String,
     error: Option<String>,
     /// Keep the default command aligned with the last focused worker index.
@@ -35,6 +39,9 @@ impl Default for SessionsUi {
             label: String::new(),
             directory: String::new(),
             command: "claude".into(),
+            simple_task: false,
+            task_prompt: String::new(),
+            template: "claude -p {prompt}".into(),
             input: String::new(),
             error: None,
             initialized: false,
@@ -98,8 +105,16 @@ impl SessionsUi {
             ui.text_edit_singleline(&mut self.label);
             ui.label("远端仓库目录");
             ui.add(egui::TextEdit::singleline(&mut self.directory).hint_text("/home/user/project"));
-            ui.label("远端命令");
-            ui.add(egui::TextEdit::singleline(&mut self.command).hint_text("claude"));
+            ui.checkbox(&mut self.simple_task, "简单任务模式（非交互，一句话 → 改动 + git diff）");
+            if self.simple_task {
+                ui.label("任务描述");
+                ui.add(egui::TextEdit::singleline(&mut self.task_prompt).hint_text("修复登录页在窄屏下的换行错位"));
+                ui.label("命令模板（{prompt} 会替换为安全转义后的任务描述）");
+                ui.add(egui::TextEdit::singleline(&mut self.template).hint_text("claude -p {prompt}"));
+            } else {
+                ui.label("远端命令");
+                ui.add(egui::TextEdit::singleline(&mut self.command).hint_text("claude"));
+            }
             if let Some(worker) = active.get(self.worker_index) {
                 let host = worker.host.trim();
                 let capacity = sessions.capacity(host);
@@ -203,22 +218,31 @@ impl SessionsUi {
     ) -> Result<String, String> {
         let worker = workers.get(self.worker_index).copied().ok_or_else(|| "没有可用的 Worker 配置".to_owned())?;
         if worker.password.is_empty() { return Err("Worker 密码为空；请先在连接设置里重新填写并保存。".into()); }
-        if self.command.trim().is_empty() { return Err("请填写远端命令，例如 claude".into()); }
         let directory = self.directory.trim();
-        let base = self.command.trim();
-        let command = if directory.is_empty() {
-            base.to_owned()
-        } else {
+        if !directory.is_empty() {
             if !directory.starts_with('/') || directory.split('/').any(|part| part == "..") {
                 return Err("远端仓库目录必须是绝对路径且不含 ..".into());
             }
             if !directory.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-~".contains(&b)) {
                 return Err("远端仓库目录包含不支持的字符".into());
             }
-            format!("cd '{directory}' && exec {base}")
+        }
+        let command = if self.simple_task {
+            simple_task_command(directory, self.template.trim(), self.task_prompt.trim())?
+        } else {
+            if self.command.trim().is_empty() { return Err("请填写远端命令，例如 claude".into()); }
+            let base = self.command.trim();
+            if directory.is_empty() { base.to_owned() } else { format!("cd '{directory}' && exec {base}") }
+        };
+        let label = if !self.label.trim().is_empty() {
+            self.label.trim().to_owned()
+        } else if self.simple_task && !self.task_prompt.trim().is_empty() {
+            self.task_prompt.trim().chars().take(60).collect()
+        } else {
+            worker.host.clone()
         };
         let spec = SessionSpec {
-            label: if self.label.trim().is_empty() { worker.host.clone() } else { self.label.trim().into() },
+            label,
             host: worker.host.trim().into(),
             port: 22,
             username: worker.username.trim().into(),
@@ -230,6 +254,27 @@ impl SessionsUi {
         };
         sessions.start(spec).map_err(|error| format!("{error:#}"))
     }
+}
+
+/// POSIX single-quote escaping for one prompt token.
+pub fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Build a non-interactive simple-task command: run the template with the
+/// quoted prompt inside the repo, then print `git diff` for human acceptance.
+pub fn simple_task_command(directory: &str, template: &str, prompt: &str) -> Result<String, String> {
+    if prompt.is_empty() { return Err("请填写任务描述".into()); }
+    if prompt.len() > 8000 { return Err("任务描述过长（最多 8000 字节）".into()); }
+    if prompt.chars().any(|ch| ch.is_control() && ch != '\t') {
+        return Err("任务描述不能包含换行或控制字符".into());
+    }
+    if !template.contains("{prompt}") { return Err("命令模板必须包含 {prompt} 占位符".into()); }
+    if directory.is_empty() { return Err("简单任务模式必须填写远端仓库目录".into()); }
+    let command = template.replace("{prompt}", &shell_quote(prompt));
+    Ok(format!(
+        "cd '{directory}' && {command} ; agentranch_rc=$?; echo; echo '=== git diff ==='; git -C '{directory}' --no-pager diff; exit $agentranch_rc"
+    ))
 }
 
 fn status_label(status: &str) -> &'static str {
@@ -297,7 +342,22 @@ pub fn strip_ansi(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::strip_ansi;
+    use super::{shell_quote, simple_task_command, strip_ansi};
+
+    #[test]
+    fn shell_quote_escapes_single_quotes() {
+        assert_eq!(shell_quote("it's ok"), "'it'\\''s ok'");
+    }
+
+    #[test]
+    fn simple_task_command_quotes_prompt_and_appends_git_diff() {
+        let command = simple_task_command("/home/dev/repo", "claude -p {prompt}", "修复 bug; rm -rf /").unwrap();
+        assert!(command.starts_with("cd '/home/dev/repo' && claude -p '修复 bug; rm -rf /'"));
+        assert!(command.contains("git -C '/home/dev/repo' --no-pager diff"));
+        assert!(simple_task_command("/repo", "claude", "x").is_err());
+        assert!(simple_task_command("/repo", "claude -p {prompt}", "a\nb").is_err());
+        assert!(simple_task_command("", "claude -p {prompt}", "x").is_err());
+    }
 
     #[test]
     fn strip_ansi_removes_csi_and_osc_sequences() {
