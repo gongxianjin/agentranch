@@ -72,8 +72,8 @@ pub fn validate_generated(result:&ProvisionResult, request:&ProvisionRequest, co
     exact_path(&gateway.key_file,&output.join("protocol.key"))?;
     exact_path(&gateway.identity_file,&output.join("ordinary-user-rsa"))?;
     exact_path(&gateway.state_dir,&output.join("gateway-state"))?;
-    ensure!(gateway.port==22 && gateway.launch_mode==GatewayLaunchMode::DelegatedUserService && gateway.timeout_secs==660
-        && gateway.expected_worker_timeout_secs==Some(630),"generated Worker launch contract mismatch");
+    ensure!(gateway.port==22 && gateway.launch_mode==GatewayLaunchMode::DelegatedUserService && gateway.timeout_secs==720
+        && gateway.expected_worker_timeout_secs==Some(690),"generated Worker launch contract mismatch");
     let remote_root=gateway.remote_worker.strip_suffix("/aw-cli").context("invalid Worker executable path")?;
     let expected_prefix=format!("/home/{}/cross-runtime-",gateway.user);
     let suffix=remote_root.strip_prefix(&expected_prefix).context("Worker must be staged under discovered user's home")?;
@@ -92,7 +92,7 @@ pub fn validate_generated(result:&ProvisionResult, request:&ProvisionRequest, co
     controller.load_nodes(output)?;
     let worker:NativeWorkerConfig=serde_json::from_slice(&read(&output.join("worker.json"),65536)?)?;
     ensure!(worker.schema=="native-worker-config/1" && worker.deployment==gateway.deployment && worker.worker_id==gateway.worker_id
-        && worker.key_file==Path::new("protocol.key") && worker.artifact_sha256==assets.worker.sha256 && worker.timeout_secs==630
+        && worker.key_file==Path::new("protocol.key") && worker.artifact_sha256==assets.worker.sha256 && worker.timeout_secs==690
         && worker.cgroup_root_mode==CgroupRootMode::CurrentUnit,"generated Linux Worker contract mismatch");
     // A Linux absolute path is not Path::is_absolute on the Windows Manager.
     let cgroup=worker.cgroup_root.to_str().context("invalid Linux cgroup path")?;

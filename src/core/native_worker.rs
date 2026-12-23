@@ -68,7 +68,7 @@ impl NativeWorkerConfig {
         ensure!(self.schema == "native-worker-config/1", "unsupported worker config schema");
         ensure!(crate::config::valid_id(&self.deployment) && crate::config::valid_id(&self.worker_id), "invalid worker identity");
         ensure!(self.artifact_sha256.len() == 64 && self.artifact_sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "invalid worker artifact SHA256");
-        ensure!((1..=crate::core::protocol::WORKER_TIMEOUT_SECS).contains(&self.timeout_secs), "worker timeout must be 1..630 seconds");
+        ensure!((1..=crate::core::protocol::WORKER_TIMEOUT_SECS).contains(&self.timeout_secs), "worker timeout must be 1..690 seconds");
         ensure!(!self.key_file.as_os_str().is_empty() && self.cgroup_root.is_absolute(), "explicit key file and absolute cgroup root required");
         Ok(())
     }

@@ -249,7 +249,7 @@ def inspect_store(database, deployment, worker_id, artifact_sha256=None, protoco
                     and event["attempt"] == run["attempt"] and event["epoch"] == run["epoch"]
                     and len(bytes.fromhex(event["mac"])) == 32
                     and event["sent_at"] <= received_at + 45 < event["expires_at"] + 45
-                    and 0 < event["expires_at"] - event["sent_at"] <= 661,
+                    and 0 < event["expires_at"] - event["sent_at"] <= 721,
                     "event_identity_mismatch")
             payload = event["payload"]
             require(payload["phase"] == phase and payload["session"] == run["session"], "event_phase_mismatch")

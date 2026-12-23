@@ -66,6 +66,7 @@ PROJECT_KEYS = {
     "can_test",
     "can_repair",
     "can_accept",
+    "newer_document",
 }
 HEALTH_KEYS = {"contract", "app_version", "mode", "pid", "started_at", "instance_id", "profile"}
 ENDPOINT_KEYS = {"schema", "url", "pid", "started_at", "instance_id"}
@@ -1197,6 +1198,37 @@ def test_allowed_project_commands_reach_the_core_and_refresh_round_trips(daemon)
     unknown = child.accept(
         "project_refresh", {"project_id": str(uuid.uuid4())}
     )
+    assert stream.wait_receipt(unknown)["error"]["code"] == "project_action_rejected"
+
+
+def test_project_delete_clears_rows_artifacts_and_snapshot(daemon):
+    """project_delete removes the project row, managed files and its snapshot entry."""
+    child = daemon("real")
+    stream = child.open_sse()
+    assert stream.next_frame(15.0).event == "snapshot"
+
+    created = stream.wait_receipt(child.accept("project_create", {"name": "to delete"}))["result"]
+    project_id = created["id"]
+    root = Path(created["project_path"])
+    product = Path(created["product_path"])
+    (product / "artifact.txt").write_text("artifact", encoding="utf-8")
+    assert root.is_dir() and (product / "artifact.txt").is_file()
+
+    deleted = stream.wait_receipt(
+        child.accept("project_delete", {"project_id": project_id, "force": False})
+    )["result"]
+    assert deleted["deleted"] is True
+    assert deleted["project_id"] == project_id
+    assert deleted["force"] is False
+    assert not root.exists(), "managed project directory and artifacts must be cleared"
+
+    child.wait_snapshot(
+        lambda snap: all(project["id"] != project_id for project in snap["projects"]),
+        "deleted project removed from snapshot",
+    )
+    assert project_id not in child.project_rows()
+
+    unknown = child.accept("project_delete", {"project_id": str(uuid.uuid4()), "force": True})
     assert stream.wait_receipt(unknown)["error"]["code"] == "project_action_rejected"
 
 

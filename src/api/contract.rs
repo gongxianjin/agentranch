@@ -104,6 +104,10 @@ struct ProjectRepairArgs { project_id: String, reason: String }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ProjectDeleteArgs { project_id: String, #[serde(default)] force: bool }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ProvisionArgs {
     host: String,
     root_user: String,
@@ -171,6 +175,7 @@ pub fn decode_command(bytes: &[u8]) -> Result<UiCommand, ServiceError> {
         "project_repair" => { let args: ProjectRepairArgs = parse_args(&raw.args)?; UiCommand::ProjectRepair { project_id: args.project_id, reason: args.reason } }
         "project_accept" => { let args: ProjectArgs = parse_args(&raw.args)?; UiCommand::ProjectAccept { project_id: args.project_id } }
         "project_refresh" => { let args: ProjectArgs = parse_args(&raw.args)?; UiCommand::ProjectRefresh { project_id: args.project_id } }
+        "project_delete" => { let args: ProjectDeleteArgs = parse_args(&raw.args)?; UiCommand::ProjectDelete { project_id: args.project_id, force: args.force } }
         "project_configure" => { let args: PathArgs = parse_args(&raw.args)?; UiCommand::ProjectConfigure { config_path: path(args.config_path) } }
         _ => return Err(bad_request()),
     };
@@ -215,6 +220,7 @@ pub fn encode_command(command: &UiCommand) -> Result<Vec<u8>, ServiceError> {
         UiCommand::ProjectRepair { project_id, reason } => envelope("project_repair", json!({"project_id": project_id, "reason": reason})),
         UiCommand::ProjectAccept { project_id } => envelope("project_accept", json!({"project_id": project_id})),
         UiCommand::ProjectRefresh { project_id } => envelope("project_refresh", json!({"project_id": project_id})),
+        UiCommand::ProjectDelete { project_id, force } => envelope("project_delete", json!({"project_id": project_id, "force": force})),
         UiCommand::ProjectConfigure { config_path } => envelope("project_configure", json!({"config_path": config_path.to_str().ok_or_else(bad_request)?})),
         // Manager-local skill commands read a local ZIP path or the local
         // project store. The HTTP surfaces are `/v1/skills` (upload) and

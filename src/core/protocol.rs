@@ -7,9 +7,12 @@ pub const PROTOCOL: &str = "ao-reason-native/1";
 
 /// P3-L time chain after G1 failed at 240 s: model T, worker T+30, gateway T+60.
 /// These are shared by both ends of the envelope contract and by provisioning.
-pub const MODEL_TIMEOUT_SECS: u64 = 600;
-pub const WORKER_TIMEOUT_SECS: u64 = 630;
-pub const GATEWAY_TIMEOUT_SECS: u64 = 660;
+/// T=660 follows the design rule (ceil of 1.5x the slowest valid single-file
+/// step, 437.14s measured 2026-12-16 against the real gateway) and is enforced
+/// by `p3l_time_chain` below.
+pub const MODEL_TIMEOUT_SECS: u64 = 660;
+pub const WORKER_TIMEOUT_SECS: u64 = 690;
+pub const GATEWAY_TIMEOUT_SECS: u64 = 720;
 /// Envelope validity must be **strictly greater** than the gateway window: the
 /// Manager validates worker frames at `assigned_at + gateway_timeout`, and a
 /// worker frame signed at dispatch would otherwise already be expired there.
@@ -257,7 +260,9 @@ mod p3l_time_chain {
 
     #[test]
     fn model_worker_gateway_and_envelope_bounds_are_consistent() {
-        assert_eq!(MODEL_TIMEOUT_SECS, 600);
+        // 2026-12-16 real-gateway probe: slowest valid single-file step wrote
+        // 437.14s; the design rule (ceil(1.5x slowest valid), minutes) pins T=660.
+        assert_eq!(MODEL_TIMEOUT_SECS, 660);
         assert_eq!(WORKER_TIMEOUT_SECS, MODEL_TIMEOUT_SECS + 30);
         assert_eq!(GATEWAY_TIMEOUT_SECS, MODEL_TIMEOUT_SECS + 60);
         assert!(ENVELOPE_TTL_SECS > GATEWAY_TIMEOUT_SECS, "a frame signed after dispatch must survive assigned_at + gateway");

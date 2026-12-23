@@ -653,3 +653,21 @@ fn http_backed_client_closes_immediately_without_waiting_for_a_stopped_daemon() 
         "HTTP client must close immediately without waiting for a stopped snapshot");
     assert!(app.snapshot().running, "the daemon is still running; the client did not wait for it");
 }
+
+#[test]
+fn delete_project_button_opens_confirmation_and_clears_the_project() {
+    let t = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = app(&t.path().join("state"), Mode::Local);
+    app.send("project-create".into(), UiCommand::ProjectCreate { name: "待删除项目".into() });
+    wait(&mut app, |s| s.projects.len() == 1);
+    let id = app.snapshot().projects[0].id.clone();
+    let root = std::path::PathBuf::from(&app.snapshot().projects[0].project_path);
+    // The delete entry is a compact button in the detail header (no scrolling).
+    click_label(&mut app, &ctx, "删除项目");
+    let modal = rendered_text(&render(&mut app, &ctx));
+    assert!(modal.contains("暂停并删除"), "confirmation must offer pause-then-delete: {modal}");
+    assert!(modal.contains("强制清空删除"), "confirmation must offer force-clear: {modal}");
+    click_label(&mut app, &ctx, "暂停并删除");
+    wait(&mut app, |s| s.projects.iter().all(|p| p.id != id));
+    assert!(!root.exists(), "managed directory must be cleared after delete");
+}

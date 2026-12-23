@@ -168,9 +168,204 @@ fn project_list_status(work_run: Option<&RunView>, activity: Option<&ProjectActi
     }
 }
 
+/// 首页一行：项目 + 现状 + 一个只做导航的按钮（不派发命令）。
+struct HomeRow {
+    id: String,
+    title: String,
+    detail: String,
+    cta: &'static str,
+}
+
+fn latest_work_run<'a>(snapshot: &'a AppSnapshot, project_id: &str) -> Option<&'a RunView> {
+    snapshot.runs.iter().filter(|view| {
+        view.run.template == "project-work-v1"
+            && view.run.detail["project_work"]["project_id"] == project_id
+    }).max_by_key(|view| view.run.detail["created_at"].as_u64().unwrap_or(0))
+}
+
+/// direct/legacy 判别：有任务，或阶段只存在于旧向导，就按 legacy 处理。
+fn legacy_project(project: &ProjectSnapshot) -> bool {
+    !project.tasks.is_empty() || matches!(project.phase.as_str(),
+        "splitting" | "task_review" | "ready" | "developed" | "testing"
+            | "test_failed" | "repairing" | "redoing" | "awaiting_acceptance" | "accepted")
+}
+
+fn run_activity_at(view: &RunView) -> Option<u64> {
+    view.run.detail["progress_at"].as_u64()
+        .or_else(|| view.run.detail["created_at"].as_u64())
+        .filter(|timestamp| *timestamp > 0)
+}
+
+fn ago(now: u64, timestamp: u64) -> String {
+    let delta = now.saturating_sub(timestamp);
+    match delta {
+        0..=59 => format!("{delta} 秒前"),
+        60..=3599 => format!("{} 分钟前", delta / 60),
+        3600..=86399 => format!("{} 小时前", delta / 3600),
+        _ => format!("{} 天前", delta / 86400),
+    }
+}
+
+fn short_phase(project: &ProjectSnapshot) -> String {
+    if legacy_project(project) {
+        let (current, _) = phase_rail(&project.phase);
+        return rail_step_name(current).to_owned();
+    }
+    match &project.document {
+        None => "待导入".into(),
+        Some(document) if !document.confirmed => "待确认".into(),
+        Some(_) if project.direct.as_ref().is_some_and(|progress| progress.finished()) => "已完成".into(),
+        Some(_) => "已确认".into(),
+    }
+}
+
+/// 需要您处理：文档、失败步骤、未知结果、legacy 待审核/待验收/测试失败。
+/// 全程只读快照，不推断核心未暴露的状态。
+fn home_action_row(project: &ProjectSnapshot, run: Option<&RunView>) -> Option<HomeRow> {
+    if legacy_project(project) {
+        let (label, detail) = match project.phase.as_str() {
+            "task_review" => ("任务待审核", "逐项审核通过，或填写原因驳回（在诊断页操作）"),
+            "awaiting_acceptance" => ("结果待审核", "检查结果后人工验收（在诊断页操作）"),
+            "test_failed" => ("测试未通过", "填写返修原因并提交返修（在诊断页操作）"),
+            _ => return None,
+        };
+        return Some(HomeRow {
+            id: project.id.clone(),
+            title: format!("{} · {}", project.name, label),
+            detail: detail.into(),
+            cta: "打开诊断",
+        });
+    }
+    match &project.document {
+        None => Some(HomeRow {
+            id: project.id.clone(),
+            title: format!("{} · 待导入设计文档", project.name),
+            detail: "尚未导入定稿设计（.md / .txt）".into(),
+            cta: "打开",
+        }),
+        Some(document) if !document.confirmed => Some(HomeRow {
+            id: project.id.clone(),
+            title: format!("{} · 文档待确认", project.name),
+            detail: "设计文档已导入，请核对内容后确认".into(),
+            cta: "打开",
+        }),
+        Some(_) => {
+            if project.direct.as_ref().is_some_and(|progress| progress.failed.is_some()) {
+                Some(HomeRow {
+                    id: project.id.clone(),
+                    title: format!("{} · 本步失败，可重试", project.name),
+                    detail: "查看“项目提交 / 任务恢复”；系统不会自动重跑".into(),
+                    cta: "打开",
+                })
+            } else if run.is_some_and(|view| matches!(view.run.status.as_str(), "unknown" | "cancel_pending")) {
+                Some(HomeRow {
+                    id: project.id.clone(),
+                    title: format!("{} · 结果未知，名额保留", project.name),
+                    detail: "系统不会自动重跑；确认后可在“任务恢复”释放名额".into(),
+                    cta: "打开",
+                })
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn home_running_row(project: &ProjectSnapshot, run: Option<&RunView>, snapshot: &AppSnapshot) -> Option<HomeRow> {
+    let active_run = run.is_some_and(|view| matches!(view.run.status.as_str(),
+        "queued" | "accepted" | "running" | "waiting_approval" | "report_pending_exit"));
+    let active_phase = matches!(project.phase.as_str(), "splitting" | "developing" | "testing" | "repairing" | "redoing");
+    if !(active_run || active_phase) {
+        return None;
+    }
+    let step = match project.direct.as_ref() {
+        Some(progress) if !progress.plan.is_empty() => {
+            let done = progress.completed.len().min(progress.plan.len());
+            format!("第 {}/{} 步", (done + 1).min(progress.plan.len()), progress.plan.len())
+        }
+        _ => {
+            let (current, _) = phase_rail(&project.phase);
+            rail_step_name(current).to_owned()
+        }
+    };
+    let updated = match run.and_then(run_activity_at) {
+        Some(timestamp) => format!("最近更新 {}", ago(snapshot.observed_at, timestamp)),
+        None => "尚无执行记录".into(),
+    };
+    Some(HomeRow {
+        id: project.id.clone(),
+        title: format!("{} · {}", project.name, step),
+        detail: updated,
+        cta: "查看",
+    })
+}
+
+fn home_continue_row(project: &ProjectSnapshot, run: Option<&RunView>) -> Option<HomeRow> {
+    if legacy_project(project) {
+        if project.phase == "ready" {
+            return Some(HomeRow {
+                id: project.id.clone(),
+                title: format!("{} · {}", project.name, short_phase(project)),
+                detail: "下一步：手动开始开发（在诊断页操作）".into(),
+                cta: "继续",
+            });
+        }
+        return None;
+    }
+    let status = run.map(|view| view.run.status.as_str());
+    let detail = if matches!(status, Some("abandoned") | Some("cancelled")) {
+        "Worker 名额已释放；提交会从第一个未完成步骤继续".to_owned()
+    } else if project.direct.as_ref().is_some_and(|progress| progress.unfinished_submission()) {
+        "继续开发剩余步骤；已完成步骤不会重跑".to_owned()
+    } else if run.is_none() && project.document.as_ref().is_some_and(|document| document.confirmed) {
+        "下一步：提交项目".to_owned()
+    } else {
+        return None;
+    };
+    Some(HomeRow {
+        id: project.id.clone(),
+        title: format!("{} · {}", project.name, short_phase(project)),
+        detail,
+        cta: "继续",
+    })
+}
+
+fn recent_projects(snapshot: &AppSnapshot) -> Vec<&ProjectSnapshot> {
+    let mut ranked: Vec<(u64, usize, &ProjectSnapshot)> = snapshot.projects.iter().enumerate()
+        .map(|(index, project)| {
+            (latest_work_run(snapshot, &project.id).and_then(run_activity_at).unwrap_or(0), index, project)
+        })
+        .collect();
+    ranked.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
+    ranked.into_iter().take(6).map(|(_, _, project)| project).collect()
+}
+
+fn home_row(ui: &mut egui::Ui, row: &HomeRow, open: &mut Option<String>) {
+    components::exec_line(ui, |ui| {
+        ui.vertical(|ui| {
+            ui.label(RichText::new(&row.title).color(theme::TEXT).size(15.).strong());
+            ui.label(RichText::new(&row.detail).color(theme::MUTED).size(13.));
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button(row.cta).clicked() {
+                *open = Some(row.id.clone());
+            }
+        });
+    });
+    ui.add_space(6.);
+}
+
 /// Editable input and selection only. All document/review/execution facts come from core.
 pub struct Projects {
     pub selected: Option<String>,
+    /// 方案 A：工作台（收件箱首页）与项目详情的切换。`true` = 首页。
+    /// `Default` 保持 `false`，直接构造 `Projects` 的测试仍落在详情视图；
+    /// 产品入口（`Workbench`）启动时显式打开首页。
+    home: bool,
+    /// 左栏“技能”与顶部技能面板的同步状态（只影响按钮文案）。
+    skills_open: bool,
+    /// 左栏点击“技能”时置位，由 Workbench 取走并切换面板。
+    skills_toggle: bool,
     name: String,
     path: String,
     config_path: String,
@@ -181,17 +376,48 @@ pub struct Projects {
     receipts_view: Vec<(String, String)>,
     output: Option<ProjectActivity>,
     reveal_output: bool,
+    /// 待确认删除的项目 id（打开删除确认弹窗）。
+    confirm_delete: Option<String>,
     #[cfg(windows)]
     picker: Option<std::sync::mpsc::Receiver<(String, Option<PathBuf>)>>,
 }
 impl Default for Projects {
     fn default() -> Self {
-        Self { selected: None, name: "新项目".into(), path: String::new(), config_path: String::new(), review_reasons: BTreeMap::new(), repair_reason: String::new(), plan_edits: BTreeMap::new(), receipts_view: Vec::new(), output: None, reveal_output: false, #[cfg(windows)] picker: None }
+        Self { selected: None, home: false, skills_open: false, skills_toggle: false, name: "新项目".into(), path: String::new(), config_path: String::new(), review_reasons: BTreeMap::new(), repair_reason: String::new(), plan_edits: BTreeMap::new(), receipts_view: Vec::new(), output: None, reveal_output: false, confirm_delete: None, #[cfg(windows)] picker: None }
     }
 }
 
 impl Projects {
+    /// 打开工作台首页（收件箱）。左栏“工作台”导航与详情页返回按钮共用。
+    pub fn open_home(&mut self) {
+        self.home = true;
+    }
+    /// 打开某个项目的详情（方案 B）。
+    pub fn open_project(&mut self, project_id: &str) {
+        self.selected = Some(project_id.to_owned());
+        self.home = false;
+        self.path.clear();
+        self.repair_reason.clear();
+    }
+    /// Workbench 每帧同步技能面板状态，确保左栏按钮文案与实际面板一致。
+    pub fn set_skills_open(&mut self, open: bool) {
+        self.skills_open = open;
+    }
+    /// 左栏“技能”点击：由 Workbench 取走后切换面板。
+    pub fn take_skills_toggle(&mut self) -> bool {
+        std::mem::take(&mut self.skills_toggle)
+    }
+    /// 离开首页，回到项目详情（有选中项目时）。创建项目与“继续”落点共用。
+    pub fn show_detail(&mut self) {
+        self.home = false;
+    }
+    /// 测试接缝：让依赖“打开即详情”的 GUI 用例显式落到项目页。
+    #[cfg(test)]
+    pub fn show_detail_for_test(&mut self) {
+        self.home = false;
+    }
     pub fn begin_live(&mut self, request_id: u64, project_id: String) {
+        self.home = false;
         self.selected = Some(project_id.clone());
         self.reveal_output = true;
         self.output = Some(ProjectActivity::new(request_id, project_id, Instant::now(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()));
@@ -229,8 +455,7 @@ impl Projects {
         }
     }
     fn render_output_empty(ui: &mut egui::Ui, has_work_run: Option<bool>) {
-        theme::card(ui, |ui| {
-            ui.strong(RichText::new("模型实时输出（SSE）").color(theme::BRAND).size(19.));
+        components::quiet_section(ui, "模型实时输出（SSE）", |ui| {
             match has_work_run {
                 None => { ui.label("新建项目并确认设计文档后，点击“提交项目”；模型正文会在这里逐段显示。"); }
                 Some(false) => { ui.label("尚未提交项目。确认设计文档后点击“提交项目”，模型正文会在这里逐段显示。"); }
@@ -239,7 +464,6 @@ impl Projects {
                     ui.label("请查看下方“结果核对”和“操作回执”；不要重复提交当前任务。");
                 }
             }
-            ui.small("仅显示当前会话收到的实际正文，不伪造模型思考；关闭工作台后不会恢复该正文。");
         });
     }
     /// Materialized artifact files as recorded by the core after admission.
@@ -271,7 +495,6 @@ impl Projects {
             }
         }
         if ui.button("打开产物目录").clicked() { open_directory(directory); }
-        ui.small("目录已包含全部已准入文件；在该目录中直接打开产物即可，不需要重新提交任务。");
     }
     fn render_result_summary(ui: &mut egui::Ui, work_run: Option<&RunView>) {
         ui.strong("结果核对");
@@ -350,6 +573,13 @@ impl Projects {
         if self.selected.as_ref().is_none_or(|id| !snapshot.projects.iter().any(|p| &p.id == id)) {
             self.selected = snapshot.projects.first().map(|p| p.id.clone());
         }
+        // 项目被删除后，清掉指向它的会话内活动与待确认弹窗。
+        if self.output.as_ref().is_some_and(|output| !snapshot.projects.iter().any(|p| p.id == output.project_id)) {
+            self.output = None;
+        }
+        if self.confirm_delete.as_ref().is_some_and(|id| !snapshot.projects.iter().any(|p| &p.id == id)) {
+            self.confirm_delete = None;
+        }
         // File drops are path-only input. Route them to the selected project's
         // editable import field before layout/culling decides which step body
         // is painted; never inspect bytes or dispatch an import implicitly.
@@ -357,10 +587,29 @@ impl Projects {
             if self.selected.is_some() { self.path = path.display().to_string(); }
         }
         egui::Panel::left("project-list").resizable(true).default_size(255.).min_size(200.).show(ui, |ui| {
-            ui.heading("项目");
+            ui.add_space(2.);
+            ui.horizontal_wrapped(|ui| {
+                if ui.selectable_label(self.home, "工作台").clicked() {
+                    self.open_home();
+                }
+                if ui.selectable_label(!self.home, "项目").clicked() {
+                    self.home = false;
+                }
+                let skills_label = if self.skills_open { "收起技能" } else { "技能" };
+                if ui.selectable_label(self.skills_open, skills_label).clicked() {
+                    self.skills_toggle = true;
+                }
+            });
+            components::hairline(ui);
+            ui.add_space(6.);
             ui.label("项目名称");
             ui.text_edit_singleline(&mut self.name);
+            let before = commands.len();
             action(ui, pending, &mut commands, "新建项目", !self.name.trim().is_empty(), "project-create", "project-create".into(), UiCommand::ProjectCreate { name: self.name.trim().into() });
+            // 创建成功后直接进入该项目的详情（方案 A 空态指引的落点）。
+            if commands.len() > before {
+                self.home = false;
+            }
             ui.separator();
             egui::ScrollArea::vertical().id_salt("project-list-scroll").show(ui, |ui| {
                 for project in &snapshot.projects {
@@ -385,10 +634,8 @@ impl Projects {
                             + usize::from(work_run.is_some_and(|view| view.run.status == "done"));
                         (phase, done_count, 3)
                     };
-                    if ui.selectable_label(self.selected.as_deref() == Some(&project.id), format!("{}\n{phase}\n已完成 {done_count}/{total} 步{status}", project.name)).clicked() {
-                        self.selected = Some(project.id.clone());
-                        self.path.clear();
-                        self.repair_reason.clear();
+                    if ui.selectable_label(self.selected.as_deref() == Some(&project.id) && !self.home, format!("{}\n{phase}\n已完成 {done_count}/{total} 步{status}", project.name)).clicked() {
+                        self.open_project(&project.id);
                     }
                 }
                 if snapshot.projects.is_empty() { ui.label("先新建项目，再导入已定稿设计。"); }
@@ -400,7 +647,10 @@ impl Projects {
                 detail_scroll = detail_scroll.vertical_scroll_offset(0.);
             }
             detail_scroll.show(ui, |ui| {
-                if let Some(project) = snapshot.projects.iter().find(|p| self.selected.as_deref() == Some(&p.id)) {
+                let show_home = !diagnostics && self.home && !snapshot.projects.is_empty();
+                if show_home {
+                    self.home_page(ui, snapshot);
+                } else if let Some(project) = snapshot.projects.iter().find(|p| self.selected.as_deref() == Some(&p.id)) {
                     self.detail(ui, project, snapshot, pending, &mut commands, diagnostics);
                 } else {
                     self.welcome(ui);
@@ -413,6 +663,33 @@ impl Projects {
                 }
             });
         });
+        if let Some(target) = self.confirm_delete.clone() {
+            let name = snapshot.projects.iter().find(|p| p.id == target).map(|p| p.name.clone()).unwrap_or_default();
+            let mut decision: Option<Option<bool>> = None;
+            egui::Modal::new(egui::Id::unique("confirm-delete-project")).show(ui.ctx(), |ui| {
+                ui.heading("删除项目");
+                ui.label(format!("将删除项目“{name}”及其设计文档、文件清单和产物目录，删除后不可恢复。"));
+                ui.label("暂停并删除：先取消/放弃该项目仍在执行或结果未知的任务并释放名额，再删除。");
+                ui.label("强制清空删除：即使任务仍在执行或结果未知，也直接清空并删除。");
+                ui.add_space(6.);
+                ui.horizontal(|ui| {
+                    if ui.button("暂停并删除").clicked() { decision = Some(Some(false)); }
+                    if ui.button("强制清空删除").clicked() { decision = Some(Some(true)); }
+                    if ui.button("取消删除").clicked() { decision = Some(None); }
+                });
+            });
+            match decision {
+                Some(Some(force)) => {
+                    self.confirm_delete = None;
+                    let key = format!("delete:{target}");
+                    if !pending.contains(&key) {
+                        commands.push((key, UiCommand::ProjectDelete { project_id: target, force }));
+                    }
+                }
+                Some(None) => { self.confirm_delete = None; }
+                None => {}
+            }
+        }
         // Receipts stay in the project page as a collapsed engineering log so
         // the step column keeps only actionable content.
         commands
@@ -428,12 +705,72 @@ impl Projects {
         });
         Self::render_output_empty(ui, None);
     }
+    /// 方案 A：工作台首页。四个只读分区全部由快照派生，行内按钮只做导航
+    /// （打开项目），不派发任何 `UiCommand`。
+    fn home_page(&mut self, ui: &mut egui::Ui, snapshot: &AppSnapshot) {
+        components::page_header(ui, "工作台", "现在最值得做什么：先处理需要您的项目，再看执行中，最后继续上次工作。");
+        let mut action_rows = Vec::new();
+        let mut running_rows = Vec::new();
+        let mut continue_rows = Vec::new();
+        for project in &snapshot.projects {
+            let run = latest_work_run(snapshot, &project.id);
+            if let Some(row) = home_action_row(project, run) {
+                action_rows.push(row);
+            } else if let Some(row) = home_running_row(project, run, snapshot) {
+                running_rows.push(row);
+            } else if let Some(row) = home_continue_row(project, run) {
+                continue_rows.push(row);
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            components::stat_tile(ui, "需要您处理", &action_rows.len().to_string(), "点开即可继续", if action_rows.is_empty() { theme::MUTED } else { theme::WARN });
+            components::stat_tile(ui, "正在执行", &running_rows.len().to_string(), "只读进度", theme::BRAND);
+            components::stat_tile(ui, "可继续", &continue_rows.len().to_string(), "从断点继续", theme::MUTED);
+        });
+        let mut open: Option<String> = None;
+        components::quiet_section(ui, "需要您处理", |ui| {
+            if action_rows.is_empty() {
+                ui.label(RichText::new("当前没有需要您处理的事项。").color(theme::MUTED));
+            }
+            for row in &action_rows {
+                home_row(ui, row, &mut open);
+            }
+        });
+        components::quiet_section(ui, "正在执行", |ui| {
+            if running_rows.is_empty() {
+                ui.label(RichText::new("当前没有正在执行的项目。").color(theme::MUTED));
+            }
+            for row in &running_rows {
+                home_row(ui, row, &mut open);
+            }
+        });
+        components::quiet_section(ui, "继续上次工作", |ui| {
+            if continue_rows.is_empty() {
+                ui.label(RichText::new("没有可继续的项目；已验收或尚未开始的版本不会出现在这里。").color(theme::MUTED));
+            }
+            for row in &continue_rows {
+                home_row(ui, row, &mut open);
+            }
+        });
+        components::quiet_section(ui, "最近项目", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for project in recent_projects(snapshot) {
+                    let label = format!("{} · {}", project.name, short_phase(project));
+                    if ui.button(label).clicked() {
+                        open = Some(project.id.clone());
+                    }
+                }
+            });
+        });
+        if let Some(project_id) = open {
+            self.open_project(&project_id);
+        }
+    }
     fn render_receipts(&self, ui: &mut egui::Ui) {
         egui::CollapsingHeader::new("操作回执")
-            .default_open(true)
+            .default_open(false)
             .id_salt("project-receipts")
             .show(ui, |ui| {
-                ui.small("核心接受请求不等于外部执行完成；以项目阶段、公开输出和独立测试结果为准。");
                 for (title, detail) in &self.receipts_view {
                     egui::CollapsingHeader::new(title).default_open(true).show(ui, |ui| { ui.add(egui::Label::new(RichText::new(detail).monospace()).wrap()); });
                 }
@@ -442,8 +779,19 @@ impl Projects {
 
     fn detail_novice(&mut self, ui: &mut egui::Ui, project: &ProjectSnapshot, snapshot: &AppSnapshot, pending: &Pending, commands: &mut Vec<(String, UiCommand)>) {
         let id = &project.id;
-        components::page_header(ui, &project.name, "普通项目路径：确认设计文档后，直接提交到当前 Worker。");
         let document_ready = project.document.as_ref().is_some_and(|document| document.confirmed);
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("‹ 工作台").clicked() {
+                self.open_home();
+            }
+            ui.label(RichText::new(&project.name).color(theme::TEXT).size(22.).strong());
+            theme::pill(ui, &short_phase(project), if document_ready { theme::OK_GREEN } else { theme::WARN });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("删除项目").clicked() {
+                    self.confirm_delete = Some(id.clone());
+                }
+            });
+        });
         let work_run = snapshot.runs.iter().filter(|run| {
             run.run.template == "project-work-v1"
                 && run.run.detail["project_work"]["project_id"] == project.id
@@ -483,84 +831,104 @@ impl Projects {
         let can_restore = document_ready && progress.is_some_and(|progress| progress.pending_save.is_some())
             && !any_live_task && (work_run.is_none() || resumable || work_run.is_some_and(|run| run.run.status == "done"));
 
-        // At-a-glance facts before the step rail: document, worker gate, task.
+        // One compact status line instead of three stat cards: keeps the
+        // current action above the fold.
+        let (worker_value, worker_tone) = match worker_gate {
+            WorkerSubmitGate::Ready => ("已连接", theme::OK_GREEN),
+            WorkerSubmitGate::Preparing | WorkerSubmitGate::Submitting => ("准备中", theme::WARN),
+            WorkerSubmitGate::Unknown | WorkerSubmitGate::Occupied => ("名额占用", theme::WARN),
+            WorkerSubmitGate::SessionExpired => ("会话超时", theme::WARN),
+            _ => ("未就绪", theme::MUTED),
+        };
+        let (task_value, task_tone) = match work_run.map(|run| run.run.status.as_str()) {
+            None => ("未提交", theme::MUTED),
+            Some("done") => ("已完成", theme::OK_GREEN),
+            Some("failed") => ("失败", theme::WARN),
+            Some("cancelled") => ("已取消", theme::MUTED),
+            Some("abandoned") => ("已放弃", theme::MUTED),
+            Some("unknown") => ("结果未知", theme::WARN),
+            Some(_) => ("执行中", theme::BRAND),
+        };
         ui.horizontal_wrapped(|ui| {
-            components::stat_tile(ui, "设计文档",
-                if document_ready { "已确认" } else { "待确认" },
-                if document_ready { "可以提交" } else { "导入后核对内容" },
-                if document_ready { theme::OK_GREEN } else { theme::WARN });
-            let (worker_value, worker_hint, worker_tone) = match worker_gate {
-                WorkerSubmitGate::Ready => ("已连接", "可提交项目", theme::OK_GREEN),
-                WorkerSubmitGate::Preparing | WorkerSubmitGate::Submitting => ("准备中", "等待回执", theme::WARN),
-                WorkerSubmitGate::Unknown | WorkerSubmitGate::Occupied => ("名额占用", "未自动重跑", theme::WARN),
-                WorkerSubmitGate::SessionExpired => ("会话超时", "重新准备 Worker", theme::WARN),
-                _ => ("未就绪", "打开连接设置", theme::MUTED),
-            };
-            components::stat_tile(ui, "Worker", worker_value, worker_hint, worker_tone);
-            let (task_value, task_hint, task_tone) = match work_run.map(|run| run.run.status.as_str()) {
-                None => ("未提交", "确认文档后提交", theme::MUTED),
-                Some("done") => ("已完成", "核对产物与回执", theme::OK_GREEN),
-                Some("failed") => ("失败", "查看回执", theme::WARN),
-                Some("cancelled") => ("已取消", "以回执为准", theme::MUTED),
-                Some("abandoned") => ("已放弃", "名额已释放", theme::MUTED),
-                Some("unknown") => ("结果未知", "名额保留", theme::WARN),
-                Some(_) => ("执行中", "查看阶段时间线", theme::BRAND),
-            };
-            components::stat_tile(ui, "当前任务", task_value, task_hint, task_tone);
+            let doc_label = if document_ready { "已确认" } else if project.document.is_some() { "待确认" } else { "待导入" };
+            ui.label(RichText::new(format!("设计文档：{doc_label}")).color(if document_ready { theme::OK_GREEN } else { theme::WARN }).size(13.));
+            ui.label(RichText::new("·").color(theme::MUTED));
+            ui.label(RichText::new(format!("Worker：{worker_value}")).color(worker_tone).size(13.));
+            ui.label(RichText::new("·").color(theme::MUTED));
+            ui.label(RichText::new(format!("当前任务：{task_value}")).color(task_tone).size(13.));
         });
-        ui.add_space(10.);
+        ui.add_space(6.);
 
-        components::section(ui, "进度", |ui| {
+        // 方案 B：唯一焦点 = 现在该做什么。文案与原“进度”区完全一致，
+        // 只是提到进度条上方的执行线里，动作按钮仍留在各自步骤区（唯一主色）。
+        let now_text = if !document_ready {
+            "现在做：导入设计文档，核对内容后确认上传版本"
+        } else if !plan_ok {
+            "现在做：修正“文件清单”中的路径，再做提交（每步只写一个文件，1–8 个文件）"
+        } else if any_live_task || active_work {
+            "现在做：已有项目任务执行中或结果未知；查看项目列表的执行状态，不会自动重跑"
+        } else if resumable {
+            "现在做：点“提交项目”继续未完成步骤；若旧任务仍在 Worker 上，会等待其结束（最多 750 秒）"
+        } else if has_unfinished_progress {
+            "现在做：继续开发当前文档版本的剩余步骤；已完成步骤不会重跑"
+        } else if work_run.is_some() {
+            "现在做：查看结果核对和操作回执；已完成版本不会自动重跑"
+        } else if worker_gate != WorkerSubmitGate::Ready {
+            worker_gate.blocking_guidance()
+        } else {
+            "现在做：确认 Worker 状态后点“提交项目”"
+        };
+        components::exec_line(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new("现在做").color(theme::MUTED).size(12.).strong());
+                ui.label(RichText::new(now_text).color(theme::BRAND).size(16.));
+            });
+        });
+        ui.add_space(6.);
+
+        // The current step's controls come right under “现在做” so the main
+        // action stays above the fold.
+        if !document_ready {
+            components::quiet_section(ui, "定稿设计", |ui| {
+                self.step_body(ui, 1, project, pending, commands);
+            });
+        }
+
+        components::quiet_section(ui, "进度", |ui| {
             components::stepper(ui, &[
                 ("新建项目", true, false),
                 ("定稿设计", document_ready, !document_ready),
                 ("提交项目", work_run.is_some_and(|run| run.run.status == "done"), document_ready && work_run.is_none()),
             ]);
-            ui.add_space(6.);
-            ui.label(RichText::new(if !document_ready {
-                "现在做：导入设计文档，核对内容后确认上传版本"
-            } else if !plan_ok {
-                "现在做：修正“文件清单”中的路径，再做提交（每步只写一个文件，1–8 个文件）"
-            } else if any_live_task || active_work {
-                "现在做：已有项目任务执行中或结果未知；查看项目列表的执行状态，不会自动重跑"
-            } else if resumable {
-                "现在做：点“提交项目”继续未完成步骤；若旧任务仍在 Worker 上，会等待其结束（最多 690 秒）"
-            } else if has_unfinished_progress {
-                "现在做：继续开发当前文档版本的剩余步骤；已完成步骤不会重跑"
-            } else if work_run.is_some() {
-                "现在做：查看结果核对和操作回执；已完成版本不会自动重跑"
-            } else if worker_gate != WorkerSubmitGate::Ready {
-                worker_gate.blocking_guidance()
-            } else {
-                "现在做：确认 Worker 状态后点“提交项目”"
-            }).color(theme::BRAND));
         });
 
         self.render_live(ui, id, work_run);
 
-        components::section(ui, "定稿设计", |ui| {
-            self.step_body(ui, 1, project, pending, commands);
-        });
+        if document_ready {
+            components::quiet_section(ui, "定稿设计", |ui| {
+                self.step_body(ui, 1, project, pending, commands);
+            });
+        }
 
         // §6.1: the file plan is the step list. Each step writes exactly one
         // planned file; paths are fixed before execution starts.
         if document_ready {
-            components::section(ui, "文件清单（每步只写一个文件）", |ui| {
+            components::quiet_section(ui, "文件清单（每步只写一个文件）", |ui| {
                 let progress = project.direct.as_ref();
                 if display_plan.is_empty() {
                     ui.label(RichText::new("尚未生成文件清单；请在下方每行填一个文件路径。").color(theme::WARN));
                 }
-                for (index, step) in display_plan.iter().enumerate() {
-                    let invalid = agentranch::core::direct_work::validate_plan_path(&step.path).is_err();
-                    ui.horizontal_wrapped(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (index, step) in display_plan.iter().enumerate() {
+                        let invalid = agentranch::core::direct_work::validate_plan_path(&step.path).is_err();
+                        if index > 0 { ui.label(RichText::new("·").color(theme::MUTED)); }
                         ui.label(RichText::new(format!("{}. {}", index + 1, step.path))
                             .color(if invalid { theme::WARN } else { theme::TEXT }));
-                        if !step.responsibility.trim().is_empty() {
-                            ui.small(&step.responsibility);
-                        }
                         ui.small(RichText::new(plan_step_status(progress, index,
                             work_run.map(|run| run.run.status.as_str()))).color(theme::MUTED));
-                    });
+                    }
+                });
+                for (index, step) in display_plan.iter().enumerate() {
                     if let Some(step) = progress.and_then(|progress| progress.completed.get(index)) {
                         if step.evidence.as_ref().is_some_and(|evidence| evidence.repaired) {
                             ui.small(RichText::new("已修复 JSON 转义").color(theme::WARN));
@@ -580,7 +948,6 @@ impl Projects {
                         display_plan.iter().map(|step| step.path.clone()).collect::<Vec<_>>().join("\n")
                     });
                     ui.add_space(4.);
-                    ui.label("提交前可修改：每行一个文件路径，行顺序就是执行步骤。");
                     let response = ui.add(egui::TextEdit::multiline(&mut buffer)
                         .desired_rows(display_plan.len().max(1)).desired_width(f32::INFINITY));
                     if response.changed() {
@@ -603,7 +970,7 @@ impl Projects {
             });
         }
 
-        components::section(ui, "项目提交", |ui| {
+        components::quiet_section(ui, "项目提交", |ui| {
             // §6.4 文档中途被改: the submission stays on its pinned version.
             if project.newer_document {
                 ui.label(RichText::new("有更新的文档版本：本次继续使用提交时的版本；新版本只用于新的提交。").color(theme::WARN));
@@ -614,7 +981,7 @@ impl Projects {
             } else if active_work || any_live_task {
                 ui.label("已有项目任务执行中或结果未知；请查看执行活动，当前不能再次提交。");
             } else if resumable {
-                ui.label("该任务已放弃或取消，Worker 名额已释放。提交会从第一个未完成步骤继续；若旧任务仍在 Worker 上运行，提交会被挡住并显示剩余等待时间（最多 690 秒）。");
+                ui.label("该任务已放弃或取消，Worker 名额已释放。提交会从第一个未完成步骤继续；若旧任务仍在 Worker 上运行，提交会被挡住并显示剩余等待时间（最多 750 秒）。");
             } else if has_unfinished_progress {
                 ui.label("当前版本仍有未完成步骤；提交会继续开发，不会重跑已准入步骤。");
             } else if work_run.is_some() {
@@ -632,7 +999,6 @@ impl Projects {
             if can_restore && ui.button("恢复本机已准入产物").clicked() {
                 commands.push((format!("restore-artifacts:{id}"), UiCommand::ProjectWorkSubmit { project_id: id.clone() }));
             }
-            ui.small("提交使用系统保存的确认文档；不会要求 Worker、Gateway 或原文件路径。");
         });
         // Recovery path for a slot that the ledger still holds. Without this a
         // novice can be stuck: submission is disabled and re-preparing the
@@ -641,7 +1007,7 @@ impl Projects {
             let status = run.run.status.as_str();
             let retry_safe = run.run.detail.get("retry_safe").and_then(|value| value.as_bool()).unwrap_or(false);
             if run.can_retry {
-                components::section(ui, "任务恢复", |ui| {
+                components::quiet_section(ui, "任务恢复", |ui| {
                     ui.label("该任务已有精确退出证据，可安全重试；重试会创建新的 attempt，不会重放旧结果。");
                     if ui.button("重试项目").clicked() {
                         commands.push((format!("retry:{}", run.run.id), UiCommand::Retry { run_id: run.run.id.clone(), attempt: run.run.attempt }));
@@ -650,7 +1016,7 @@ impl Projects {
             } else if run.can_abandon && (matches!(status, "unknown" | "cancel_pending")
                 || (matches!(status, "failed" | "cancelled") && !retry_safe))
             {
-                components::section(ui, "任务恢复", |ui| {
+                components::quiet_section(ui, "任务恢复", |ui| {
                     ui.label(if status == "unknown" {
                         "任务结果未知，且仍在占用 Worker 名额；系统不会自动重跑。"
                     } else {
@@ -669,7 +1035,7 @@ impl Projects {
             }
         }
         if project.project_path.is_empty() || project.product_path.is_empty() {
-            components::section(ui, "项目目录", |ui| {
+            components::quiet_section(ui, "项目目录", |ui| {
                 ui.label("旧项目尚未准备受管目录；刷新只准备本机目录，不会启动开发。");
                 action(ui, pending, commands, "刷新项目", true, &format!("project:{id}:refresh"), format!("refresh:{id}"), UiCommand::ProjectRefresh { project_id: id.clone() });
             });
@@ -835,25 +1201,31 @@ impl Projects {
             1 => {
                 // Document import + confirmation of the uploaded version.
                 ui.strong("定稿设计文档");
-                ui.label("UTF-8 .md / .txt，原文件不超过 256 KiB。输入文件路径，或把文件拖到此窗口。");
-                ui.text_edit_singleline(&mut self.path);
-                #[cfg(windows)]
-                if ui.add_enabled(self.picker.is_none(), egui::Button::new("选择设计文件…")).clicked() {
-                    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-                    self.picker = Some(receiver);
-                    let project_id = id.clone();
-                    let ctx = ui.ctx().clone();
-                    std::thread::spawn(move || { let path = pick_document(); let _ = sender.send((project_id, path)); ctx.request_repaint(); });
+                if let Some(document) = project.document.as_ref().filter(|document| document.confirmed) {
+                    ui.label(format!("U{} · {} · 已确认", document.version, document.filename));
+                    return;
                 }
-                action_step(ui, pending, commands, "导入设计文档", !self.path.trim().is_empty(), primary, &format!("project:{id}:import"), format!("import:{id}"), UiCommand::ProjectImport { project_id: id.clone(), path: PathBuf::from(self.path.trim()) });
+                ui.label("UTF-8 .md / .txt，不超过 256 KiB；输入路径或把文件拖到窗口。");
+                ui.text_edit_singleline(&mut self.path);
+                ui.horizontal_wrapped(|ui| {
+                    #[cfg(windows)]
+                    if ui.add_enabled(self.picker.is_none(), egui::Button::new("选择设计文件…")).clicked() {
+                        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+                        self.picker = Some(receiver);
+                        let project_id = id.clone();
+                        let ctx = ui.ctx().clone();
+                        std::thread::spawn(move || { let path = pick_document(); let _ = sender.send((project_id, path)); ctx.request_repaint(); });
+                    }
+                    action_step(ui, pending, commands, "导入设计文档", !self.path.trim().is_empty(), primary, &format!("project:{id}:import"), format!("import:{id}"), UiCommand::ProjectImport { project_id: id.clone(), path: PathBuf::from(self.path.trim()) });
+                });
                 if let Some(document) = &project.document {
-                    ui.label(format!("上传版本 U{} · {} · {}", document.version, document.filename, if document.confirmed { "已确认" } else { "待确认" }));
-                    ui.label(format!("SHA-256：{}", document.sha256));
-                    egui::ScrollArea::vertical().id_salt(("document-preview", id, document.version)).max_height(200.).show(ui, |ui| {
+                    ui.label(format!("上传版本 U{} · {} · 待确认", document.version, document.filename));
+                    ui.small(format!("SHA-256：{}", document.sha256));
+                    egui::ScrollArea::vertical().id_salt(("document-preview", id, document.version)).max_height(110.).show(ui, |ui| {
                         ui.add(egui::Label::new(&document.text).wrap());
                     });
                     action_step(ui, pending, commands, "确认此上传版本", project.can_confirm, primary, &format!("project:{id}:confirm:{}", document.version), format!("confirm:{id}:{}", document.version), UiCommand::ProjectConfirm { project_id: id.clone(), version: document.version, sha256: document.sha256.clone() });
-                } else { ui.label("尚未导入文档，请先导入并确认上传版本。"); }
+                } else { ui.label("尚未导入文档。"); }
             }
             2 => {
                 ui.strong("逐项审核任务");

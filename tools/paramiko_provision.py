@@ -318,10 +318,10 @@ def build_endpoint_config(base_url: str, model: str, certificate_pem: str, *,
         "base_url": base_url,
         "model": model,
         "certificate_pem": certificate_pem,
-        # 600 matches ModelEndpoint::MAX_TIMEOUT_SECS (P3-L; G1 showed a
-        # single-file step still writing at 463 s). 600 s + owner overhead
-        # stays inside the 630 s worker / 660 s gateway window.
-        "timeout_secs": 600,
+        # 660 matches ModelEndpoint::MAX_TIMEOUT_SECS after the 2026-12-16
+        # real-gateway measurement. 660 s + owner overhead stays inside the
+        # 690 s worker / 720 s gateway window.
+        "timeout_secs": 660,
     }
     if connect_addr is not None:
         # A connect override only steers TCP for the URL host; TLS SNI, name
@@ -503,7 +503,7 @@ def build_internal_configs(
         "key_file": "protocol.key",
         "cgroup_root": f"/sys/fs/cgroup/user.slice/user-{identity['uid']}.slice/user@{identity['uid']}.service",
         "cgroup_root_mode": "current-unit", "artifact_sha256": worker_asset["sha256"],
-        "timeout_secs": 630,
+        "timeout_secs": 690,
     }
     gateway = {
         "schema": "native-ssh-gateway/1", "deployment": deployment, "worker_id": worker_id,
@@ -511,8 +511,8 @@ def build_internal_configs(
         "identity_file": ordinary_key, "controller_config": controller_path, "key_file": protocol,
         "state_dir": str(output / "gateway-state"), "remote_worker": remote_worker,
         "remote_config": remote_config, "artifact_sha256": worker_asset["sha256"],
-        "artifact_bytes": worker_asset["bytes"], "timeout_secs": 660,
-        "launch_mode": "delegated-user-service", "expected_worker_timeout_secs": 630,
+        "artifact_bytes": worker_asset["bytes"], "timeout_secs": 720,
+        "launch_mode": "delegated-user-service", "expected_worker_timeout_secs": 690,
         "remote_library_path": remote_library, "remote_library_sha256": loader_asset["sha256"],
         "remote_library_bytes": loader_asset["bytes"],
     }

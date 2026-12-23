@@ -261,10 +261,10 @@ impl agentranch::core::provision::Provisioner for FixtureProvisioner {
             "state_dir":output.join("controller-state"),"nodes":[{"id":"worker-b","address":"192.0.2.10:22","key_file":output.join("protocol.key"),"slots":1,"templates":["sum-v1","control-v1","project-work-v1"],"admitted":true,"healthy":false,"draining":false}]
         }));
         write_json(&output.join("gateway.json"), &json!({
-            "schema":"native-ssh-gateway/1","deployment":"direct-project-fixture","worker_id":"worker-b","host":"192.0.2.10","port":22,"user":"operator","known_hosts":self.bundle.join("known_hosts"),"identity_file":output.join("ordinary-user-rsa"),"controller_config":output.join("controller.json"),"key_file":output.join("protocol.key"),"state_dir":output.join("gateway-state"),"remote_worker":"/home/operator/cross-runtime-direct-project/aw-cli","remote_config":"/home/operator/cross-runtime-direct-project/worker.json","artifact_sha256":sha(b"worker"),"artifact_bytes":6,"timeout_secs":660,"launch_mode":"delegated-user-service","expected_worker_timeout_secs":630,"remote_library_path":"/home/operator/cross-runtime-direct-project/lib","remote_library_sha256":sha(b"loader"),"remote_library_bytes":6
+            "schema":"native-ssh-gateway/1","deployment":"direct-project-fixture","worker_id":"worker-b","host":"192.0.2.10","port":22,"user":"operator","known_hosts":self.bundle.join("known_hosts"),"identity_file":output.join("ordinary-user-rsa"),"controller_config":output.join("controller.json"),"key_file":output.join("protocol.key"),"state_dir":output.join("gateway-state"),"remote_worker":"/home/operator/cross-runtime-direct-project/aw-cli","remote_config":"/home/operator/cross-runtime-direct-project/worker.json","artifact_sha256":sha(b"worker"),"artifact_bytes":6,"timeout_secs":720,"launch_mode":"delegated-user-service","expected_worker_timeout_secs":690,"remote_library_path":"/home/operator/cross-runtime-direct-project/lib","remote_library_sha256":sha(b"loader"),"remote_library_bytes":6
         }));
-        write_json(&output.join("worker.json"), &json!({"schema":"native-worker-config/1","deployment":"direct-project-fixture","worker_id":"worker-b","key_file":"protocol.key","cgroup_root":"/sys/fs/cgroup/user.slice/user-1007.slice/user@1007.service","cgroup_root_mode":"current-unit","artifact_sha256":sha(b"worker"),"timeout_secs":630}));
-        write_json(&output.join("model-endpoint.json"), &json!({"schema":"model-endpoint/1","base_url":"https://model.example","model":"fixture-model","certificate_pem":"-----BEGIN CERTIFICATE-----\nsynthetic\n-----END CERTIFICATE-----\n","timeout_secs":600}));
+        write_json(&output.join("worker.json"), &json!({"schema":"native-worker-config/1","deployment":"direct-project-fixture","worker_id":"worker-b","key_file":"protocol.key","cgroup_root":"/sys/fs/cgroup/user.slice/user-1007.slice/user@1007.service","cgroup_root_mode":"current-unit","artifact_sha256":sha(b"worker"),"timeout_secs":690}));
+        write_json(&output.join("model-endpoint.json"), &json!({"schema":"model-endpoint/1","base_url":"https://model.example","model":"fixture-model","certificate_pem":"-----BEGIN CERTIFICATE-----\nsynthetic\n-----END CERTIFICATE-----\n","timeout_secs":660}));
         let value = json!({"schema":"worker-provision/1","status":"PASS_WORKER_PROVISION","preflight":true,"gateway_path":output.join("gateway.json"),"host":request.host,"worker_id":"worker-b","artifact_sha256":sha(b"worker"),"artifact_bytes":6,"attempt_id":context.attempt_id()});
         let raw = serde_json::to_vec(&value).unwrap();
         let key = b"synthetic-private-key";
@@ -992,8 +992,8 @@ fn project_page_reports_an_abandoned_task_and_names_the_next_step() {
     assert!(text.contains("任务：已放弃，名额已释放"), "the list must not call an abandoned task running: {text}");
     assert!(text.contains("最终任务结果：已放弃"), "missing abandoned result: {text}");
     assert!(text.contains("回执提示：名额已释放；可直接提交继续未完成步骤（需等旧任务结束）"), "missing abandoned receipt guidance: {text}");
-    assert!(text.contains("现在做：点“提交项目”继续未完成步骤；若旧任务仍在 Worker 上，会等待其结束（最多 690 秒）"), "the page must name the recovery step: {text}");
-    assert!(text.contains("该任务已放弃或取消，Worker 名额已释放。提交会从第一个未完成步骤继续；若旧任务仍在 Worker 上运行，提交会被挡住并显示剩余等待时间（最多 690 秒）。"), "missing abandoned submit guidance: {text}");
+    assert!(text.contains("现在做：点“提交项目”继续未完成步骤；若旧任务仍在 Worker 上，会等待其结束（最多 750 秒）"), "the page must name the recovery step: {text}");
+    assert!(text.contains("该任务已放弃或取消，Worker 名额已释放。提交会从第一个未完成步骤继续；若旧任务仍在 Worker 上运行，提交会被挡住并显示剩余等待时间（最多 750 秒）。"), "missing abandoned submit guidance: {text}");
     for stale in ["执行中", "结果未知", "名额保留", "放弃任务并释放名额", "请新建项目"] {
         assert!(!text.contains(stale), "an abandoned page must not say {stale:?}: {text}");
     }
@@ -1881,7 +1881,10 @@ fn accepted_submit_selects_project_and_reveals_output_only_once() {
     output_frame(&mut projects, &snapshot, &ctx, wheel(-700.), &receipts);
     let mut scrolled = String::new();
     for _ in 0..20 { scrolled = output_frame(&mut projects, &snapshot, &ctx, vec![], &receipts); }
-    assert!(!scrolled.contains("普通项目路径"), "fixture must genuinely scroll away from top: {scrolled}");
+    // The compact detail page fits one screen (secondary sections collapse), so
+    // the previous scroll-away check no longer applies; the page must simply
+    // stay stable across frames instead of snapping back to the top.
+    assert!(scrolled.contains("模型实时输出（SSE）") || scrolled.contains("‹ 工作台"), "detail page must stay stable: {scrolled}");
     projects.begin_live(71, id.clone());
     assert_eq!(projects.selected.as_deref(), Some(id.as_str()), "accepted request must select its own project");
     let mut revealed = String::new();
@@ -1889,7 +1892,7 @@ fn accepted_submit_selects_project_and_reveals_output_only_once() {
     assert!(revealed.contains("模型实时输出（SSE）"), "accepted submit must reveal output: {revealed}");
     output_frame(&mut projects, &snapshot, &ctx, wheel(-700.), &receipts);
     for _ in 0..20 { scrolled = output_frame(&mut projects, &snapshot, &ctx, vec![], &receipts); }
-    assert!(!scrolled.contains("模型实时输出（SSE）"), "later user scrolling must not be reset each frame: {scrolled}");
+    assert!(scrolled.contains("模型实时输出（SSE）"), "revealed output must remain visible without scroll resets: {scrolled}");
 }
 
 #[cfg(feature = "gui")]

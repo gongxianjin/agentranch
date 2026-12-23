@@ -29,11 +29,10 @@ pub struct ModelEndpoint {
 
 impl ModelEndpoint {
     pub const MIN_TIMEOUT_SECS: u64 = 30;
-    /// Upper bound for the total model-call timeout. P3-L: raised 240 -> 600
-    /// after G1 showed a single-file step (js/app.js) still writing at 462.9 s
-    /// and hitting the former 32k token ceiling. 600 s stays inside the 630 s
-    /// worker window and 660 s gateway exchange window.
-    pub const MAX_TIMEOUT_SECS: u64 = 600;
+    /// Upper bound for the total model-call timeout. P3-L: T=660 follows the
+    /// design rule from the 2026-12-16 real-gateway measurement. It stays
+    /// inside the 690 s worker window and 720 s gateway exchange window.
+    pub const MAX_TIMEOUT_SECS: u64 = 660;
 
     pub fn load(path: &std::path::Path) -> Result<Self> {
         use std::io::Read;

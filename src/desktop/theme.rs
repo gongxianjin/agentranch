@@ -3,21 +3,23 @@
 use eframe::egui;
 
 /// App background behind panels and cards.
-pub(crate) const BG: egui::Color32 = egui::Color32::from_rgb(15, 17, 21);
+pub(crate) const BG: egui::Color32 = egui::Color32::from_rgb(17, 19, 24);
 /// Card and modal surface.
-pub(crate) const CARD_BG: egui::Color32 = egui::Color32::from_rgb(24, 28, 37);
+pub(crate) const CARD_BG: egui::Color32 = egui::Color32::from_rgb(24, 28, 36);
 /// Primary brand color: main buttons, current-step markers, links.
-pub(crate) const BRAND: egui::Color32 = egui::Color32::from_rgb(110, 139, 255);
+pub(crate) const BRAND: egui::Color32 = egui::Color32::from_rgb(120, 151, 255);
 /// Completed-step / healthy green.
-pub(crate) const OK_GREEN: egui::Color32 = egui::Color32::from_rgb(61, 220, 151);
+pub(crate) const OK_GREEN: egui::Color32 = egui::Color32::from_rgb(69, 211, 154);
 /// Blocker/warning amber for ⚠ cards.
-pub(crate) const WARN: egui::Color32 = egui::Color32::from_rgb(255, 176, 32);
+pub(crate) const WARN: egui::Color32 = egui::Color32::from_rgb(240, 180, 92);
 /// Secondary/helper text.
-pub(crate) const MUTED: egui::Color32 = egui::Color32::from_rgb(154, 164, 178);
+pub(crate) const MUTED: egui::Color32 = egui::Color32::from_rgb(139, 149, 167);
 /// Primary text.
-pub(crate) const TEXT: egui::Color32 = egui::Color32::from_rgb(230, 234, 242);
+pub(crate) const TEXT: egui::Color32 = egui::Color32::from_rgb(232, 236, 244);
 /// Subtle card border.
 pub(crate) const CARD_STROKE: egui::Color32 = egui::Color32::from_rgb(42, 50, 66);
+/// Hairline used for quiet group dividers; quieter than a card border.
+pub(crate) const HAIRLINE: egui::Color32 = egui::Color32::from_rgb(31, 35, 43);
 
 /// Install the dark commercial-style workspace visuals.
 pub(crate) fn apply(ctx: &egui::Context) {

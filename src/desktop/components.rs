@@ -87,3 +87,32 @@ pub(crate) fn empty_state(ui: &mut egui::Ui, title: &str, body: &str) {
 pub(crate) fn eyebrow(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).color(theme::MUTED).size(12.).strong());
 }
+
+/// One-pixel divider between quiet groups (no card, no border box).
+pub(crate) fn hairline(ui: &mut egui::Ui) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 1.), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 0., theme::HAIRLINE);
+}
+
+/// Quiet group: title + hairline + content, no card. Used where a card would
+/// add noise (inbox sections, detail step groups).
+pub(crate) fn quiet_section(ui: &mut egui::Ui, title: &str, content: impl FnOnce(&mut egui::Ui)) {
+    ui.add_space(10.);
+    ui.label(RichText::new(title).color(theme::TEXT).size(16.).strong());
+    ui.add_space(4.);
+    hairline(ui);
+    ui.add_space(8.);
+    content(ui);
+}
+
+/// Blue execution line marking the one thing to do now. It is a text marker,
+/// not a colored card: it never changes size with the wrapped copy.
+pub(crate) fn exec_line(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal_top(|ui| {
+        ui.add_space(2.);
+        ui.label(RichText::new("▎").color(theme::BRAND).size(20.));
+        ui.add_space(2.);
+        content(ui);
+    });
+}

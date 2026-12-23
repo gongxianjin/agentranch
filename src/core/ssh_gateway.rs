@@ -73,7 +73,7 @@ impl SshGatewayConfig {
         match (self.launch_mode, self.expected_worker_timeout_secs) {
             (GatewayLaunchMode::Direct, None) => {},
             (GatewayLaunchMode::DelegatedUserService, Some(worker)) => {
-                ensure!((1..=super::protocol::WORKER_TIMEOUT_SECS).contains(&worker), "expected worker timeout must be 1..630");
+                ensure!((1..=super::protocol::WORKER_TIMEOUT_SECS).contains(&worker), "expected worker timeout must be 1..690");
                 ensure!(self.timeout_secs >= worker + DELEGATED_GRACE_SECS + DELEGATED_SETUP_SECS + DELEGATED_STOP_SECS + DELEGATED_LOCAL_SECS, "outer timeout must be at least worker timeout + 30");
             }
             _ => anyhow::bail!("expected_worker_timeout_secs is required only for delegated mode"),

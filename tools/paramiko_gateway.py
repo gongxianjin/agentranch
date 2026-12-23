@@ -151,7 +151,7 @@ def _require_metadata(metadata: dict[str, Any]) -> tuple[str, int, str, str, str
     if delegated:
         if not isinstance(setup_timeout, int) or setup_timeout != 15:
             raise ValueError("delegated setup timeout must be 15 seconds")
-        if type(channel_timeout) is not int or not 11 <= channel_timeout <= 640:
+        if type(channel_timeout) is not int or not 11 <= channel_timeout <= 700:
             raise ValueError("delegated channel timeout is invalid")
         if timeout_secs != setup_timeout + channel_timeout:
             raise ValueError("delegated deadline arithmetic mismatch")
@@ -165,7 +165,7 @@ def _require_metadata(metadata: dict[str, Any]) -> tuple[str, int, str, str, str
         raise ValueError("known_hosts is required")
     if not isinstance(remote_command, str) or not remote_command:
         raise ValueError("remote command is required")
-    if not isinstance(timeout_secs, int) or not 1 <= timeout_secs <= 660:
+    if not isinstance(timeout_secs, int) or not 1 <= timeout_secs <= 720:
         raise ValueError("invalid SSH timeout")
     if not isinstance(request, str) or not request.endswith("\n"):
         raise ValueError("signed request must be newline framed")

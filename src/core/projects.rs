@@ -58,7 +58,39 @@ fn project(p:&mut ProjectSnapshot){let confirmed=p.document.as_ref().is_some_and
 impl Projects{
  pub fn open(state:&Path)->Result<Self> {let store=Store::open(&state.join("project-workflow/controller.sqlite"),"native-project-workflow",&[])?;store.db.execute_batch("CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,body TEXT NOT NULL);CREATE TABLE IF NOT EXISTS project_documents(project TEXT NOT NULL,version INTEGER NOT NULL,body TEXT NOT NULL,PRIMARY KEY(project,version));CREATE TABLE IF NOT EXISTS project_settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);CREATE TABLE IF NOT EXISTS direct_packages(project TEXT NOT NULL,version INTEGER NOT NULL,sha TEXT NOT NULL,position INTEGER NOT NULL,evidence TEXT NOT NULL,package TEXT NOT NULL,PRIMARY KEY(project,version,sha,position));")?;let mut items={let mut q=store.db.prepare("SELECT body FROM projects ORDER BY rowid")?;q.query_map([],|r|r.get::<_,String>(0))?.map(|r|Ok(serde_json::from_str::<ProjectSnapshot>(&r?)?)).collect::<Result<Vec<_>>>()?};for p in &mut items{project(p);}let config=store.db.query_row("SELECT value FROM project_settings WHERE key='config'",[],|r|r.get::<_,String>(0)).ok().map(PathBuf::from);Ok(Self{store,items,config,state:state.canonicalize()?,engine:None})}
  fn managed_paths(&self,id:&str)->Result<(String,String)>{ensure!(uuid::Uuid::parse_str(id).is_ok(),"managed project UUID required");let projects=self.state.join("projects");let root=projects.join(id);let product=root.join("product");for path in [&projects,&root,&product]{match std::fs::symlink_metadata(path){Ok(m)=>ensure!(m.is_dir()&&!m.file_type().is_symlink(),"managed directory must not be a link or file"),Err(e)if e.kind()==std::io::ErrorKind::NotFound=>std::fs::create_dir(path)?,Err(e)=>return Err(e.into())}ensure!(path.canonicalize()?.starts_with(&self.state),"managed path escaped state root");}Ok((root.canonicalize()?.to_string_lossy().into(),product.canonicalize()?.to_string_lossy().into()))}
+ fn remove_managed_project_dir(&self,id:&str)->Result<Vec<String>>{
+  let mut cleared=Vec::new();
+  if uuid::Uuid::parse_str(id).is_err(){return Ok(cleared);}
+  let root=self.state.join("projects").join(id);
+  match std::fs::symlink_metadata(&root){
+   Ok(meta)=>{
+    ensure!(meta.is_dir()&&!meta.file_type().is_symlink(),"managed project directory is a link or file; refusing to clear");
+    let root=root.canonicalize()?;
+    ensure!(root.starts_with(&self.state.join("projects")),"managed project path escaped state root");
+    std::fs::remove_dir_all(&root)?;
+    cleared.push(root.to_string_lossy().into_owned());
+   },
+   Err(error) if error.kind()==std::io::ErrorKind::NotFound=>{},
+   Err(error)=>return Err(error.into()),
+  }
+  Ok(cleared)
+ }
  pub fn snapshots(&self)->Vec<ProjectSnapshot>{self.items.clone()}
+ /// 删除前暂停：把该项目仍处于活动状态的 legacy action 标记为已暂停，
+ /// 使随后的非强制删除不再被陈旧的“执行中”状态挡住。
+ pub fn pause_unresolved_actions(&mut self,project_id:&str)->Result<()>{
+  let Some(mut p)=self.items.iter().find(|p|p.id==project_id).cloned() else{return Ok(());};
+  let mut changed=false;
+  for action in &mut p.actions{
+   if matches!(action.state.as_str(),"requested"|"running"|"unknown"|"report_pending_exit"){
+    action.state="abandoned".into();
+    action.detail="删除项目前暂停：任务已取消/放弃并释放名额".into();
+    changed=true;
+   }
+  }
+  if changed{self.save(p)?;}
+  Ok(())
+ }
  pub(super) fn direct_project(&self,id:&str)->Result<&ProjectSnapshot>{
   let project=self.items.iter().find(|p|p.id==id).context("unknown project")?;
   ensure!(project.phase=="confirmed" && project.tasks.is_empty() && !busy(project),"请先确认文档；已进入任务审核流程的项目必须在高级流程完成审核和开发");
@@ -155,6 +187,20 @@ impl Projects{
  fn save(&mut self,mut p:ProjectSnapshot)->Result<Value>{project(&mut p);let body=serde_json::to_string(&p)?;self.store.db.execute("INSERT INTO projects(id,body) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",params![p.id,body])?;let value=serde_json::to_value(&p)?;if let Some(old)=self.items.iter_mut().find(|i|i.id==p.id){*old=p}else{self.items.push(p)}Ok(value)}
  pub fn command(&mut self,command:UiCommand)->Result<Value>{use UiCommand::*;
   if let ProjectCreate{name}=command{ensure!(!name.trim().is_empty()&&name.len()<=256&&self.items.len()<100,"invalid project name or project limit");let id=uuid::Uuid::new_v4().to_string();let(project_path,product_path)=self.managed_paths(&id)?;return self.save(ProjectSnapshot{direct:None,plan:vec![],id,name:name.trim().into(),phase:"needs_document".into(),project_path,product_path,document:None,tasks:vec![],actions:vec![],blockers:vec![],can_confirm:false,can_split:false,can_start:false,can_test:false,can_repair:false,can_accept:false,newer_document:false})}
+  if let ProjectDelete{project_id,force}=command{
+   let p=self.items.iter().find(|p|p.id==project_id).cloned().context("unknown project")?;
+   let unresolved=busy(&p)||p.direct.as_ref().is_some_and(|d|d.active.is_some()||d.pending_save.is_some());
+   ensure!(force||!unresolved,"项目仍有未结束的任务；请先暂停任务，或选择强制清空删除");
+   let mut keys:Vec<String>=vec![format!("tasks:{}",p.id),format!("acceptance:{}",p.id),format!("test-spec:{}",p.id),format!("test-artifact:{}",p.id)];
+   for action in &p.actions{keys.push(format!("action:{}",action.id));keys.push(format!("ingested:{}",action.id));}
+   for key in &keys{self.store.db.execute("DELETE FROM project_settings WHERE key=?1",[key.as_str()])?;}
+   self.store.db.execute("DELETE FROM project_documents WHERE project=?1",[p.id.as_str()])?;
+   self.store.db.execute("DELETE FROM direct_packages WHERE project=?1",[p.id.as_str()])?;
+   self.store.db.execute("DELETE FROM projects WHERE id=?1",[p.id.as_str()])?;
+   let cleared=self.remove_managed_project_dir(&p.id)?;
+   self.items.retain(|item|item.id!=p.id);
+   return Ok(json!({"deleted":true,"project_id":p.id,"force":force,"cleared_paths":cleared}));
+  }
   if let ProjectConfigure{config_path}=command{ensure!(self.unfinished()==0,"cannot replace host config while project execution is unresolved");let mut raw=Vec::new();std::fs::File::open(&config_path)?.take(65537).read_to_end(&mut raw)?;ensure!(raw.len()<=65536,"configuration bound");let cfg:crate::config::Config=serde_json::from_slice(&raw)?;cfg.validate()?;ensure!(cfg.mode==crate::config::Mode::Real&&cfg.role=="controller","real controller host configuration required");ensure!(cfg.ao.is_some()&&cfg.reason_endpoint.is_some()&&cfg.endpoint.is_some(),"AO, Reason and controller endpoint configuration required");cfg.load_nodes(config_path.parent().unwrap_or(Path::new(".")))?;self.store.db.execute("INSERT INTO project_settings VALUES('config',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[config_path.to_string_lossy().as_ref()])?;self.config=Some(config_path);self.engine=None;return Ok(json!({"configured":true,"external_readiness":"not_probed","model_called":false}))}
   let id=match &command{ProjectImport{project_id,..}|ProjectConfirm{project_id,..}|ProjectPlanSet{project_id,..}|ProjectSplit{project_id}|TaskReview{project_id,..}|TaskRedo{project_id,..}|ProjectStart{project_id}|ProjectTest{project_id}|ProjectRepair{project_id,..}|ProjectAccept{project_id}|ProjectRefresh{project_id}=>project_id,_=>anyhow::bail!("not a project command")};let mut p=self.items.iter().find(|p|p.id==*id).context("unknown project")?.clone();project(&mut p);
   match command {
@@ -293,7 +339,7 @@ impl Projects{
  }
  pub fn unfinished(&self)->usize{self.items.iter().flat_map(|p|&p.actions).filter(|a|matches!(a.state.as_str(),"requested"|"running"|"unknown"|"report_pending_exit")).count()}
 }
-pub fn is_project_command(c:&UiCommand)->bool{use UiCommand::*;matches!(c,ProjectCreate{..}|ProjectImport{..}|ProjectConfirm{..}|ProjectPlanSet{..}|ProjectSplit{..}|TaskReview{..}|TaskRedo{..}|ProjectStart{..}|ProjectTest{..}|ProjectRepair{..}|ProjectAccept{..}|ProjectRefresh{..}|ProjectConfigure{..})}
+pub fn is_project_command(c:&UiCommand)->bool{use UiCommand::*;matches!(c,ProjectCreate{..}|ProjectImport{..}|ProjectConfirm{..}|ProjectPlanSet{..}|ProjectSplit{..}|TaskReview{..}|TaskRedo{..}|ProjectStart{..}|ProjectTest{..}|ProjectRepair{..}|ProjectAccept{..}|ProjectRefresh{..}|ProjectDelete{..}|ProjectConfigure{..})}
 
 /// The opt-in automatic four-role handoff decisions for the current project
 /// set. Pure (no I/O) so it is unit-testable without a live transport:

@@ -328,6 +328,8 @@ impl Workbench {
         let connection_settings_store = connection_settings::ConnectionSettingsStore::new(std::path::Path::new(&state_dir));
         let mut app = Self { service, wait_for_stop_on_close, pending: Default::default(), receipts: VecDeque::new(), selected: None, template, onboarding_model_base_url: String::new(), onboarding_model_token: String::new(), onboarding_model: String::new(), configured_workers: Vec::new(), connection_settings_store, gateway_worker: String::new(), onboarding_form_open: false, settings_step: settings_wizard::Wizard::new(), onboarding_input_error: None, onboarding_failure: None, onboarding_reprepare_requested: false, settings_store, settings_notice: None, token_origin: String::new(), state_dir, notice: None, confirm_close: false, closing: false, close_requested: false, close_reason: None, projects: Default::default(), skills: Default::default(), diagnostics: false, project_diagnostics: false, abandon_reason: String::new(), abandon_force: false, abandon_for: None, #[cfg(test)] snapshot_override: None };
         app.restore_connection_settings();
+        // 方案 A：产品启动落在“工作台”首页；直接构造 `Projects` 的测试不受影响。
+        app.projects.open_home();
         // At least one worker must always be configurable; a role's fields are
         // only ever added here, never inferred from a previous single-worker form.
         if app.configured_workers.is_empty() {
@@ -514,7 +516,12 @@ impl Workbench {
     }
 
     #[cfg(test)]
-    pub fn set_snapshot_for_test(&mut self, snapshot: AppSnapshot) { self.snapshot_override = Some(snapshot); }
+    pub fn set_snapshot_for_test(&mut self, snapshot: AppSnapshot) {
+        self.snapshot_override = Some(snapshot);
+        // 注入快照的 GUI 用例模拟“已在某项目详情页”：显式离开首页，
+        // 使这些断言仍覆盖详情视图，而不用逐个改测试。
+        self.projects.show_detail_for_test();
+    }
 
     #[cfg(test)]
     pub fn set_onboarding_fields_for_test(&mut self, host: &str, root_user: &str, password: &str, base_url: &str, token: &str, model: &str) {
@@ -568,6 +575,7 @@ impl Workbench {
 
     pub fn send(&mut self, key: String, command: UiCommand) {
         if self.closing || self.pending.contains(&key) { return; }
+        let creates_project = matches!(&command, UiCommand::ProjectCreate { .. });
         let project_id = match &command {
             UiCommand::ProjectWorkSubmit { project_id } => Some(project_id.clone()),
             // A retry belongs to the currently selected project's work run; its
@@ -577,6 +585,8 @@ impl Workbench {
         };
         match self.service.try_submit(command) {
             Ok(id) => {
+                // 方案 A → 方案 B：创建被核心受理后直接进入项目详情。
+                if creates_project { self.projects.show_detail(); }
                 if let Some(project_id) = project_id {self.projects.begin_live(id, project_id);}
                 self.pending.accept(key, id); self.notice = None;
             }
@@ -687,13 +697,6 @@ impl Workbench {
                         else { self.begin_close(exit_status::CloseReason::Normal, snapshot.unfinished); }
                     }
                     if ui.button("高级 · 本地诊断").clicked() { self.diagnostics = true; self.project_diagnostics = false; }
-                    if ui.button(if self.skills.open { "收起技能" } else { "技能" }).clicked() {
-                        self.skills.open = !self.skills.open;
-                        if self.skills.open {
-                            self.skills.set_projects(&snapshot.projects);
-                            self.send("skills:list".into(), UiCommand::SkillsList);
-                        }
-                    }
                     if ui.button("项目工作流").clicked() { self.diagnostics = false; self.project_diagnostics = false; }
                     if self.diagnostics && snapshot.mode == Mode::Local {
                         self.button(ui, "启动本地体验", matches!(snapshot.readiness, Readiness::NotStarted | Readiness::NotReady), "start".into(), UiCommand::StartLocal);
@@ -738,6 +741,7 @@ impl Workbench {
                     self.render_onboarding(ui, &snapshot);
                 });
             }
+            self.projects.set_skills_open(self.skills.open);
             let receipts: Vec<_> = self.receipts.iter().map(|r| (format!("#{} {} · {}", r.id, r.action, if r.failed { "失败" } else { "核心已返回" }), if self.diagnostics { r.diagnostic_detail.clone() } else { r.detail.clone() })).collect();
             if self.skills.open {
                 self.skills.set_projects(&snapshot.projects);
@@ -819,6 +823,14 @@ impl Workbench {
                     }
                 });
             });
+        }
+        // 左栏“技能”导航：点击后由 Workbench 切换面板并发起列表请求。
+        if self.projects.take_skills_toggle() {
+            self.skills.open = !self.skills.open;
+            if self.skills.open {
+                self.skills.set_projects(&snapshot.projects);
+                self.send("skills:list".into(), UiCommand::SkillsList);
+            }
         }
         if !self.diagnostics && snapshot.mode == Mode::Real && self.onboarding_form_open && !self.confirm_close {
             self.render_connection_settings(&ctx, &snapshot);

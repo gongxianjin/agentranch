@@ -1002,6 +1002,7 @@ fn command_policy(command: &UiCommand, mode: &Mode, has_state_dir: bool) -> Comm
         | UiCommand::ProjectConfirm { .. }
         | UiCommand::ProjectPlanSet { .. }
         | UiCommand::ProjectRefresh { .. }
+        | UiCommand::ProjectDelete { .. }
         | UiCommand::StartLocal => CommandPolicy::Allowed,
         UiCommand::ProjectImport { .. } => {
             if has_state_dir {

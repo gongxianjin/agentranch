@@ -137,3 +137,56 @@ fn document_boundary_rejects_non_utf8_oversize_and_wrong_extension(){let t=tempf
 fn missing_host_blocks_real_split_and_manual_start_without_fake_tasks(){let t=tempfile::tempdir().unwrap();let doc=t.path().join("design.txt");std::fs::write(&doc,"订单系统确认版").unwrap();let mut p=Projects::open(&t.path().join("state")).unwrap();let id=create(&mut p);p.command(UiCommand::ProjectImport{project_id:id.clone(),path:doc}).unwrap();let d=p.snapshots()[0].document.clone().unwrap();assert!(p.command(UiCommand::ProjectSplit{project_id:id.clone()}).is_err());p.command(UiCommand::ProjectConfirm{project_id:id.clone(),version:d.version,sha256:d.sha256}).unwrap();assert!(p.command(UiCommand::ProjectSplit{project_id:id.clone()}).is_err());assert!(p.command(UiCommand::ProjectStart{project_id:id.clone()}).is_err());assert!(p.command(UiCommand::ProjectAccept{project_id:id}).is_err());let s=&p.snapshots()[0];assert!(s.tasks.is_empty());assert!(!s.blockers.is_empty());assert!(!s.can_start);assert!(s.actions.iter().all(|a|a.state!="succeeded"));assert_eq!(p.unfinished(),0);}
 #[test]
 fn project_service_import_does_not_require_or_start_fixture(){use agentranch::{config::Mode,core::service::{ServiceHandle,ServiceOptions}};use std::{sync::Arc,time::{Instant,Duration}};let t=tempfile::tempdir().unwrap();let mut h=ServiceHandle::spawn(ServiceOptions{mode:Mode::Real,state_dir:t.path().join("state"),worker_exe:t.path().join("not-used.exe"),gateway_key:None,gateway_model_token:None},Arc::new(||{})).unwrap();let request=h.try_submit(UiCommand::ProjectCreate{name:"文档工作流".into()}).unwrap();let end=Instant::now()+Duration::from_secs(5);loop{let replies=h.drain_results();if let Some(reply)=replies.into_iter().find(|r|r.request_id==request){let value:Value=reply.result.expect("project command independent from external readiness");assert!(value["id"].is_string());break}assert!(Instant::now()<end);std::thread::sleep(Duration::from_millis(10));}assert_eq!({let until=Instant::now()+Duration::from_secs(5);loop{if h.snapshot().projects.len()==1{break 1}if Instant::now()>=until{break h.snapshot().projects.len()}std::thread::sleep(Duration::from_millis(10))}},1);assert!(h.snapshot().runs.is_empty());assert!(!t.path().join("state/fixtures").exists());h.stop();}
+
+#[test]
+fn project_delete_clears_rows_documents_and_managed_artifacts(){
+ let t=tempfile::tempdir().unwrap();
+ let state=t.path().join("state");
+ let mut p=Projects::open(&state).unwrap();
+ let value=p.command(UiCommand::ProjectCreate{name:"to delete".into()}).unwrap();
+ let id=value["id"].as_str().unwrap().to_owned();
+ let root=std::path::PathBuf::from(value["project_path"].as_str().unwrap());
+ let product=std::path::PathBuf::from(value["product_path"].as_str().unwrap());
+ std::fs::write(product.join("artifact.txt"),"artifact").unwrap();
+ let doc=t.path().join("design.md");
+ std::fs::write(&doc,"# 设计\n").unwrap();
+ p.command(UiCommand::ProjectImport{project_id:id.clone(),path:doc}).unwrap();
+ let deleted=p.command(UiCommand::ProjectDelete{project_id:id.clone(),force:false}).unwrap();
+ assert_eq!(deleted["deleted"],true);
+ assert_eq!(deleted["project_id"],id);
+ assert_eq!(deleted["force"],false);
+ assert!(p.snapshots().is_empty(),"deleted project must leave the snapshot list");
+ assert!(!root.exists(),"managed project directory and product artifacts must be cleared");
+ assert!(p.command(UiCommand::ProjectDelete{project_id:id.clone(),force:true}).is_err(),"second delete must fail as unknown project");
+ drop(p);
+ let reopened=Projects::open(&state).unwrap();
+ assert!(reopened.snapshots().is_empty(),"delete must be durable across reopen");
+ let db=rusqlite::Connection::open(state.join("project-workflow/controller.sqlite")).unwrap();
+ let projects:i64=db.query_row("SELECT count(*) FROM projects WHERE id=?1",[&id],|r|r.get(0)).unwrap();
+ let docs:i64=db.query_row("SELECT count(*) FROM project_documents WHERE project=?1",[&id],|r|r.get(0)).unwrap();
+ assert_eq!(projects,0);
+ assert_eq!(docs,0);
+}
+
+#[test]
+fn project_delete_refuses_unresolved_unless_forced(){
+ let t=tempfile::tempdir().unwrap();
+ let state=t.path().join("state");
+ let mut p=Projects::open(&state).unwrap();
+ let value=p.command(UiCommand::ProjectCreate{name:"busy".into()}).unwrap();
+ let id=value["id"].as_str().unwrap().to_owned();
+ drop(p);
+ let db=rusqlite::Connection::open(state.join("project-workflow/controller.sqlite")).unwrap();
+ let body:String=db.query_row("SELECT body FROM projects WHERE id=?1",[&id],|r|r.get(0)).unwrap();
+ let mut row:Value=serde_json::from_str(&body).unwrap();
+ row["actions"]=serde_json::json!([{"id":"a1","kind":"develop","state":"running","session":null,"detail":"synthetic"}]);
+ db.execute("UPDATE projects SET body=?1 WHERE id=?2",rusqlite::params![row.to_string(),&id]).unwrap();
+ drop(db);
+ let mut p=Projects::open(&state).unwrap();
+ let refused=p.command(UiCommand::ProjectDelete{project_id:id.clone(),force:false}).unwrap_err();
+ assert!(refused.to_string().contains("未结束"),"non-force delete must explain unresolved work: {refused}");
+ assert_eq!(p.snapshots().len(),1,"refused delete must keep the project");
+ let forced=p.command(UiCommand::ProjectDelete{project_id:id.clone(),force:true}).unwrap();
+ assert_eq!(forced["force"],true);
+ assert!(p.snapshots().is_empty(),"force delete must clear an unresolved project");
+}

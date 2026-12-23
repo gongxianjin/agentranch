@@ -187,7 +187,7 @@ pub enum UiCommand {
  // are the two explicit human actions; both carry the `query_message_id` that
  // makes takeover idempotent, and `RunAbandon` carries the human's reason.
  RunQuery{run_id:String},RunTakeover{run_id:String,query_message_id:String},RunAbandon{run_id:String,reason:String,force:bool,query_message_id:Option<String>},
- ProjectCreate{name:String},ProjectImport{project_id:String,path:PathBuf},ProjectConfirm{project_id:String,version:u32,sha256:String},ProjectPlanSet{project_id:String,paths:Vec<String>},ProjectSplit{project_id:String},TaskReview{project_id:String,task_id:String,approve:bool,reason:String},TaskRedo{project_id:String,task_id:String},ProjectStart{project_id:String},ProjectTest{project_id:String},ProjectRepair{project_id:String,reason:String},ProjectAccept{project_id:String},ProjectRefresh{project_id:String},ProjectConfigure{config_path:PathBuf},
+ ProjectCreate{name:String},ProjectImport{project_id:String,path:PathBuf},ProjectConfirm{project_id:String,version:u32,sha256:String},ProjectPlanSet{project_id:String,paths:Vec<String>},ProjectSplit{project_id:String},TaskReview{project_id:String,task_id:String,approve:bool,reason:String},TaskRedo{project_id:String,task_id:String},ProjectStart{project_id:String},ProjectTest{project_id:String},ProjectRepair{project_id:String,reason:String},ProjectAccept{project_id:String},ProjectRefresh{project_id:String},ProjectDelete{project_id:String,force:bool},ProjectConfigure{config_path:PathBuf},
  // Manager-local only: skill input is an upload-only HTTP surface and these
  // never cross the daemon bridge (see `api::contract::encode_command`).
  SkillsList,SkillDetail{id:String},SkillImport{path:PathBuf},SkillDelete{id:String},ProjectSkills{project_id:String},ProjectSkillsBind{project_id:String,skills:Vec<(String,bool)>},
@@ -963,7 +963,39 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
       else if retrying{"仅可重试有退出证明且已释放名额的当前步骤；UNKNOWN 不自动重跑"}
       else {"核对 Worker 会话和文档版本；结果未知时先查询或明确放弃，不会自动重跑"}))
     }else if super::projects::is_project_command(&request.command){
-     let action=(||->Result<Value>{if projects.is_none(){projects=Some(super::projects::Projects::open(&options.state_dir)?);}projects.as_mut().context("project state unavailable")?.command(request.command)})();
+     let action=(||->Result<Value>{
+      if projects.is_none(){projects=Some(super::projects::Projects::open(&options.state_dir)?);}
+      if let UiCommand::ProjectDelete{project_id,force}=&request.command {
+       // 删除前暂停：把该项目仍未结束或仍占名额的 project-work run 取消/放弃并释放名额。
+       // 非强制模式下暂停失败就中止删除；强制模式忽略暂停失败，仍清空项目与产物。
+       let now=clock();
+       let unresolved:Vec<(String,bool,bool)>=snapshot.runs.iter().filter(|view| view.run.template=="project-work-v1"
+        && view.run.detail["project_work"]["project_id"]==project_id.as_str()
+        && (!super::store::is_terminal_status(&view.run.status)||view.can_abandon))
+        .map(|view|(view.run.id.clone(),view.can_abandon,super::store::is_terminal_status(&view.run.status))).collect();
+       for (run_id,can_abandon,terminal) in unresolved {
+        let paused=if let Some(manager)=gateway.as_mut(){
+         if terminal { manager.abandon(&run_id,"删除项目前暂停任务",false,None,now) }
+         else { manager.user_cancel(&run_id,"删除项目前暂停任务",now) }
+        }else if can_abandon {
+         abandon_history(&options.state_dir,&snapshot,&run_id,"删除项目前暂停任务",true,None,now)
+        }else{
+         Err(anyhow::anyhow!("任务 {run_id} 无法自动暂停"))
+        };
+        match paused {
+         Ok(run)=>{ if let Some(p)=projects.as_mut(){ let _=reconcile_direct(p,&run,true); } }
+         Err(e)=>{
+          if *force { continue; }
+          anyhow::bail!("暂停任务失败（{e:#}）；请先手动取消/放弃，或选择强制清空删除");
+         }
+        }
+       }
+       if !*force {
+        if let Some(p)=projects.as_mut(){ p.pause_unresolved_actions(project_id)?; }
+       }
+      }
+      projects.as_mut().context("project state unavailable")?.command(request.command)
+     })();
      action.map_err(|e|error("project_action_rejected",&e.to_string(),"核对上传版本/审核门槛与项目阻塞原因；未执行的阶段不会标为成功"))
     }else if matches!(&request.command,UiCommand::Decide{run_id,..} if options.mode==Mode::Real||projects.as_ref().is_some_and(|p|p.has_run_link(run_id).unwrap_or(true))){
      // Resolve the project route before LocalRuntime. Real mode never falls
@@ -1381,7 +1413,7 @@ fn submit_confirmed_project_work(
     ensure!(!manager.slot_held(&run)?,"旧任务名额尚未释放；先查询或放弃");
     // §6.6: abandoning is only a local decision; the Worker child may still
     // hold the runner lock. Wait gateway timeout + 30s from the old run's
-    // assigned_at (gateway timeout + 30s; 690s with the P3-L 660s window)
+    // assigned_at (gateway timeout + 30s; 750s with the P3-L 660s window)
     // before dispatching a new run.
     let wait=manager.config().timeout_secs.saturating_add(30);
     if let Some(assigned)=run.detail["assigned_at"].as_u64() {

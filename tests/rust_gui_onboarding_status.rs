@@ -767,6 +767,10 @@ fn onboarding_success_receipt_redacts_gateway_path_from_ordinary_render() {
     }));
     let text = rendered(&mut workbench, &context);
     assert!(!text.contains(gateway_path), "ordinary receipt exposed raw gateway path: {text}");
+    // Receipts are folded by default (方案 B); expanding still keeps the safe copy.
+    click_label(&mut workbench, &context, "操作回执");
+    let text = rendered(&mut workbench, &context);
+    assert!(!text.contains(gateway_path), "expanded receipt exposed raw gateway path: {text}");
     assert!(text.contains("Worker 准备完成"), "ordinary receipt should retain safe outcome copy: {text}");
 }
 
