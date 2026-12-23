@@ -28,4 +28,5 @@ pub mod ssh_manager;
 pub mod provision;
 pub mod provision_ledger;
 pub mod session_credentials;
+pub mod remote_sessions;
 mod provision_activation;

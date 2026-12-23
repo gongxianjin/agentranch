@@ -6,6 +6,7 @@ pub mod launch;
 pub mod pending;
 pub mod projects;
 pub mod project_activity;
+pub mod sessions;
 pub mod skills;
 pub mod worker_settings;
 pub mod settings_wizard;
@@ -192,6 +193,9 @@ pub struct Workbench {
     close_requested: bool,
     close_reason: Option<exit_status::CloseReason>,
     projects: projects::Projects,
+    /// Remote interactive AI coding sessions run on configured SSH workers.
+    remote_sessions: agentranch::core::remote_sessions::RemoteSessions,
+    sessions_ui: sessions::SessionsUi,
     /// "技能" area: import/list/preview/bind. Display state only; the store is
     /// the core's.
     skills: skills::SkillsPanel,
@@ -326,7 +330,9 @@ impl Workbench {
         #[cfg(test)]
         let settings_store = worker_settings::SettingsStore::with_vault(std::path::Path::new(&state_dir), Box::new(settings_vault::TestVault));
         let connection_settings_store = connection_settings::ConnectionSettingsStore::new(std::path::Path::new(&state_dir));
-        let mut app = Self { service, wait_for_stop_on_close, pending: Default::default(), receipts: VecDeque::new(), selected: None, template, onboarding_model_base_url: String::new(), onboarding_model_token: String::new(), onboarding_model: String::new(), configured_workers: Vec::new(), connection_settings_store, gateway_worker: String::new(), onboarding_form_open: false, settings_step: settings_wizard::Wizard::new(), onboarding_input_error: None, onboarding_failure: None, onboarding_reprepare_requested: false, settings_store, settings_notice: None, token_origin: String::new(), state_dir, notice: None, confirm_close: false, closing: false, close_requested: false, close_reason: None, projects: Default::default(), skills: Default::default(), diagnostics: false, project_diagnostics: false, abandon_reason: String::new(), abandon_force: false, abandon_for: None, #[cfg(test)] snapshot_override: None };
+        let remote_sessions = agentranch::core::remote_sessions::RemoteSessions::bundled()
+            .unwrap_or_else(|_| agentranch::core::remote_sessions::RemoteSessions::with_paths(std::path::PathBuf::new(), std::path::PathBuf::new()));
+        let mut app = Self { service, wait_for_stop_on_close, pending: Default::default(), receipts: VecDeque::new(), selected: None, template, onboarding_model_base_url: String::new(), onboarding_model_token: String::new(), onboarding_model: String::new(), configured_workers: Vec::new(), connection_settings_store, gateway_worker: String::new(), onboarding_form_open: false, settings_step: settings_wizard::Wizard::new(), onboarding_input_error: None, onboarding_failure: None, onboarding_reprepare_requested: false, settings_store, settings_notice: None, token_origin: String::new(), state_dir, notice: None, confirm_close: false, closing: false, close_requested: false, close_reason: None, projects: Default::default(), remote_sessions, sessions_ui: Default::default(), skills: Default::default(), diagnostics: false, project_diagnostics: false, abandon_reason: String::new(), abandon_force: false, abandon_for: None, #[cfg(test)] snapshot_override: None };
         app.restore_connection_settings();
         // 方案 A：产品启动落在“工作台”首页；直接构造 `Projects` 的测试不受影响。
         app.projects.open_home();
@@ -743,16 +749,22 @@ impl Workbench {
             }
             self.projects.set_skills_open(self.skills.open);
             let receipts: Vec<_> = self.receipts.iter().map(|r| (format!("#{} {} · {}", r.id, r.action, if r.failed { "失败" } else { "核心已返回" }), if self.diagnostics { r.diagnostic_detail.clone() } else { r.detail.clone() })).collect();
-            if self.skills.open {
-                self.skills.set_projects(&snapshot.projects);
-                let mut skill_commands = Vec::new();
-                egui::Panel::top("skills-panel").resizable(true).default_size(320.).show(ui, |ui| {
-                    skill_commands = self.skills.show(ui);
-                });
-                for (key, command) in skill_commands { self.send(key, command); }
+            if self.projects.take_sessions_toggle() { self.sessions_ui.open(); }
+            if self.sessions_ui.open {
+                let back = self.sessions_ui.show(ui, &self.remote_sessions, &snapshot, &self.configured_workers, &self.state_dir);
+                if back { self.sessions_ui.close(); }
+            } else {
+                if self.skills.open {
+                    self.skills.set_projects(&snapshot.projects);
+                    let mut skill_commands = Vec::new();
+                    egui::Panel::top("skills-panel").resizable(true).default_size(320.).show(ui, |ui| {
+                        skill_commands = self.skills.show(ui);
+                    });
+                    for (key, command) in skill_commands { self.send(key, command); }
+                }
+                for (key, command) in self.projects.show(ui, &snapshot, &self.pending, &receipts, self.diagnostics) { self.send(key, command); }
+                self.apply_project_cancel_request();
             }
-            for (key, command) in self.projects.show(ui, &snapshot, &self.pending, &receipts, self.diagnostics) { self.send(key, command); }
-            self.apply_project_cancel_request();
         } else if self.project_diagnostics {
             egui::Panel::top("advanced-kind").show(ui, |ui| {
                 ui.horizontal(|ui| {

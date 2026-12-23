@@ -366,6 +366,8 @@ pub struct Projects {
     skills_open: bool,
     /// 左栏点击“技能”时置位，由 Workbench 取走并切换面板。
     skills_toggle: bool,
+    /// 左栏点击“会话”时置位，由 Workbench 取走并切到远程会话页。
+    sessions_toggle: bool,
     name: String,
     path: String,
     config_path: String,
@@ -383,7 +385,7 @@ pub struct Projects {
 }
 impl Default for Projects {
     fn default() -> Self {
-        Self { selected: None, home: false, skills_open: false, skills_toggle: false, name: "新项目".into(), path: String::new(), config_path: String::new(), review_reasons: BTreeMap::new(), repair_reason: String::new(), plan_edits: BTreeMap::new(), receipts_view: Vec::new(), output: None, reveal_output: false, confirm_delete: None, #[cfg(windows)] picker: None }
+        Self { selected: None, home: false, skills_open: false, skills_toggle: false, sessions_toggle: false, name: "新项目".into(), path: String::new(), config_path: String::new(), review_reasons: BTreeMap::new(), repair_reason: String::new(), plan_edits: BTreeMap::new(), receipts_view: Vec::new(), output: None, reveal_output: false, confirm_delete: None, #[cfg(windows)] picker: None }
     }
 }
 
@@ -406,6 +408,10 @@ impl Projects {
     /// 左栏“技能”点击：由 Workbench 取走后切换面板。
     pub fn take_skills_toggle(&mut self) -> bool {
         std::mem::take(&mut self.skills_toggle)
+    }
+    /// 左栏“会话”点击：由 Workbench 取走后切到远程会话页。
+    pub fn take_sessions_toggle(&mut self) -> bool {
+        std::mem::take(&mut self.sessions_toggle)
     }
     /// 离开首页，回到项目详情（有选中项目时）。创建项目与“继续”落点共用。
     pub fn show_detail(&mut self) {
@@ -598,6 +604,9 @@ impl Projects {
                 let skills_label = if self.skills_open { "收起技能" } else { "技能" };
                 if ui.selectable_label(self.skills_open, skills_label).clicked() {
                     self.skills_toggle = true;
+                }
+                if ui.selectable_label(false, "会话").clicked() {
+                    self.sessions_toggle = true;
                 }
             });
             components::hairline(ui);
