@@ -58,6 +58,7 @@ impl SessionsUi {
     ) -> bool {
         let mut back = false;
         let active: Vec<&ConfiguredWorker> = workers.iter().filter(|worker| !worker.host.trim().is_empty()).collect();
+        sessions.pump();
         let views = sessions.views();
         if self.selected.as_ref().is_none_or(|id| !views.iter().any(|view| &view.id == id)) {
             self.selected = views.first().map(|view| view.id.clone());
@@ -99,6 +100,18 @@ impl SessionsUi {
             ui.add(egui::TextEdit::singleline(&mut self.directory).hint_text("/home/user/project"));
             ui.label("远端命令");
             ui.add(egui::TextEdit::singleline(&mut self.command).hint_text("claude"));
+            if let Some(worker) = active.get(self.worker_index) {
+                let host = worker.host.trim();
+                let capacity = sessions.capacity(host);
+                let running = views.iter().filter(|view| view.host == host && matches!(view.status.as_str(), "running" | "starting")).count();
+                ui.horizontal(|ui| {
+                    ui.label("并发上限");
+                    if ui.small_button("−").clicked() && capacity > 1 { sessions.set_capacity(host, capacity - 1); }
+                    ui.label(format!("{capacity}"));
+                    if ui.small_button("＋").clicked() && capacity < 64 { sessions.set_capacity(host, capacity + 1); }
+                    ui.small(format!("已用 {running}，超出自动排队"));
+                });
+            }
             if let Some(error) = &self.error {
                 ui.label(RichText::new(error).color(theme::WARN));
             }
@@ -167,7 +180,7 @@ impl SessionsUi {
                 if ui.add_enabled(running, egui::Button::new("中断 ^C")).clicked() {
                     let _ = sessions.interrupt(&view.id);
                 }
-                if ui.add_enabled(running, egui::Button::new("停止会话")).clicked() {
+                if ui.add_enabled(running || view.status == "queued", egui::Button::new("停止会话")).clicked() {
                     let _ = sessions.stop(&view.id);
                 }
             });
@@ -226,6 +239,7 @@ fn status_label(status: &str) -> &'static str {
         "failed" => "失败",
         "stopped" => "已停止",
         "starting" => "启动中",
+        "queued" => "排队中",
         _ => "未知",
     }
 }

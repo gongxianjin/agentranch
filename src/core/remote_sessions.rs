@@ -131,13 +131,17 @@ struct Entry {
     spec: SessionSpec,
     id: String,
     log: Arc<Mutex<SessionLog>>,
-    runtime: Arc<SessionRuntime>,
+    runtime: Option<Arc<SessionRuntime>>,
 }
+
+/// Default concurrent sessions per worker host; overridable from the UI.
+pub const DEFAULT_WORKER_CAPACITY: usize = 3;
 
 pub struct RemoteSessions {
     interpreter: PathBuf,
     helper: PathBuf,
     entries: Mutex<Vec<Entry>>,
+    capacities: Mutex<std::collections::HashMap<String, usize>>,
 }
 
 impl RemoteSessions {
@@ -145,18 +149,93 @@ impl RemoteSessions {
     pub fn bundled() -> Result<Self> {
         let executable = std::env::current_exe().context("current executable path unavailable")?;
         let parent = executable.parent().context("current executable directory unavailable")?;
-        Ok(Self { interpreter: parent.join(PARAMIKO_RUNTIME), helper: parent.join(PARAMIKO_SESSION_HELPER), entries: Mutex::new(Vec::new()) })
+        Ok(Self { interpreter: parent.join(PARAMIKO_RUNTIME), helper: parent.join(PARAMIKO_SESSION_HELPER), entries: Mutex::new(Vec::new()), capacities: Mutex::new(std::collections::HashMap::new()) })
     }
     /// Explicit interpreter/helper paths (tests and packages).
     pub fn with_paths(interpreter: PathBuf, helper: PathBuf) -> Self {
-        Self { interpreter, helper, entries: Mutex::new(Vec::new()) }
+        Self { interpreter, helper, entries: Mutex::new(Vec::new()), capacities: Mutex::new(std::collections::HashMap::new()) }
+    }
+
+    pub fn capacity(&self, host: &str) -> usize {
+        self.capacities.lock().ok().and_then(|map| map.get(host).copied()).unwrap_or(DEFAULT_WORKER_CAPACITY)
+    }
+
+    pub fn set_capacity(&self, host: &str, limit: usize) {
+        if let Ok(mut map) = self.capacities.lock() { map.insert(host.to_owned(), limit.max(1)); }
+    }
+
+    fn active_count(&self, entries: &[Entry], host: &str) -> usize {
+        entries.iter().filter(|entry| entry.spec.host == host && entry.log.lock().map(|state| state.status == "running" || state.status == "starting").unwrap_or(false)).count()
     }
 
     pub fn start(&self, spec: SessionSpec) -> Result<String> {
         spec.validate()?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let queued = {
+            let entries = self.entries.lock().map_err(|_| anyhow::anyhow!("session registry unavailable"))?;
+            self.active_count(&entries, &spec.host) >= self.capacity(&spec.host)
+        };
+        if queued {
+            let log = Arc::new(Mutex::new(SessionLog { status: "queued".into(), ..Default::default() }));
+            self.entries.lock().map_err(|_| anyhow::anyhow!("session registry unavailable"))?.push(Entry { spec, id: id.clone(), log, runtime: None });
+            return Ok(id);
+        }
+        let log = Arc::new(Mutex::new(SessionLog { status: "starting".into(), ..Default::default() }));
+        self.entries.lock().map_err(|_| anyhow::anyhow!("session registry unavailable"))?.push(Entry { spec: spec.clone(), id: id.clone(), log: Arc::clone(&log), runtime: None });
+        match self.spawn_entry(&id, &spec, Arc::clone(&log)) {
+            Ok(runtime) => {
+                if let Ok(mut state) = log.lock() { state.status = "running".into(); }
+                if let Ok(mut entries) = self.entries.lock() {
+                    if let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) { entry.runtime = Some(runtime); }
+                }
+                Ok(id)
+            }
+            Err(error) => {
+                if let Ok(mut entries) = self.entries.lock() { entries.retain(|entry| entry.id != id); }
+                Err(error)
+            }
+        }
+    }
+
+    /// Promote queued sessions whose worker has free capacity.
+    pub fn pump(&self) {
+        loop {
+            let next = {
+                let Ok(entries) = self.entries.lock() else { return; };
+                let mut chosen = None;
+                for (index, entry) in entries.iter().enumerate() {
+                    let is_queued = entry.log.lock().map(|state| state.status == "queued").unwrap_or(false);
+                    if !is_queued || entry.runtime.is_some() { continue; }
+                    if self.active_count(&entries, &entry.spec.host) >= self.capacity(&entry.spec.host) { continue; }
+                    if let Ok(mut state) = entry.log.lock() { state.status = "starting".into(); }
+                    chosen = Some((index, entry.id.clone(), entry.spec.clone(), Arc::clone(&entry.log)));
+                    break;
+                }
+                chosen
+            };
+            let Some((index, id, spec, log)) = next else { return; };
+            match self.spawn_entry(&id, &spec, Arc::clone(&log)) {
+                Ok(runtime) => {
+                    if let Ok(mut state) = log.lock() { state.status = "running".into(); }
+                    if let Ok(mut entries) = self.entries.lock() {
+                        if let Some(entry) = entries.get_mut(index) { entry.runtime = Some(runtime); }
+                    }
+                }
+                Err(error) => {
+                    if let Ok(mut state) = log.lock() {
+                        state.status = "failed".into();
+                        state.append_detail(format!("{error:#}").as_bytes());
+                    }
+                }
+            }
+        }
+    }
+
+    fn spawn_entry(&self, id: &str, spec: &SessionSpec, log: Arc<Mutex<SessionLog>>) -> Result<Arc<SessionRuntime>> {
+        spec.validate()?;
         ensure!(self.interpreter.is_file(), "bundled Python runtime is missing: {}", self.interpreter.display());
         ensure!(self.helper.is_file(), "Paramiko session helper is missing: {}", self.helper.display());
-        let frame = build_frame(&spec)?;
+        let frame = build_frame(spec)?;
         let mut command = Command::new(&self.interpreter);
         command.args(["-I", "-B", self.helper.to_string_lossy().as_ref()]);
         command.env_clear();
@@ -179,8 +258,6 @@ impl RemoteSessions {
         let mut frame = frame;
         frame.fill(0);
 
-        let id = uuid::Uuid::new_v4().to_string();
-        let log = Arc::new(Mutex::new(SessionLog { status: "running".into(), ..Default::default() }));
         let runtime = Arc::new(SessionRuntime { child: Mutex::new(Some(child)), stdin: Mutex::new(Some(stdin)), stop: AtomicBool::new(false) });
 
         let out_log = Arc::clone(&log);
@@ -255,13 +332,7 @@ impl RemoteSessions {
             }
         })?;
 
-        self.entries.lock().map_err(|_| anyhow::anyhow!("session registry unavailable"))?.push(Entry {
-            spec: spec.clone(),
-            id: id.clone(),
-            log,
-            runtime,
-        });
-        Ok(id)
+        Ok(runtime)
     }
 
     pub fn send_input(&self, id: &str, bytes: &[u8]) -> Result<()> {
@@ -271,7 +342,8 @@ impl RemoteSessions {
         if !entry.log.lock().map(|state| state.status == "running").unwrap_or(false) {
             anyhow::bail!("session is not running");
         }
-        let mut stdin = entry.runtime.stdin.lock().map_err(|_| anyhow::anyhow!("session stdin unavailable"))?;
+        let runtime = entry.runtime.as_ref().context("session runtime is unavailable")?;
+        let mut stdin = runtime.stdin.lock().map_err(|_| anyhow::anyhow!("session stdin unavailable"))?;
         let stdin = stdin.as_mut().context("session stdin is closed")?;
         stdin.write_all(bytes)?;
         stdin.flush()?;
@@ -284,7 +356,12 @@ impl RemoteSessions {
     pub fn stop(&self, id: &str) -> Result<()> {
         let entries = self.entries.lock().map_err(|_| anyhow::anyhow!("session registry unavailable"))?;
         let entry = entries.iter().find(|entry| entry.id == id).context("unknown session")?;
-        entry.runtime.stop.store(true, Ordering::Release);
+        match &entry.runtime {
+            Some(runtime) => runtime.stop.store(true, Ordering::Release),
+            None => {
+                if let Ok(mut state) = entry.log.lock() { state.status = "stopped".into(); }
+            }
+        }
         Ok(())
     }
 
@@ -311,7 +388,9 @@ impl RemoteSessions {
 impl Drop for RemoteSessions {
     fn drop(&mut self) {
         if let Ok(entries) = self.entries.lock() {
-            for entry in entries.iter() { entry.runtime.stop.store(true, Ordering::Release); }
+            for entry in entries.iter() {
+                if let Some(runtime) = &entry.runtime { runtime.stop.store(true, Ordering::Release); }
+            }
         }
     }
 }
@@ -376,6 +455,24 @@ mod tests {
         assert!(bad.validate().is_err());
         let mut bad = spec(); bad.username = "dev;rm".into();
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn worker_capacity_defaults_and_clamps() {
+        let sessions = RemoteSessions::with_paths(PathBuf::new(), PathBuf::new());
+        assert_eq!(sessions.capacity("10.0.0.5"), DEFAULT_WORKER_CAPACITY);
+        sessions.set_capacity("10.0.0.5", 0);
+        assert_eq!(sessions.capacity("10.0.0.5"), 1);
+        sessions.set_capacity("10.0.0.5", 5);
+        assert_eq!(sessions.capacity("10.0.0.5"), 5);
+        assert_eq!(sessions.capacity("10.0.0.6"), DEFAULT_WORKER_CAPACITY);
+    }
+
+    #[test]
+    fn missing_helper_fails_without_leaving_a_registry_entry() {
+        let sessions = RemoteSessions::with_paths(PathBuf::from("missing-python"), PathBuf::from("missing-helper"));
+        assert!(sessions.start(spec()).is_err());
+        assert!(sessions.views().is_empty());
     }
 
     #[test]
