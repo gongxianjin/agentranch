@@ -569,8 +569,9 @@ def main():
             shutil.copyfile(safe_relative(root, 'tools/paramiko_gateway.py'), helper_destination)
             provision_helper_destination = output / 'tools' / 'paramiko_provision.py'
             shutil.copyfile(safe_relative(root, 'tools/paramiko_provision.py'), provision_helper_destination)
-            session_helper_destination = output / 'tools' / 'paramiko_session.py'
-            shutil.copyfile(safe_relative(root, 'tools/paramiko_session.py'), session_helper_destination)
+            if 'tools/paramiko_session.py' in files:
+                session_helper_destination = output / 'tools' / 'paramiko_session.py'
+                shutil.copyfile(safe_relative(root, 'tools/paramiko_session.py'), session_helper_destination)
         if python_runtime is not None:
             require(digest(provision_helper_destination) == python_runtime['provision_helper']['sha256'], 'Packaged Python provisioning helper identity drift')
             for relative, spec in python_runtime['files'].items():
