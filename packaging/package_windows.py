@@ -326,6 +326,13 @@ def load_python_runtime(runtime_dir, inventory_path):
     require(isinstance(provision_helper.get('bytes'), int) and provision_helper['bytes'] >= 0, 'Python provisioning helper byte count is invalid')
     require(isinstance(provision_helper.get('version'), str) and provision_helper['version'], 'Python provisioning helper version is required')
     require(isinstance(provision_helper.get('license'), str) and provision_helper['license'], 'Python provisioning helper license is required')
+    session_helper = inventory.get('session_helper')
+    if session_helper is not None:
+        require(isinstance(session_helper, dict) and session_helper.get('relative') == 'tools/paramiko_session.py', 'Python session helper contract is invalid')
+        require(isinstance(session_helper.get('sha256'), str) and re.fullmatch(r'[0-9a-f]{64}', session_helper['sha256']), 'Python session helper hash is invalid')
+        require(isinstance(session_helper.get('bytes'), int) and session_helper['bytes'] >= 0, 'Python session helper byte count is invalid')
+        require(isinstance(session_helper.get('version'), str) and session_helper['version'], 'Python session helper version is required')
+        require(isinstance(session_helper.get('license'), str) and session_helper['license'], 'Python session helper license is required')
     return {
         'schema': RUNTIME_SCHEMA,
         'platform': inventory['platform'],
@@ -335,6 +342,7 @@ def load_python_runtime(runtime_dir, inventory_path):
         'files': {relative: dict(spec) for relative, spec in sorted(files.items())},
         'helper': dict(helper),
         'provision_helper': dict(provision_helper),
+        **({'session_helper': dict(session_helper)} if session_helper is not None else {}),
     }
 
 
@@ -416,6 +424,10 @@ def main():
         provision_helper_path = safe_relative(root, 'tools/paramiko_provision.py')
         provision_helper_spec = python_runtime['provision_helper']
         require(digest(provision_helper_path) == provision_helper_spec['sha256'] and provision_helper_path.stat().st_size == provision_helper_spec['bytes'], 'Python provisioning helper identity mismatch')
+        session_helper_spec = python_runtime.get('session_helper')
+        if session_helper_spec is not None:
+            session_helper_path = safe_relative(root, 'tools/paramiko_session.py')
+            require(digest(session_helper_path) == session_helper_spec['sha256'] and session_helper_path.stat().st_size == session_helper_spec['bytes'], 'Python session helper identity mismatch')
     canonical = json.dumps(files, sort_keys=True, separators=(',', ':')).encode('utf-8')
     source_digest = hashlib.sha256(canonical).hexdigest()
     context = cargo_context(root)
@@ -557,6 +569,8 @@ def main():
             shutil.copyfile(safe_relative(root, 'tools/paramiko_gateway.py'), helper_destination)
             provision_helper_destination = output / 'tools' / 'paramiko_provision.py'
             shutil.copyfile(safe_relative(root, 'tools/paramiko_provision.py'), provision_helper_destination)
+            session_helper_destination = output / 'tools' / 'paramiko_session.py'
+            shutil.copyfile(safe_relative(root, 'tools/paramiko_session.py'), session_helper_destination)
         if python_runtime is not None:
             require(digest(provision_helper_destination) == python_runtime['provision_helper']['sha256'], 'Packaged Python provisioning helper identity drift')
             for relative, spec in python_runtime['files'].items():
