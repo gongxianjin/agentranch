@@ -229,8 +229,16 @@ fn transition_case(now_offset: u64, session_status: &str, exit_code: Option<i32>
         assert_eq!(rows[0].remote_session_id.as_deref(), Some("ao-attach-1"));
     }
     let audits = audit_bodies(&readback(&path));
+    // 审计 action 跟随映射后的 Run 状态：disconnected→unknown 时记录
+    // `remote_session.unknown`（Task 5 引入，reconnect/simple_task 测试均钉住），
+    // 其余状态仍记录 helper 上报的 session_status。
+    let expected_action = if matches!(session_status, "disconnected" | "unknown") {
+        "remote_session.unknown".to_owned()
+    } else {
+        format!("remote_session.{session_status}")
+    };
     assert!(
-        audits.iter().any(|a| a.contains(&format!("remote_session.{session_status}"))),
+        audits.iter().any(|a| a.contains(&expected_action)),
         "transition audited: {audits:?}"
     );
 }
