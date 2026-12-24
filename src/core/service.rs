@@ -171,6 +171,7 @@ impl fmt::Debug for ServiceOptions {
    .field("worker_exe",&self.worker_exe)
    .field("gateway_key",&self.gateway_key.as_ref().map(|_| "[REDACTED]"))
    .field("gateway_model_token",&self.gateway_model_token.as_ref().map(|_| "[REDACTED]"))
+   .field("remote_sessions",&self.remote_sessions.as_ref().map(|_| "[PRESENT]"))
    .finish()
  }
 }
