@@ -46,6 +46,7 @@ fn snapshot() -> AppSnapshot {
         projects: vec![],
         gateway: None,
         provision_ledger: None,
+        remote_sessions: Vec::new(),
     }
 }
 

@@ -127,7 +127,7 @@ pub fn reconcile_views(
             continue;
         }
         if view.status == "exited" && view.mode == "simple_task" {
-            apply_simple_task_gate(&row, &view, store, now)?;
+            apply_simple_task_gate(&row, &view, query, store, now)?;
             continue;
         }
         if row.status != view.status {
@@ -179,7 +179,20 @@ fn exit_marker_code(text: &str) -> Option<i32> {
 /// written, an already-parked `unknown` row is not re-transitioned, and the
 /// diff stream is recorded exactly once — an oversized diff is appended in
 /// 64KiB chunks while the digest still hashes the full extracted text.
-fn apply_simple_task_gate(row: &RemoteSessionRow, view: &SessionView, store: &mut Store, now: u64) -> Result<()> {
+///
+/// Before parking `unknown` the gate probes the worker-side pane tail once
+/// (one `query` per run, never per tick): tmux can discard the pane's final
+/// PTY bytes as the process exits — real-Worker test 2026-12-24 lost the
+/// diff tail and exit marker in 1 of 10 concurrent runs — while the pane
+/// content itself (`remain-on-exit`) still holds the complete evidence. Only
+/// complete tail evidence resolves the run; anything less parks `unknown`.
+fn apply_simple_task_gate(
+    row: &RemoteSessionRow,
+    view: &SessionView,
+    query: &dyn Fn(&str) -> Result<QueryReport>,
+    store: &mut Store,
+    now: u64,
+) -> Result<()> {
     if crate::core::store::is_terminal_status(&store.run(&row.run_id)?.status) { return Ok(()); }
     let text = store.read_remote_output(&row.run_id, row.attempt)?;
     let marker = exit_marker_code(&text);
@@ -213,9 +226,52 @@ fn apply_simple_task_gate(row: &RemoteSessionRow, view: &SessionView, store: &mu
     if marker == Some(0) && digest_recorded {
         store.remote_session_transition(&row.run_id, "exited", row.remote_session_id.as_deref(), Some(0), now)?;
     } else if row.status != "unknown" {
-        store.remote_session_transition(&row.run_id, "unknown", row.remote_session_id.as_deref(), None, now)?;
+        // The run is about to park: the pane tail gets one probe (only here,
+        // on the would-park tick — an already-unknown row never re-probes).
+        let resolved = probe_pane_evidence(&view.id, query, row, store, now)?;
+        if resolved.is_none() {
+            store.remote_session_transition(&row.run_id, "unknown", row.remote_session_id.as_deref(), None, now)?;
+        }
     }
     Ok(())
+}
+
+/// Resolve an exited simple task from pane-tail text (the worker-side pane
+/// content under `remain-on-exit` holds the task's final bytes). A proven
+/// non-zero marker maps to `failed`, a proven zero marker plus a complete
+/// diff region records the digest and maps to `done`; anything else returns
+/// `None` and the caller parks `unknown` (spec §5.4: never done without
+/// proof). Shared by the gate's one-shot probe and the reconnect driver's
+/// query-exited resolution.
+fn resolve_tail_evidence(row: &RemoteSessionRow, tail: &str, store: &mut Store, now: u64) -> Result<Option<i32>> {
+    let Some(code) = exit_marker_code(tail) else { return Ok(None) };
+    if code != 0 {
+        store.remote_session_transition(&row.run_id, "exited", row.remote_session_id.as_deref(), Some(code), now)?;
+        return Ok(Some(code));
+    }
+    let Some((diff, _git_code)) = extract_diff(tail) else { return Ok(None) };
+    let digest = hex::encode(sha2::Sha256::digest(diff.as_bytes()));
+    for chunk in diff.as_bytes().chunks(64 * 1024) {
+        store.append_remote_output(&row.run_id, row.attempt, "diff", chunk, now)?;
+    }
+    store.set_remote_diff_digest(&row.run_id, &digest, now)?;
+    store.remote_session_transition(&row.run_id, "exited", row.remote_session_id.as_deref(), Some(0), now)?;
+    Ok(Some(0))
+}
+
+/// One tail probe for an exited simple task whose stream lost its evidence.
+/// A broken link parks too (`Err` → `None`).
+fn probe_pane_evidence(
+    session_id: &str,
+    query: &dyn Fn(&str) -> Result<QueryReport>,
+    row: &RemoteSessionRow,
+    store: &mut Store,
+    now: u64,
+) -> Result<Option<i32>> {
+    match query(session_id) {
+        Ok(report) => resolve_tail_evidence(row, &report.tail, store, now),
+        Err(_) => Ok(None),
+    }
 }
 
 /// One reconnect decision for a disconnected session. Writes
@@ -231,6 +287,11 @@ fn drive_reconnect(
     store: &mut Store,
     now: u64,
 ) -> Result<()> {
+    // A resolved run is finished: the runtime view of a restored entry stays
+    // `disconnected` forever (its helper died with the crash and nothing
+    // re-attaches), so without this guard every tick would flip the row back
+    // to disconnected and re-probe the worker — SSH chatter per repaint.
+    if crate::core::store::is_terminal_status(&store.run(&row.run_id)?.status) { return Ok(()); }
     if row.status != "disconnected" && row.status != "unknown" {
         store.remote_session_transition(&row.run_id, "disconnected", row.remote_session_id.as_deref(), view.exit_code, now)?;
     }
@@ -249,7 +310,25 @@ fn drive_reconnect(
             }
         }
         Ok(report) if report.state == "exited" => {
-            store.remote_session_transition(&row.run_id, "exited", row.remote_session_id.as_deref(), report.exit_code, now)?;
+            // The pane is dead (stable content). For a simple task the bare
+            // transition would map exited(0) straight to done — without the
+            // diff evidence §5.4 demands. The pane tail is the recovered
+            // evidence: resolve through the same ruling as the gate. The
+            // report's own exit_code is the wrap's `sleep` status, not the
+            // task's — the tail marker is authoritative. Without proof the
+            // run parks once (the pane content cannot change) and the row is
+            // latched to stop the probing.
+            if row.mode == "simple_task" {
+                match resolve_tail_evidence(row, &report.tail, store, now)? {
+                    Some(_) => {}
+                    None => {
+                        store.set_remote_non_reattachable(&row.run_id, now)?;
+                        store.remote_session_transition(&row.run_id, "unknown", row.remote_session_id.as_deref(), None, now)?;
+                    }
+                }
+            } else {
+                store.remote_session_transition(&row.run_id, "exited", row.remote_session_id.as_deref(), report.exit_code, now)?;
+            }
         }
         Ok(report) if report.state == "not_found" => {
             store.remote_session_transition(&row.run_id, "unknown", row.remote_session_id.as_deref(), None, now)?;

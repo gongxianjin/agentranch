@@ -82,7 +82,12 @@ def build_tmux_wrap(session_id: str, command: str) -> str:
     every post-exit query would report not_found. The `\\;` reaches tmux as a
     command separator, so the option is set server-side right after creation.
     """
-    inner = f'sh -c {shell_quote(command)} ; printf "\\n__AO_EXIT__%s__" "$?"'
+    # Drain beat: a pane that dies the instant the marker is printed can race
+    # tmux's PTY drain — real-Worker test (2026-12-24) lost the diff tail and
+    # marker in 1 of 10 concurrent runs, leaving the manager's done gate
+    # without evidence. Keep the pane alive briefly so the tail reaches the
+    # attached client and the pane content before pane death.
+    inner = f'sh -c {shell_quote(command)} ; printf "\\n__AO_EXIT__%s__" "$?" ; sleep 0.3'
     return (
         f"tmux new-session -d -s {session_id} {shell_quote(inner)}"
         " \\; set-option -w remain-on-exit on"
@@ -138,6 +143,66 @@ def _tmux_available(client) -> bool:
     return _exec_code(client, "command -v tmux") == 0
 
 
+def probe_pane_status(client, session_id: str) -> int | None:
+    """Return the pane's exit status once its command is dead, None otherwise.
+
+    `remain-on-exit` keeps a dead pane's attach client alive forever, so the
+    relay channel never reports an exit status on its own. tmux itself is the
+    ground truth: `pane_dead` flags the command's death and `pane_dead_status`
+    carries its real exit status — immune to a marker-looking diff body.
+    """
+    try:
+        report = _exec_output(
+            client, f"tmux list-panes -t {session_id} -F '#{{pane_dead}} #{{pane_dead_status}}'"
+        )
+        fields = report.strip().split(" ")
+        if fields and fields[0] == "1":
+            if len(fields) > 1 and fields[1]:
+                try:
+                    return int(fields[1])
+                except ValueError:
+                    pass
+            tail = _exec_output(client, f"tmux capture-pane -p -t {session_id} -S -200")
+            marker = parse_exit_marker(tail)
+            return marker if marker is not None else 1
+    except Exception:
+        pass
+    return None
+
+
+def watch_pane_death(client, session_id: str, interval: float = 0.5, exit_fn=None) -> None:
+    """Poll the pane until its command dies, then end the helper with the
+    pane's exit status. Without this the helper would stream the dead pane's
+    redraws forever and the manager would never observe the completion."""
+    if exit_fn is None:
+        exit_fn = _os_exit
+    while True:
+        try:
+            status = probe_pane_status(client, session_id)
+        except Exception:
+            status = None
+        if status is not None:
+            exit_fn(status)
+            return
+        time.sleep(interval)
+
+
+def _arm_pane_watcher(client, session_id: str | None, exit_fn=None, interval: float = 0.5):
+    """Start the pane-death watcher as a daemon thread for tmux-backed relays;
+    None for relays whose channel ends with the command itself."""
+    if not session_id:
+        return None
+    thread = threading.Thread(
+        target=watch_pane_death,
+        args=(client, session_id),
+        kwargs={"interval": interval, "exit_fn": exit_fn},
+        name=f"pane-watch-{session_id}",
+        daemon=True,
+    )
+    thread.start()
+    return thread
+
+
 def run_query(client, session_id: str) -> str:
     if not _tmux_available(client):
         return build_query_report("unknown", None, "", "no reattach capability")
@@ -166,7 +231,9 @@ def _os_exit(code: int) -> None:
     os._exit(code)
 
 
-def _relay_pty(client, command: str, cols: int, rows: int) -> None:
+def _relay_pty(client, command: str, cols: int, rows: int, watch_session: str | None = None) -> None:
+    if watch_session:
+        _arm_pane_watcher(client, watch_session)
     channel = client.get_transport().open_session()
     channel.get_pty(term="xterm-256color", width=cols, height=rows)
     channel.exec_command(command)
@@ -292,11 +359,11 @@ def main() -> int:
             if _exec_code(client, f"tmux has-session -t {session_id}") != 0:
                 raise ValueError("session not found on worker")
             _write_hello(session_id, "tmux")
-            _relay_pty(client, f"tmux attach-session -t {session_id}", cols, rows)
+            _relay_pty(client, f"tmux attach-session -t {session_id}", cols, rows, session_id)
 
         if _tmux_available(client):
             _write_hello(session_id, "tmux")
-            _relay_pty(client, build_tmux_wrap(session_id, command), cols, rows)
+            _relay_pty(client, build_tmux_wrap(session_id, command), cols, rows, session_id)
         else:
             _write_hello(session_id, "none")
             _relay_pty(client, command, cols, rows)

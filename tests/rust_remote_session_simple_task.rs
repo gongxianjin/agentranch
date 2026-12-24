@@ -290,3 +290,109 @@ fn gate_does_not_reappend_diff_while_parked_unknown() {
     assert_eq!(diff_row_count(&path, &run_id), count_after_first,
         "a parked unknown row must not re-append the diff stream each tick");
 }
+
+// ---------------------------------------------------------------------------
+// 修复轮（真实 Worker 实测 2026-12-24）：tmux 在 pane 进程退出时可能丢弃未读
+// 的 PTY 尾字节（10 并发中 1 例）——流里既没有 __AO_EXIT__ 标记也没有完整
+// diff，门槛只能停 unknown；而 worker 侧 pane 内容（remain-on-exit）仍持有
+// 完整证据。门槛在停 unknown 前用一次 query 探测 pane 尾部，只有完整证据才
+// 能解出终态；每个 run 至多探测一次。
+// ---------------------------------------------------------------------------
+
+fn probe_query(expected_tail: &'static str, counter: std::rc::Rc<Cell<u32>>) -> impl Fn(&str) -> Result<QueryReport, anyhow::Error> {
+    move |_id: &str| {
+        counter.set(counter.get() + 1);
+        Ok(QueryReport { state: "exited".into(), exit_code: Some(0), tail: expected_tail.into() })
+    }
+}
+
+#[test]
+fn gate_resolves_tail_loss_from_pane_tail() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("state/controller.sqlite");
+    let mut store = open(&path);
+    store
+        .admit_remote_run(&Actor::Local("gui".into()), "simple-task-v1", &admission("ao-tail", "simple_task"), 1000)
+        .unwrap();
+    // 流：EXIT 标记与 diff 尾部都丢了（区域被截断，无 END、无 EXIT）。
+    let delivered = Cell::new(false);
+    let bytes = b"work\n\n__AO_DIFF_START__\ndiff --git a/x b/x\n+lo".to_vec();
+    let total = bytes.len() as u64;
+    let tails = move |_id: &str, offset: u64| -> Option<(u64, Vec<u8>)> {
+        if offset == 0 && !delivered.replace(true) { Some((total, bytes.clone())) } else { None }
+    };
+    // pane 尾部：完整证据仍在 worker 侧。
+    let tail = "work\n__AO_EXIT__0__\n\n__AO_DIFF_START__\ndiff --git a/x b/x\n+line\n\n__AO_DIFF_END__0__";
+    let queries = std::rc::Rc::new(Cell::new(0_u32));
+    let views = vec![view("ao-tail", "simple_task", "exited", Some(0))];
+    reconcile_views(&views, &tails, &probe_query(tail, queries), &attach_noop, &mut store, 1000).unwrap();
+
+    let session_row = find_row(&mut store, "ao-tail");
+    assert_eq!(store.run(&session_row.run_id).unwrap().status, "done",
+        "the pane tail's complete evidence resolves the run");
+    assert!(session_row.detail["diff_sha256"].as_str().is_some(), "the digest comes from the pane tail's diff");
+    assert_eq!(diff_row_count(&path, &session_row.run_id), 1, "the tail diff is recorded exactly once");
+    let db = Connection::open(&path).unwrap();
+    let chunk: String = db
+        .prepare("SELECT chunk FROM remote_session_output WHERE run_id=?1 AND stream='diff'")
+        .unwrap()
+        .query_row([&session_row.run_id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(chunk, "diff --git a/x b/x\n+line\n");
+}
+
+#[test]
+fn gate_resolves_failed_from_pane_tail() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("state/controller.sqlite");
+    let mut store = open(&path);
+    store
+        .admit_remote_run(&Actor::Local("gui".into()), "simple-task-v1", &admission("ao-fail", "simple_task"), 1000)
+        .unwrap();
+    // 流：非零 EXIT 标记丢了，只剩任务日志。
+    let delivered = Cell::new(false);
+    let bytes = b"boom\n".to_vec();
+    let total = bytes.len() as u64;
+    let tails = move |_id: &str, offset: u64| -> Option<(u64, Vec<u8>)> {
+        if offset == 0 && !delivered.replace(true) { Some((total, bytes.clone())) } else { None }
+    };
+    // pane 尾部：完整的非零标记仍在 worker 侧。
+    let tail = "boom\n__AO_EXIT__2__";
+    let queries = std::rc::Rc::new(Cell::new(0_u32));
+    let views = vec![view("ao-fail", "simple_task", "exited", Some(0))];
+    reconcile_views(&views, &tails, &probe_query(tail, queries), &attach_noop, &mut store, 1000).unwrap();
+
+    let session_row = find_row(&mut store, "ao-fail");
+    assert_eq!(store.run(&session_row.run_id).unwrap().status, "failed",
+        "a proven non-zero tail marker maps to failed");
+    assert!(session_row.detail["diff_sha256"].as_str().is_none(),
+        "a failed run records no diff digest");
+}
+
+#[test]
+fn gate_probes_once_then_parks_unknown() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("state/controller.sqlite");
+    let mut store = open(&path);
+    store
+        .admit_remote_run(&Actor::Local("gui".into()), "simple-task-v1", &admission("ao-once", "simple_task"), 1000)
+        .unwrap();
+    let delivered = Cell::new(false);
+    let bytes = b"work\n".to_vec();
+    let total = bytes.len() as u64;
+    let tails = move |_id: &str, offset: u64| -> Option<(u64, Vec<u8>)> {
+        if offset == 0 && !delivered.replace(true) { Some((total, bytes.clone())) } else { None }
+    };
+    // pane 尾部也没有标记：探测证明不了任何事。
+    let queries = std::rc::Rc::new(Cell::new(0_u32));
+    let views = vec![view("ao-once", "simple_task", "exited", Some(0))];
+    reconcile_views(&views, &tails, &probe_query("work\n", queries.clone()), &attach_noop, &mut store, 1000).unwrap();
+    let run_id = find_row(&mut store, "ao-once").run_id;
+    assert_eq!(store.run(&run_id).unwrap().status, "unknown", "a tail without evidence still parks the run");
+    assert_eq!(queries.get(), 1, "the gate probed the pane tail once");
+
+    // 后续 tick：已停 unknown 的行不再探测（无 query 风暴）。
+    reconcile_views(&views, &no_tails, &probe_query("work\n", queries.clone()), &attach_noop, &mut store, 1100).unwrap();
+    reconcile_views(&views, &no_tails, &probe_query("work\n", queries.clone()), &attach_noop, &mut store, 1200).unwrap();
+    assert_eq!(queries.get(), 1, "the probe fires once per run, not per tick");
+}

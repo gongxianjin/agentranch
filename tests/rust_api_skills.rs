@@ -140,6 +140,7 @@ fn snapshot_with_projects(projects: &[Uuid]) -> AppSnapshot {
         projects: projects.iter().copied().map(project_entry).collect(),
         gateway: None,
         provision_ledger: None,
+        remote_sessions: Vec::new(),
     }
 }
 

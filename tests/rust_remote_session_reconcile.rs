@@ -376,3 +376,109 @@ fn unknown_probe_clean_exit_stays_unknown_until_diff_digest() {
         "the simple-task gate still demands a diff digest before done");
     assert_eq!(store.run(&run).unwrap().status, "unknown");
 }
+
+// ---------------------------------------------------------------------------
+// 真实 Worker 修复轮（2026-12-24，Phase B2 实测暴露）：崩溃恢复后 view 恒为
+// disconnected、永远不会经 runtime 变 exited——drive_reconnect 的 query
+// exited 分支裸 transition 会把 simple_task 直接映射 done（无 diff 证据，违
+// §5.4），且 run 终态后每 tick 仍重复探测（SSH 噪声）。query 的 pane 尾部
+// 就是恢复的证据，必须走与门槛一致的裁定：非零→failed、零+完整 diff→记
+// digest→done、无证据→unknown 且不再探测。
+// ---------------------------------------------------------------------------
+
+fn query_exited(
+    tail: &'static str,
+    counter: std::rc::Rc<std::cell::Cell<u32>>,
+) -> impl Fn(&str) -> Result<agentranch::core::remote_sessions::QueryReport, anyhow::Error> {
+    move |_id| {
+        counter.set(counter.get() + 1);
+        Ok(agentranch::core::remote_sessions::QueryReport {
+            state: "exited".into(),
+            exit_code: Some(0),
+            tail: tail.into(),
+        })
+    }
+}
+
+#[test]
+fn reconnect_exited_resolves_simple_task_from_query_tail() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("state/controller.sqlite");
+    let mut store = open(&path);
+    let run = disconnected_run(&mut store, "ao-3", "simple_task", "simple-task-v1", b"work\n");
+
+    let tail = "work\n__AO_EXIT__0__\n\n__AO_DIFF_START__\ndiff --git a/x b/x\n+line\n\n__AO_DIFF_END__0__";
+    let queries = std::rc::Rc::new(std::cell::Cell::new(0_u32));
+    let views = vec![view("ao-3", "simple_task", "disconnected", None)];
+    reconcile_views(&views, &no_tails, &query_exited(tail, queries.clone()), &attach_noop, &mut store, 2000).unwrap();
+
+    assert_eq!(store.remote_session_row(&run).unwrap().status, "exited");
+    assert_eq!(store.run(&run).unwrap().status, "done",
+        "the query tail's complete evidence resolves the recovered run");
+    let row = store.remote_session_row(&run).unwrap();
+    assert!(row.detail["diff_sha256"].as_str().is_some(), "the digest is recorded from the tail");
+    let db = readback(&path);
+    let count: i64 = db
+        .query_row("SELECT COUNT(*) FROM remote_session_output WHERE run_id=?1 AND stream='diff'", [&run], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 1, "the tail diff is recorded exactly once");
+}
+
+#[test]
+fn reconnect_exited_resolves_failed_from_query_tail() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("state/controller.sqlite");
+    let mut store = open(&path);
+    let run = disconnected_run(&mut store, "ao-4", "simple_task", "simple-task-v1", b"boom\n");
+
+    // pane_dead_status 是 wrap 里 sleep 的 0，不是任务退出码——尾部标记才是
+    // 权威。旧实现裸 transition(exited(Some(0))) 会把失败映射成 done。
+    let tail = "boom\n__AO_EXIT__2__";
+    let queries = std::rc::Rc::new(std::cell::Cell::new(0_u32));
+    let views = vec![view("ao-4", "simple_task", "disconnected", None)];
+    reconcile_views(&views, &no_tails, &query_exited(tail, queries.clone()), &attach_noop, &mut store, 2000).unwrap();
+
+    assert_eq!(store.remote_session_row(&run).unwrap().status, "exited");
+    assert_eq!(store.run(&run).unwrap().status, "failed",
+        "the tail's non-zero marker maps to failed, not done");
+    assert!(store.remote_session_row(&run).unwrap().detail["diff_sha256"].as_str().is_none());
+}
+
+#[test]
+fn reconnect_exited_without_tail_proof_parks_unknown_once() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("state/controller.sqlite");
+    let mut store = open(&path);
+    let run = disconnected_run(&mut store, "ao-5", "simple_task", "simple-task-v1", b"work\n");
+
+    // 尾部没有任何标记：证明不了任何事。pane 已死、内容稳定——探测一次即
+    // 可定性，后续 tick 不得继续探测（每次探测都是一次 SSH exec）。
+    let queries = std::rc::Rc::new(std::cell::Cell::new(0_u32));
+    let views = vec![view("ao-5", "simple_task", "disconnected", None)];
+    reconcile_views(&views, &no_tails, &query_exited("work\n", queries.clone()), &attach_noop, &mut store, 2000).unwrap();
+    assert_eq!(store.run(&run).unwrap().status, "unknown", "no proof parks the run as unknown");
+
+    reconcile_views(&views, &no_tails, &query_exited("work\n", queries.clone()), &attach_noop, &mut store, 2100).unwrap();
+    reconcile_views(&views, &no_tails, &query_exited("work\n", queries.clone()), &attach_noop, &mut store, 2200).unwrap();
+    assert_eq!(queries.get(), 1, "the exited probe fires once for a stable dead pane");
+}
+
+#[test]
+fn resolved_run_stops_the_disconnected_drive() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("state/controller.sqlite");
+    let mut store = open(&path);
+    let run = disconnected_run(&mut store, "ao-6", "interactive", "remote-session-v1", b"done\n__AO_EXIT__0__");
+
+    // 第一 tick：query exited + 干净标记 → interactive 直接 done。
+    let queries = std::rc::Rc::new(std::cell::Cell::new(0_u32));
+    let views = vec![view("ao-6", "interactive", "disconnected", None)];
+    reconcile_views(&views, &no_tails, &query_exited("done\n__AO_EXIT__0__", queries.clone()), &attach_noop, &mut store, 2000).unwrap();
+    assert_eq!(store.run(&run).unwrap().status, "done");
+    assert_eq!(queries.get(), 1);
+
+    // 第二 tick：run 已终态——不得翻转 row、不得再探测。
+    reconcile_views(&views, &no_tails, &query_exited("done\n__AO_EXIT__0__", queries.clone()), &attach_noop, &mut store, 2100).unwrap();
+    assert_eq!(queries.get(), 1, "a resolved run is never re-probed");
+    assert_eq!(store.remote_session_row(&run).unwrap().status, "exited", "the row is not flipped back to disconnected");
+}
