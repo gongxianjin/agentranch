@@ -176,7 +176,9 @@ fn exit_marker_code(text: &str) -> Option<i32> {
 /// diff is fine); a non-zero exit maps to `failed`; missing evidence parks
 /// the run as `unknown` — never `done` without proof. Interactive sessions
 /// are not gated. Idempotent per tick: once the run is terminal nothing is
-/// written, and an already-parked `unknown` row is not re-transitioned.
+/// written, an already-parked `unknown` row is not re-transitioned, and the
+/// diff stream is recorded exactly once — an oversized diff is appended in
+/// 64KiB chunks while the digest still hashes the full extracted text.
 fn apply_simple_task_gate(row: &RemoteSessionRow, view: &SessionView, store: &mut Store, now: u64) -> Result<()> {
     if crate::core::store::is_terminal_status(&store.run(&row.run_id)?.status) { return Ok(()); }
     let text = store.read_remote_output(&row.run_id, row.attempt)?;
@@ -189,10 +191,19 @@ fn apply_simple_task_gate(row: &RemoteSessionRow, view: &SessionView, store: &mu
         store.remote_session_transition(&row.run_id, "exited", row.remote_session_id.as_deref(), Some(code), now)?;
         return Ok(());
     }
-    if let Some((diff, _git_code)) = extract_diff(&text) {
-        let digest = hex::encode(sha2::Sha256::digest(diff.as_bytes()));
-        store.append_remote_output(&row.run_id, row.attempt, "diff", diff.as_bytes(), now)?;
-        store.set_remote_diff_digest(&row.run_id, &digest, now)?;
+    let digest_recorded = store
+        .remote_session_row(&row.run_id)?
+        .detail["diff_sha256"]
+        .as_str()
+        .is_some();
+    if !digest_recorded {
+        if let Some((diff, _git_code)) = extract_diff(&text) {
+            let digest = hex::encode(sha2::Sha256::digest(diff.as_bytes()));
+            for chunk in diff.as_bytes().chunks(64 * 1024) {
+                store.append_remote_output(&row.run_id, row.attempt, "diff", chunk, now)?;
+            }
+            store.set_remote_diff_digest(&row.run_id, &digest, now)?;
+        }
     }
     let digest_recorded = store
         .remote_session_row(&row.run_id)?

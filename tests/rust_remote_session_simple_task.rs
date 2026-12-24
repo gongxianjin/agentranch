@@ -227,3 +227,66 @@ fn interactive_exit_ignores_diff_gate() {
     let session_row = find_row(&mut store, "ao-live");
     assert_eq!(store.run(&session_row.run_id).unwrap().status, "done");
 }
+
+// ---------------------------------------------------------------------------
+// 修复轮：超 64KiB 的 diff 必须分块写入（append_remote_output 的单块上限会
+// 整笔拒绝并让门槛报错），digest 仍按全量 diff 文本计算；门槛停 unknown 的
+// 行每 tick 重入时不得把 diff 流重复滚进尾部。
+// ---------------------------------------------------------------------------
+
+fn diff_row_count(path: &Path, run_id: &str) -> i64 {
+    let db = Connection::open(path).unwrap();
+    db.query_row(
+        "SELECT COUNT(*) FROM remote_session_output WHERE run_id=?1 AND stream='diff'",
+        [run_id],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+#[test]
+fn gate_chunks_oversized_diff_instead_of_failing() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("state/controller.sqlite");
+    let mut store = open(&path);
+    store
+        .admit_remote_run(&Actor::Local("gui".into()), "simple-task-v1", &admission("ao-big", "simple_task"), 1000)
+        .unwrap();
+    // 100KiB 的 diff 正文：单块写入会被 64KiB 上限整笔拒绝。
+    // extract_diff 会剥掉 END 前的协议分隔换行，所以正文本身不带尾换行。
+    let body = "x".repeat(100 * 1024);
+    let output = format!("work\n__AO_EXIT__0__\n\n__AO_DIFF_START__\n{body}\n__AO_DIFF_END__0__");
+    reconcile_with_output(&mut store, "ao-big", "simple_task", &output, Some(0));
+
+    let session_row = find_row(&mut store, "ao-big");
+    assert_eq!(store.run(&session_row.run_id).unwrap().status, "done",
+        "an oversized diff is chunked and the gate still completes");
+    assert!(session_row.detail["diff_sha256"].as_str().is_some(), "the digest is recorded");
+    use sha2::Digest as _;
+    let expected = hex::encode(sha2::Sha256::digest(body.as_bytes()));
+    assert_eq!(session_row.detail["diff_sha256"], serde_json::json!(expected),
+        "the digest hashes the full diff text, not a chunk");
+}
+
+#[test]
+fn gate_does_not_reappend_diff_while_parked_unknown() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("state/controller.sqlite");
+    let mut store = open(&path);
+    store
+        .admit_remote_run(&Actor::Local("gui".into()), "simple-task-v1", &admission("ao-stay", "simple_task"), 1000)
+        .unwrap();
+    // 缺 __AO_EXIT__ 标记：diff 已记录但门槛只能停 unknown。
+    let output = "work\n\n__AO_DIFF_START__\ndiff --git a/x b/x\n+line\n\n__AO_DIFF_END__0__";
+    reconcile_with_output(&mut store, "ao-stay", "simple_task", output, Some(0));
+    let run_id = find_row(&mut store, "ao-stay").run_id;
+    assert_eq!(store.run(&run_id).unwrap().status, "unknown");
+    let count_after_first = diff_row_count(&path, &run_id);
+    assert!(count_after_first >= 1, "the diff is recorded once");
+
+    // 第二个 tick：没有新输出，门槛重入——diff 流不得重复追加。
+    let views = vec![view("ao-stay", "simple_task", "exited", Some(0))];
+    reconcile_views(&views, &no_tails, &query_running, &attach_noop, &mut store, 1100).unwrap();
+    assert_eq!(diff_row_count(&path, &run_id), count_after_first,
+        "a parked unknown row must not re-append the diff stream each tick");
+}
