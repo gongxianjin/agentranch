@@ -30,6 +30,10 @@ pub struct SessionsUi {
     initialized: bool,
     /// Terminal simple-task rows: whether the diff tail display is open.
     reveal_diff: bool,
+    /// The abandon confirm is armed by the first click and submitted by the
+    /// second; switching rows disarms it. Abandon is terminal and never
+    /// re-dispatched automatically, so a mis-click must not be one click.
+    abandon_armed: bool,
 }
 
 impl Default for SessionsUi {
@@ -48,6 +52,7 @@ impl Default for SessionsUi {
             error: None,
             initialized: false,
             reveal_diff: false,
+            abandon_armed: false,
         }
     }
 }
@@ -209,6 +214,7 @@ impl SessionsUi {
                     let label = format!("{}\n{} · {}", row.title, row.host, status_label(row.session_status));
                     if ui.selectable_label(self.selected.as_deref() == Some(row.run_id), label).clicked() {
                         self.selected = Some(row.run_id.to_owned());
+                        self.abandon_armed = false;
                     }
                 }
             });
@@ -246,6 +252,25 @@ impl SessionsUi {
         }
     }
 
+    /// The two-click abandon control (spec §5.3: an unresolvable session is
+    /// abandoned by the operator). The first click arms, the second submits
+    /// `RemoteSessionAbandon` with the fixed operator reason; the audit keeps
+    /// run identity and actor, the reason names the surface.
+    fn abandon_button(&mut self, ui: &mut egui::Ui, row: &LedgerRow, commands: &mut Vec<(String, UiCommand)>) {
+        let label = if self.abandon_armed { "确认放弃" } else { "放弃" };
+        if ui.button(label).clicked() {
+            if self.abandon_armed {
+                self.abandon_armed = false;
+                commands.push((
+                    format!("remote-abandon:{}", row.run_id),
+                    UiCommand::RemoteSessionAbandon { run_id: row.run_id.to_owned(), reason: "操作员从会话页放弃".into() },
+                ));
+            } else {
+                self.abandon_armed = true;
+            }
+        }
+    }
+
     /// Central-panel body for one ledger row. Status decides the affordances:
     /// unknown → query only (input disabled, no send, no AO takeover claims);
     /// disconnected → reconnect; terminal → exit code, diff digest and tail
@@ -278,22 +303,28 @@ impl SessionsUi {
             ui.label(RichText::new("未知/需恢复：会话状态未知，远端可能已中断或重启。").color(theme::WARN));
             ui.small("先“查询远端”确认真实状态，再决定重连或放弃；在确认前不要继续输入。");
             ui.add_enabled(false, egui::TextEdit::singleline(&mut self.input).hint_text("状态未知，查询恢复后再输入"));
-            if ui.button("查询远端").clicked() {
-                if self.refill_password(sessions, workers, row) {
-                    commands.push((format!("remote-query:{}", row.run_id), UiCommand::RemoteSessionQuery { run_id: row.run_id.to_owned() }));
+            ui.horizontal(|ui| {
+                if ui.button("查询远端").clicked() {
+                    if self.refill_password(sessions, workers, row) {
+                        commands.push((format!("remote-query:{}", row.run_id), UiCommand::RemoteSessionQuery { run_id: row.run_id.to_owned() }));
+                    }
                 }
-            }
+                self.abandon_button(ui, row, commands);
+            });
             if let Some(error) = &self.error { ui.label(RichText::new(error).color(theme::WARN)); }
             return;
         }
         if row.session_status == "disconnected" {
             ui.label("会话已断开：远端 tmux 会话可能仍在运行。重连会接管现有会话，不重新执行命令。");
             ui.add_enabled(false, egui::TextEdit::singleline(&mut self.input).hint_text("重连后再输入"));
-            if ui.button("重连").clicked() {
-                if self.refill_password(sessions, workers, row) {
-                    commands.push((format!("remote-reconnect:{}", row.run_id), UiCommand::RemoteSessionReconnect { run_id: row.run_id.to_owned() }));
+            ui.horizontal(|ui| {
+                if ui.button("重连").clicked() {
+                    if self.refill_password(sessions, workers, row) {
+                        commands.push((format!("remote-reconnect:{}", row.run_id), UiCommand::RemoteSessionReconnect { run_id: row.run_id.to_owned() }));
+                    }
                 }
-            }
+                self.abandon_button(ui, row, commands);
+            });
             if let Some(error) = &self.error { ui.label(RichText::new(error).color(theme::WARN)); }
             return;
         }

@@ -306,3 +306,34 @@ fn query_without_worker_password_stays_local() {
     let spec = app.remote_sessions_for_test().entry_spec("sess-d1").unwrap();
     assert_eq!(spec.password, "", "no refill without a configured password");
 }
+
+// ---------------------------------------------------------------------------
+// 修复轮：unknown / disconnected 行提供“放弃”（spec §5.3：unknown → 人工查询
+// / 放弃）。放弃是终态且不可自动重投，第一次点击只武装，第二次点击确认提交；
+// 切换选中行时解除武装。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unknown_and_disconnected_rows_offer_abandon() {
+    let context = egui::Context::default();
+    let (mut app, _root) = workbench(&context, vec![
+        row("run-u1", "sess-u1", "恢复会话", "unknown", "unknown", "interactive", None, None),
+        row("run-d1", "sess-d1", "断线会话", "disconnected", "running", "interactive", None, None),
+    ]);
+    open_sessions(&mut app, &context);
+    let text = rendered(&mut app, &context);
+    assert!(text.contains("放弃"), "unknown row must offer abandon: {text}");
+    // 第一次点击只武装为确认，不提交。
+    click_label(&mut app, &context, "放弃");
+    let text = rendered(&mut app, &context);
+    assert!(text.contains("确认放弃"), "abandon requires a second confirming click: {text}");
+    // 确认后武装解除（按钮回到“放弃”）。
+    click_label(&mut app, &context, "确认放弃");
+    let text = rendered(&mut app, &context);
+    assert!(!text.contains("确认放弃"), "the confirm re-arms away after submitting: {text}");
+    // 切到 disconnected 行：放弃可用，武装状态不跨行残留。
+    click_label(&mut app, &context, "断线会话\nworker-1 · 已断开");
+    let text = rendered(&mut app, &context);
+    assert!(text.contains("放弃"), "disconnected row must offer abandon: {text}");
+    assert!(!text.contains("确认放弃"), "switching rows must disarm a stale confirm: {text}");
+}
