@@ -168,6 +168,11 @@ fn project_list_status(work_run: Option<&RunView>, activity: Option<&ProjectActi
     }
 }
 
+/// 远程会话收件箱条目显示名：优先账本标签，回退 run_id 前缀。
+fn remote_inbox_label(row: &agentranch::core::remote_ledger::RemoteSessionView) -> String {
+    if row.label.trim().is_empty() { format!("会话 {}", row.run_id.chars().take(8).collect::<String>()) } else { row.label.trim().to_owned() }
+}
+
 /// 首页一行：项目 + 现状 + 一个只做导航的按钮（不派发命令）。
 struct HomeRow {
     id: String,
@@ -346,11 +351,19 @@ fn home_row(ui: &mut egui::Ui, row: &HomeRow, open: &mut Option<String>) {
             ui.label(RichText::new(&row.title).color(theme::TEXT).size(15.).strong());
             ui.label(RichText::new(&row.detail).color(theme::MUTED).size(13.));
         });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button(row.cta).clicked() {
-                *open = Some(row.id.clone());
-            }
-        });
+        // egui 的水平布局在 cross_align=Center 时会把 frame 撑满剩余可用高度
+        // （layout.rs next_frame_ignore_wrap），在 ScrollArea 里这意味着吞掉
+        // 其后所有分区的高度。显式给 CTA 一个单行高的子 Ui，保持行紧凑。
+        let height = ui.spacing().interact_size.y;
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), height),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                if ui.button(row.cta).clicked() {
+                    *open = Some(row.id.clone());
+                }
+            },
+        );
     });
     ui.add_space(6.);
 }
@@ -368,6 +381,9 @@ pub struct Projects {
     skills_toggle: bool,
     /// 左栏点击“会话”时置位，由 Workbench 取走并切到远程会话页。
     sessions_toggle: bool,
+    /// 首页收件箱点击远程会话条目时置位（run_id），由 Workbench 取走并
+    /// 打开会话页且选中该账本行。
+    sessions_focus: Option<String>,
     name: String,
     path: String,
     config_path: String,
@@ -385,7 +401,7 @@ pub struct Projects {
 }
 impl Default for Projects {
     fn default() -> Self {
-        Self { selected: None, home: false, skills_open: false, skills_toggle: false, sessions_toggle: false, name: "新项目".into(), path: String::new(), config_path: String::new(), review_reasons: BTreeMap::new(), repair_reason: String::new(), plan_edits: BTreeMap::new(), receipts_view: Vec::new(), output: None, reveal_output: false, confirm_delete: None, #[cfg(windows)] picker: None }
+        Self { selected: None, home: false, skills_open: false, skills_toggle: false, sessions_toggle: false, sessions_focus: None, name: "新项目".into(), path: String::new(), config_path: String::new(), review_reasons: BTreeMap::new(), repair_reason: String::new(), plan_edits: BTreeMap::new(), receipts_view: Vec::new(), output: None, reveal_output: false, confirm_delete: None, #[cfg(windows)] picker: None }
     }
 }
 
@@ -412,6 +428,11 @@ impl Projects {
     /// 左栏“会话”点击：由 Workbench 取走后切到远程会话页。
     pub fn take_sessions_toggle(&mut self) -> bool {
         std::mem::take(&mut self.sessions_toggle)
+    }
+    /// 首页收件箱远程会话条目的导航目标（run_id）：由 Workbench 取走后
+    /// 打开会话页并选中该账本行。
+    pub fn take_sessions_focus(&mut self) -> Option<String> {
+        std::mem::take(&mut self.sessions_focus)
     }
     /// 离开首页，回到项目详情（有选中项目时）。创建项目与“继续”落点共用。
     pub fn show_detail(&mut self) {
@@ -759,6 +780,34 @@ impl Projects {
             }
             for row in &continue_rows {
                 home_row(ui, row, &mut open);
+            }
+        });
+        // 远程会话收件箱：账本驱动的两条入口——unknown 行需要先查询恢复；
+        // 已终态的简单任务行可回看结果摘要。条目只导航到会话页，不派发命令。
+        let unknown_remote: Vec<&agentranch::core::remote_ledger::RemoteSessionView> = snapshot.remote_sessions.iter()
+            .filter(|row| row.session_status == "unknown" || row.run_status == "unknown").collect();
+        let terminal_simple: Vec<&agentranch::core::remote_ledger::RemoteSessionView> = snapshot.remote_sessions.iter()
+            .filter(|row| row.mode == "simple_task" && row.session_status != "unknown" && row.run_status != "unknown"
+                && (matches!(row.session_status.as_str(), "exited" | "failed" | "stopped")
+                    || matches!(row.run_status.as_str(), "done" | "failed" | "exited" | "stopped")))
+            .collect();
+        components::quiet_section(ui, "远程会话", |ui| {
+            if unknown_remote.is_empty() && terminal_simple.is_empty() {
+                ui.label(RichText::new("没有需要关注的远程会话。").color(theme::MUTED));
+            }
+            for row in unknown_remote.iter() {
+                let label = format!("{} · 需恢复（查询远端）", remote_inbox_label(row));
+                if ui.button(label).clicked() {
+                    self.sessions_toggle = true;
+                    self.sessions_focus = Some(row.run_id.clone());
+                }
+            }
+            for row in terminal_simple.iter() {
+                let label = format!("{} · 已结束（查看结果）", remote_inbox_label(row));
+                if ui.button(label).clicked() {
+                    self.sessions_toggle = true;
+                    self.sessions_focus = Some(row.run_id.clone());
+                }
             }
         });
         components::quiet_section(ui, "最近项目", |ui| {

@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use agentranch::core::remote_sessions::{RemoteSessions, SessionSpec, SessionView};
-use agentranch::core::service::AppSnapshot;
+use agentranch::core::service::{AppSnapshot, UiCommand};
 use eframe::egui::{self, RichText};
 
 use super::connection_settings::ConfiguredWorker;
@@ -28,6 +28,8 @@ pub struct SessionsUi {
     error: Option<String>,
     /// Keep the default command aligned with the last focused worker index.
     initialized: bool,
+    /// Terminal simple-task rows: whether the diff tail display is open.
+    reveal_diff: bool,
 }
 
 impl Default for SessionsUi {
@@ -45,16 +47,40 @@ impl Default for SessionsUi {
             input: String::new(),
             error: None,
             initialized: false,
+            reveal_diff: false,
         }
     }
+}
+
+/// One sidebar/central row, keyed by the unified ledger. Snapshot rows are the
+/// source of truth (they survive restarts); a running session overlays its
+/// live PTY view for real-time output. Live-only entries cover the window
+/// between `sessions.start()` and the next ledger reconcile.
+struct LedgerRow<'a> {
+    run_id: &'a str,
+    session_id: &'a str,
+    title: String,
+    host: &'a str,
+    username: &'a str,
+    mode: &'a str,
+    session_status: &'a str,
+    /// Unified-ledger run status; empty for live-only rows before reconcile.
+    run_status: &'a str,
+    exit_code: Option<i32>,
+    diff_sha256: Option<&'a str>,
+    view: Option<&'a SessionView>,
 }
 
 impl SessionsUi {
     pub fn open(&mut self) { self.open = true; }
     pub fn close(&mut self) { self.open = false; }
 
+    /// Home-inbox navigation: select the ledger row the user clicked.
+    pub fn focus_row(&mut self, run_id: &str) { self.selected = Some(run_id.to_owned()); }
+
     /// Draw the session page. Returns true when the user asked to go back to
-    /// the project workbench.
+    /// the project workbench. Explicit UiCommands (query/reconnect) are pushed
+    /// onto `commands` for the caller to submit; nothing is inferred success.
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -62,13 +88,48 @@ impl SessionsUi {
         snapshot: &AppSnapshot,
         workers: &[ConfiguredWorker],
         state_dir: &str,
+        commands: &mut Vec<(String, UiCommand)>,
     ) -> bool {
         let mut back = false;
         let active: Vec<&ConfiguredWorker> = workers.iter().filter(|worker| !worker.host.trim().is_empty()).collect();
         sessions.pump();
         let views = sessions.views();
-        if self.selected.as_ref().is_none_or(|id| !views.iter().any(|view| &view.id == id)) {
-            self.selected = views.first().map(|view| view.id.clone());
+        // 账本行是唯一来源（含重启恢复的非终态行）；尚未入账的实时会话
+        // 临时并入列表，等待下一次 reconcile 落账。
+        let mut rows: Vec<LedgerRow> = snapshot.remote_sessions.iter().map(|row| {
+            let view = views.iter().find(|view| view.id == row.session_id);
+            LedgerRow {
+                run_id: &row.run_id,
+                session_id: &row.session_id,
+                title: if row.label.trim().is_empty() { format!("会话 {}", row.run_id.chars().take(8).collect::<String>()) } else { row.label.clone() },
+                host: &row.host,
+                username: &row.username,
+                mode: &row.mode,
+                session_status: &row.session_status,
+                run_status: &row.run_status,
+                exit_code: row.exit_code,
+                diff_sha256: row.diff_sha256.as_deref(),
+                view,
+            }
+        }).collect();
+        for view in views.iter().filter(|view| !snapshot.remote_sessions.iter().any(|row| row.session_id == view.id)) {
+            rows.push(LedgerRow {
+                run_id: &view.id,
+                session_id: &view.id,
+                title: self.title_for(view),
+                host: &view.host,
+                username: &view.username,
+                mode: &view.mode,
+                session_status: &view.status,
+                run_status: "",
+                exit_code: view.exit_code,
+                diff_sha256: None,
+                view: Some(view),
+            });
+        }
+        let known = |key: &str| rows.iter().any(|row| row.run_id == key || row.session_id == key);
+        if self.selected.as_ref().is_none_or(|key| !known(key)) {
+            self.selected = rows.first().map(|row| row.run_id.to_owned());
         }
         if !self.initialized {
             self.initialized = true;
@@ -141,68 +202,139 @@ impl SessionsUi {
             }
             ui.separator();
             egui::ScrollArea::vertical().id_salt("session-scroll").show(ui, |ui| {
-                if views.is_empty() {
+                if rows.is_empty() {
                     ui.label(RichText::new("还没有会话。").color(theme::MUTED));
                 }
-                for view in &views {
-                    let title = self.title_for(view);
-                    let label = format!("{title}\n{} · {}", view.host, status_label(&view.status));
-                    if ui.selectable_label(self.selected.as_ref() == Some(&view.id), label).clicked() {
-                        self.selected = Some(view.id.clone());
+                for row in &rows {
+                    let label = format!("{}\n{} · {}", row.title, row.host, status_label(row.session_status));
+                    if ui.selectable_label(self.selected.as_deref() == Some(row.run_id), label).clicked() {
+                        self.selected = Some(row.run_id.to_owned());
                     }
                 }
             });
         });
         egui::CentralPanel::default().show(ui, |ui| {
-            let Some(view) = self.selected.as_ref().and_then(|id| views.iter().find(|view| &view.id == id)) else {
+            let Some(row) = self.selected.as_deref().and_then(|key| rows.iter().find(|row| row.run_id == key || row.session_id == key)) else {
                 components::page_header(ui, "远程会话", "左侧选择 Worker、填写远端目录与命令，点“新建会话”。多个会话可同时并行，互不占本地资源。");
                 return;
             };
-            ui.horizontal_wrapped(|ui| {
-                ui.heading(RichText::new(self.title_for(view)).strong());
-                ui.label(RichText::new(format!("{}@{}", view.username, view.host)).color(theme::MUTED));
-                ui.label(RichText::new(format!("{} · {}", status_label(&view.status), view.exit_code.map(|code| format!("退出码 {code}")).unwrap_or_default())).color(if view.status == "running" { theme::OK_GREEN } else { theme::MUTED }));
-            });
+            self.ledger_row_body(ui, row, sessions, commands);
+        });
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
+        back
+    }
+
+    /// Central-panel body for one ledger row. Status decides the affordances:
+    /// unknown → query only (input disabled, no send, no AO takeover claims);
+    /// disconnected → reconnect; terminal → exit code, diff digest and tail
+    /// view for simple tasks; otherwise the live terminal with input/^C/stop.
+    fn ledger_row_body(&mut self, ui: &mut egui::Ui, row: &LedgerRow, sessions: &RemoteSessions, commands: &mut Vec<(String, UiCommand)>) {
+        ui.horizontal_wrapped(|ui| {
+            ui.heading(RichText::new(&row.title).strong());
+            ui.label(RichText::new(format!("{}@{}", row.username, row.host)).color(theme::MUTED));
+            let unknown = row.session_status == "unknown" || row.run_status == "unknown";
+            let status_text = if row.run_status.is_empty() || row.run_status == row.session_status {
+                status_label(row.session_status).to_string()
+            } else {
+                format!("{}（账本：{}）", status_label(row.session_status), status_label(row.run_status))
+            };
+            let color = if unknown { theme::WARN } else if row.session_status == "running" { theme::OK_GREEN } else { theme::MUTED };
+            ui.label(RichText::new(status_text).color(color));
+            if let Some(code) = row.exit_code {
+                ui.label(RichText::new(format!("退出码 {code}")).color(theme::MUTED));
+            }
+        });
+        if let Some(view) = row.view {
             ui.small(format!("命令：{}", view.command));
             if !view.detail.is_empty() {
                 ui.label(RichText::new(format!("连接/错误：{}", view.detail.chars().take(400).collect::<String>())).color(theme::WARN));
             }
-            ui.separator();
-            egui::ScrollArea::vertical()
-                .id_salt(("session-terminal", view.id.as_str()))
-                .stick_to_bottom(true)
-                .auto_shrink([false, false])
-                .max_height(ui.available_height() - 74.)
-                .show(ui, |ui| {
-                    if view.truncated { ui.small("（较早输出已截断，只保留末尾 512KB）"); }
-                    let text = strip_ansi(&view.output);
-                    ui.add(egui::Label::new(RichText::new(text).monospace()).wrap().selectable(true));
-                });
-            ui.separator();
-            ui.horizontal(|ui| {
-                let running = view.status == "running";
-                let response = ui.add_enabled(running, egui::TextEdit::singleline(&mut self.input).hint_text("输入内容后回车发送；支持多行由终端程序自己处理"));
-                let enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                let send = ui.add_enabled(running && !self.input.is_empty(), egui::Button::new("发送")).clicked() || (enter && !self.input.is_empty());
-                if send {
-                    let mut line = std::mem::take(&mut self.input);
-                    line.push('\n');
-                    if let Err(error) = sessions.send_input(&view.id, line.as_bytes()) {
-                        self.error = Some(error.to_string());
-                    }
-                    response.request_focus();
+        }
+        ui.separator();
+        let unknown = row.session_status == "unknown" || row.run_status == "unknown";
+        if unknown {
+            ui.label(RichText::new("未知/需恢复：会话状态未知，远端可能已中断或重启。").color(theme::WARN));
+            ui.small("先“查询远端”确认真实状态，再决定重连或放弃；在确认前不要继续输入。");
+            ui.add_enabled(false, egui::TextEdit::singleline(&mut self.input).hint_text("状态未知，查询恢复后再输入"));
+            if ui.button("查询远端").clicked() {
+                commands.push((format!("remote-query:{}", row.run_id), UiCommand::RemoteSessionQuery { run_id: row.run_id.to_owned() }));
+            }
+            return;
+        }
+        if row.session_status == "disconnected" {
+            ui.label("会话已断开：远端 tmux 会话可能仍在运行。重连会接管现有会话，不重新执行命令。");
+            ui.add_enabled(false, egui::TextEdit::singleline(&mut self.input).hint_text("重连后再输入"));
+            if ui.button("重连").clicked() {
+                commands.push((format!("remote-reconnect:{}", row.run_id), UiCommand::RemoteSessionReconnect { run_id: row.run_id.to_owned() }));
+            }
+            return;
+        }
+        if let Some(view) = row.view {
+            if matches!(view.status.as_str(), "running" | "starting" | "queued") {
+                self.terminal_body(ui, view, sessions);
+                return;
+            }
+        }
+        if terminal_session(row.session_status) || terminal_run(row.run_status) {
+            if row.mode == "simple_task" {
+                if let Some(hash) = row.diff_sha256 {
+                    let prefix: String = hash.chars().take(12).collect();
+                    ui.label(format!("diff 摘要 sha256:{prefix}…"));
                 }
-                if ui.add_enabled(running, egui::Button::new("中断 ^C")).clicked() {
-                    let _ = sessions.interrupt(&view.id);
+                if ui.button("查看 diff").clicked() { self.reveal_diff = !self.reveal_diff; }
+                if self.reveal_diff {
+                    egui::ScrollArea::vertical().id_salt(("session-diff", row.run_id)).max_height(320.).show(ui, |ui| {
+                        match row.view {
+                            Some(view) if !view.output.is_empty() => {
+                                ui.add(egui::Label::new(RichText::new(strip_ansi(&view.output)).monospace()).wrap());
+                            }
+                            _ => {
+                                ui.label(RichText::new("输出尾部不在本机：重启后账本只保留 diff 摘要；完整 diff 请在远端仓库查看。").color(theme::MUTED));
+                            }
+                        }
+                    });
                 }
-                if ui.add_enabled(running || view.status == "queued", egui::Button::new("停止会话")).clicked() {
-                    let _ = sessions.stop(&view.id);
-                }
+            }
+            return;
+        }
+        ui.label(RichText::new("运行中：本机运行时暂未接管该会话（刚重启时会出现）；等待自动恢复，或查询远端确认。").color(theme::MUTED));
+    }
+
+    /// The live PTY terminal: real-time output plus input/^C/stop. Shared by
+    /// ledger rows whose session is still running and legacy live-only rows.
+    fn terminal_body(&mut self, ui: &mut egui::Ui, view: &SessionView, sessions: &RemoteSessions) {
+        egui::ScrollArea::vertical()
+            .id_salt(("session-terminal", view.id.as_str()))
+            .stick_to_bottom(true)
+            .auto_shrink([false, false])
+            .max_height(ui.available_height() - 74.)
+            .show(ui, |ui| {
+                if view.truncated { ui.small("（较早输出已截断，只保留末尾 512KB）"); }
+                let text = strip_ansi(&view.output);
+                ui.add(egui::Label::new(RichText::new(text).monospace()).wrap().selectable(true));
             });
-            if let Some(error) = &self.error { ui.label(RichText::new(error).color(theme::WARN)); }
+        ui.separator();
+        ui.horizontal(|ui| {
+            let running = view.status == "running";
+            let response = ui.add_enabled(running, egui::TextEdit::singleline(&mut self.input).hint_text("输入内容后回车发送；支持多行由终端程序自己处理"));
+            let enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            let send = ui.add_enabled(running && !self.input.is_empty(), egui::Button::new("发送")).clicked() || (enter && !self.input.is_empty());
+            if send {
+                let mut line = std::mem::take(&mut self.input);
+                line.push('\n');
+                if let Err(error) = sessions.send_input(&view.id, line.as_bytes()) {
+                    self.error = Some(error.to_string());
+                }
+                response.request_focus();
+            }
+            if ui.add_enabled(running, egui::Button::new("中断 ^C")).clicked() {
+                let _ = sessions.interrupt(&view.id);
+            }
+            if ui.add_enabled(running || view.status == "queued", egui::Button::new("停止会话")).clicked() {
+                let _ = sessions.stop(&view.id);
+            }
         });
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
-        back
+        if let Some(error) = &self.error { ui.label(RichText::new(error).color(theme::WARN)); }
     }
 
     fn title_for(&self, view: &SessionView) -> String {
@@ -290,9 +422,17 @@ fn status_label(status: &str) -> &'static str {
         "stopped" => "已停止",
         "starting" => "启动中",
         "queued" => "排队中",
+        "disconnected" => "已断开",
+        "done" => "已完成",
         _ => "未知",
     }
 }
+
+/// PTY 状态机的终态；非终态（含 disconnected/unknown）都可继续恢复。
+fn terminal_session(status: &str) -> bool { matches!(status, "exited" | "failed" | "stopped") }
+
+/// 统一账本 Run 的终态；"unknown" 不是终态（需要先查询恢复）。
+fn terminal_run(status: &str) -> bool { matches!(status, "done" | "failed" | "exited" | "stopped") }
 
 /// Prefer the provisioned gateway known_hosts; fall back to a local state file.
 fn known_hosts_for(snapshot: &AppSnapshot, state_dir: &str) -> String {

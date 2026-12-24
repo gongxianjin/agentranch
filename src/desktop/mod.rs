@@ -774,9 +774,12 @@ impl Workbench {
             self.projects.set_skills_open(self.skills.open);
             let receipts: Vec<_> = self.receipts.iter().map(|r| (format!("#{} {} · {}", r.id, r.action, if r.failed { "失败" } else { "核心已返回" }), if self.diagnostics { r.diagnostic_detail.clone() } else { r.detail.clone() })).collect();
             if self.projects.take_sessions_toggle() { self.sessions_ui.open(); }
+            if let Some(focus) = self.projects.take_sessions_focus() { self.sessions_ui.open(); self.sessions_ui.focus_row(&focus); }
             if self.sessions_ui.open {
-                let back = self.sessions_ui.show(ui, &self.remote_sessions, &snapshot, &self.configured_workers, &self.state_dir);
+                let mut session_commands = Vec::new();
+                let back = self.sessions_ui.show(ui, &self.remote_sessions, &snapshot, &self.configured_workers, &self.state_dir, &mut session_commands);
                 if back { self.sessions_ui.close(); }
+                for (key, command) in session_commands { self.send(key, command); }
             } else {
                 if self.skills.open {
                     self.skills.set_projects(&snapshot.projects);
