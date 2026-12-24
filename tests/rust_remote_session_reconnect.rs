@@ -8,7 +8,7 @@ use agentranch::{
     config::Actor,
     core::remote_ledger::reconcile_views,
     core::remote_sessions::{restore, QueryReport, RemoteSessions, SessionView},
-    core::service::{remote_session_command, UiCommand},
+    core::service::{remote_session_command, remote_session_command_with, UiCommand},
     core::store::{RemoteRunAdmission, Store},
 };
 use std::cell::Cell;
@@ -256,6 +256,121 @@ fn manual_commands_respect_state() {
     assert_eq!(abandoned["status"], "abandoned");
     assert_eq!(store.run(&unknown.id).unwrap().status, "abandoned");
     assert!(audits(&path).iter().any(|body| body.contains("run.abandon")));
+}
+
+// ---------------------------------------------------------------------------
+// 修复轮（2026-12-24，打包 GUI 崩溃恢复实机验收暴露）：手工“查询远端”对
+// exited 的 simple_task 曾用 report.exit_code 裸 transition —— 那是 wrap 的
+// sleep 状态码，不是任务的 __AO_EXIT__ 标记，且 done 不记 diff 摘要（违
+// spec §5.4，与 drive_reconnect 的裁定不一致）。手工查询必须走同一条
+// resolve_tail_evidence 裁定：marker 权威、diff 是 done 的必要证据、无证据
+// park unknown 并 latch。
+// ---------------------------------------------------------------------------
+
+fn simple_task_admission(id: &str) -> RemoteRunAdmission {
+    RemoteRunAdmission {
+        mode: "simple_task".into(),
+        host: "10.0.0.5".into(),
+        port: 2202,
+        username: "dev".into(),
+        command: "cd /repo && claude -p x".into(),
+        queued: false,
+        session_id: id.into(),
+        label: "demo 会话".into(),
+    }
+}
+
+fn disconnected_simple_task(store: &mut Store, session_id: &str) -> String {
+    let run = store
+        .admit_remote_run(&Actor::Local("gui".into()), "simple-task-v1", &simple_task_admission(session_id), 1000)
+        .unwrap();
+    store.set_remote_session_identity(&run.id, session_id, 1005).unwrap();
+    store.append_remote_output(&run.id, 1, "combined", b"work\n", 1010).unwrap();
+    store.remote_session_transition(&run.id, "disconnected", Some(session_id), None, 1020).unwrap();
+    run.id
+}
+
+fn manual_query(
+    store: &mut Store,
+    report: QueryReport,
+    run_id: &str,
+) -> serde_json::Value {
+    let sessions = RemoteSessions::with_paths(Path::new("missing-python").into(), Path::new("missing-helper").into());
+    remote_session_command_with(
+        store,
+        &sessions,
+        UiCommand::RemoteSessionQuery { run_id: run_id.into() },
+        2000,
+        &|_id| Ok(report.clone()),
+    )
+    .unwrap()
+}
+
+#[test]
+fn manual_query_resolves_simple_task_from_tail_evidence() {
+    use sha2::Digest as _;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("state/controller.sqlite");
+    let mut store = open(&path);
+    let run = disconnected_simple_task(&mut store, "ao-tail");
+
+    let tail = "work\n__AO_EXIT__0__\n\n__AO_DIFF_START__\ndiff --git a/x b/x\n+line\n\n__AO_DIFF_END__0__";
+    let result = manual_query(&mut store, QueryReport { state: "exited".into(), exit_code: Some(0), tail: tail.into() }, &run);
+
+    assert_eq!(result["run_status"], "done", "the command reports the resolved status");
+    assert_eq!(store.run(&run).unwrap().status, "done");
+    let row = store.remote_session_row(&run).unwrap();
+    let diff = agentranch::core::remote_ledger::extract_diff(tail).unwrap().0;
+    let expected = hex::encode(sha2::Sha256::digest(diff.as_bytes()));
+    assert_eq!(row.detail["diff_sha256"], serde_json::json!(expected),
+        "the digest comes from the tail's diff, not the wrap exit code");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let count: i64 = db
+        .query_row("SELECT COUNT(*) FROM remote_session_output WHERE run_id=?1 AND stream='diff'", [&run], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 1, "the tail diff is recorded exactly once");
+}
+
+#[test]
+fn manual_query_tail_marker_beats_report_exit_code() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("state/controller.sqlite");
+    let mut store = open(&path);
+    let run = disconnected_simple_task(&mut store, "ao-wrap0");
+
+    // The wrap's `sleep` status is 0, but the pane tail proves the task
+    // failed: the marker is authoritative (reconnect driver comment).
+    let result = manual_query(
+        &mut store,
+        QueryReport { state: "exited".into(), exit_code: Some(0), tail: "boom\n__AO_EXIT__2__".into() },
+        &run,
+    );
+
+    assert_eq!(result["run_status"], "failed");
+    assert_eq!(store.run(&run).unwrap().status, "failed",
+        "the tail marker rules the verdict, never the wrap exit code");
+}
+
+#[test]
+fn manual_query_without_evidence_parks_unknown() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("state/controller.sqlite");
+    let mut store = open(&path);
+    let run = disconnected_simple_task(&mut store, "ao-noev");
+
+    // An exited report with a clean wrap code but no tail evidence must not
+    // map to done (spec §5.4: never done without proof).
+    let result = manual_query(
+        &mut store,
+        QueryReport { state: "exited".into(), exit_code: Some(0), tail: String::new() },
+        &run,
+    );
+
+    assert_eq!(result["run_status"], "unknown");
+    assert_eq!(store.run(&run).unwrap().status, "unknown");
+    let row = store.remote_session_row(&run).unwrap();
+    assert_eq!(row.detail["non_reattachable"], serde_json::json!(true),
+        "the dead pane cannot change content — latch to stop re-probing");
 }
 
 // ---------------------------------------------------------------------------

@@ -1147,6 +1147,15 @@ fn known_project(projects:&mut Option<super::projects::Projects>,state:&Path,pro
 /// ledger. A manual reconnect is one synchronous attach — the command text is
 /// never executed again.
 pub fn remote_session_command(store:&mut Store,sessions:&super::remote_sessions::RemoteSessions,command:UiCommand,now:u64)->Result<Value>{
+ remote_session_command_with(store,sessions,command,now,&|id|sessions.query_remote(id))
+}
+/// Injectable-query variant of [`remote_session_command`]: production passes
+/// the real runtime query, tests pass a synthetic report. The Query exited
+/// ruling matches the reconnect driver (`resolve_tail_evidence`): a simple
+/// task's verdict comes from the pane tail — the report's own exit code is
+/// the wrap's `sleep` status, not the task's, and a done verdict demands the
+/// diff digest (spec §5.4). Interactive sessions keep the bare transition.
+pub fn remote_session_command_with(store:&mut Store,sessions:&super::remote_sessions::RemoteSessions,command:UiCommand,now:u64,query:&dyn Fn(&str)->Result<super::remote_sessions::QueryReport>)->Result<Value>{
  let run_id=match &command{
   UiCommand::RemoteSessionQuery{run_id}|UiCommand::RemoteSessionReconnect{run_id}|UiCommand::RemoteSessionAbandon{run_id,..}=>run_id.clone(),
   _=>anyhow::bail!("not a remote session command"),
@@ -1156,9 +1165,21 @@ pub fn remote_session_command(store:&mut Store,sessions:&super::remote_sessions:
  ensure!(!super::store::is_terminal_status(&run.status),"remote session run is already terminal ({})",run.status);
  match command{
   UiCommand::RemoteSessionQuery{..}=>{
-   let report=sessions.query_remote(&row.session_id)?;
+   let report=query(&row.session_id)?;
    let status=match report.state.as_str(){
-    "exited"=>store.remote_session_transition(&row.run_id,"exited",row.remote_session_id.as_deref(),report.exit_code,now)?.status,
+    "exited"=>if row.mode=="simple_task"{
+     match super::remote_ledger::resolve_tail_evidence(&row,&report.tail,store,now)?{
+      Some(_)=>store.run(&row.run_id)?.status,
+      None=>{
+       // The dead pane's content cannot change: latch and park once,
+       // exactly like the reconnect driver's evidence-less branch.
+       store.set_remote_non_reattachable(&row.run_id,now)?;
+       store.remote_session_transition(&row.run_id,"unknown",row.remote_session_id.as_deref(),None,now)?.status
+      }
+     }
+    }else{
+     store.remote_session_transition(&row.run_id,"exited",row.remote_session_id.as_deref(),report.exit_code,now)?.status
+    },
     "not_found"=>store.remote_session_transition(&row.run_id,"unknown",row.remote_session_id.as_deref(),None,now)?.status,
     "unknown"=>{store.set_remote_non_reattachable(&row.run_id,now)?;store.remote_session_transition(&row.run_id,"unknown",row.remote_session_id.as_deref(),None,now)?.status}
     _=>run.status.clone(),

@@ -243,7 +243,7 @@ fn apply_simple_task_gate(
 /// `None` and the caller parks `unknown` (spec §5.4: never done without
 /// proof). Shared by the gate's one-shot probe and the reconnect driver's
 /// query-exited resolution.
-fn resolve_tail_evidence(row: &RemoteSessionRow, tail: &str, store: &mut Store, now: u64) -> Result<Option<i32>> {
+pub(crate) fn resolve_tail_evidence(row: &RemoteSessionRow, tail: &str, store: &mut Store, now: u64) -> Result<Option<i32>> {
     let Some(code) = exit_marker_code(tail) else { return Ok(None) };
     if code != 0 {
         store.remote_session_transition(&row.run_id, "exited", row.remote_session_id.as_deref(), Some(code), now)?;
