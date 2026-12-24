@@ -238,7 +238,7 @@ fn click_text(app: &mut desktop::Workbench, ctx: &egui::Context, label: &str) {
 fn app(state: &Path) -> (desktop::Workbench, egui::Context) {
     let ctx = egui::Context::default();
     let mut app = desktop::Workbench::new(
-        ServiceOptions { mode: Mode::Real, state_dir: state.into(), worker_exe: env!("CARGO_BIN_EXE_aw-cli").into(), gateway_key: None, gateway_model_token: None },
+        ServiceOptions { mode: Mode::Real, state_dir: state.into(), worker_exe: env!("CARGO_BIN_EXE_aw-cli").into(), gateway_key: None, gateway_model_token: None, remote_sessions: None },
         &ctx,
     ).unwrap();
     ctx.style_mut_of(egui::Theme::Light, |style| style.animation_time = 0.0);

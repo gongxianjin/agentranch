@@ -27,7 +27,7 @@ fn recovered_pending_exit(state: &Path) -> (desktop::Workbench, egui::Context, S
     db.execute("UPDATE projects SET body=?1 WHERE id=?2", rusqlite::params![value.to_string(), id]).unwrap();
     drop(db);
     let ctx = egui::Context::default();
-    let mut app = desktop::Workbench::new(ServiceOptions { mode: Mode::Real, state_dir: state.into(), worker_exe: env!("CARGO_BIN_EXE_aw-cli").into(), gateway_key: None, gateway_model_token: None }, &ctx).unwrap();
+    let mut app = desktop::Workbench::new(ServiceOptions { mode: Mode::Real, state_dir: state.into(), worker_exe: env!("CARGO_BIN_EXE_aw-cli").into(), gateway_key: None, gateway_model_token: None, remote_sessions: None }, &ctx).unwrap();
     ctx.style_mut_of(egui::Theme::Light, |style| style.animation_time = 0.0);
     wait(&mut app, |s| s.projects.len() == 1);
     // First real-mode launch opens the settings modal by design; dismiss it so

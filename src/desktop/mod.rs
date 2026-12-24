@@ -345,6 +345,19 @@ impl Workbench {
         let connection_settings_store = connection_settings::ConnectionSettingsStore::new(std::path::Path::new(&state_dir));
         let mut app = Self { service, wait_for_stop_on_close, pending: Default::default(), receipts: VecDeque::new(), selected: None, template, onboarding_model_base_url: String::new(), onboarding_model_token: String::new(), onboarding_model: String::new(), configured_workers: Vec::new(), connection_settings_store, gateway_worker: String::new(), onboarding_form_open: false, settings_step: settings_wizard::Wizard::new(), onboarding_input_error: None, onboarding_failure: None, onboarding_reprepare_requested: false, settings_store, settings_notice: None, token_origin: String::new(), state_dir, notice: None, confirm_close: false, closing: false, close_requested: false, close_reason: None, projects: Default::default(), remote_sessions, sessions_ui: Default::default(), skills: Default::default(), diagnostics: false, project_diagnostics: false, abandon_reason: String::new(), abandon_force: false, abandon_for: None, #[cfg(test)] snapshot_override: None };
         app.restore_connection_settings();
+        // Re-arm non-terminal remote sessions from the ledger after a manager
+        // restart. Lazy: only when the ledger file already exists — a first
+        // launch must not create the ledger. Restored entries carry no password
+        // or command text (the ledger stores a digest only), so reconnecting
+        // them waits for the UI to refill the worker password.
+        {
+            let ledger = std::path::Path::new(&app.state_dir).join("project-workflow").join("controller.sqlite");
+            if ledger.is_file() {
+                if let Ok(mut projects) = agentranch::core::projects::Projects::open(std::path::Path::new(&app.state_dir)) {
+                    let _ = agentranch::core::remote_sessions::restore(&app.remote_sessions, projects.ledger());
+                }
+            }
+        }
         // 方案 A：产品启动落在“工作台”首页；直接构造 `Projects` 的测试不受影响。
         app.projects.open_home();
         // At least one worker must always be configurable; a role's fields are

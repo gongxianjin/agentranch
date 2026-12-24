@@ -30,7 +30,7 @@ fn configured(root: &Path, endpoint: &str) -> (Projects, PathBuf) {
     (projects, state)
 }
 fn service(state: &Path) -> ServiceHandle {
-    ServiceHandle::spawn(ServiceOptions { mode: Mode::Real, state_dir: state.into(), worker_exe: state.join("unused.exe"), gateway_key: None, gateway_model_token: None }, Arc::new(||{})).unwrap()
+    ServiceHandle::spawn(ServiceOptions { mode: Mode::Real, state_dir: state.into(), worker_exe: state.join("unused.exe"), gateway_key: None, gateway_model_token: None, remote_sessions: None }, Arc::new(||{})).unwrap()
 }
 fn wait(handle: &mut ServiceHandle, predicate: impl Fn(&AppSnapshot)->bool) -> Arc<AppSnapshot> {
     let deadline = Instant::now() + Duration::from_secs(3);

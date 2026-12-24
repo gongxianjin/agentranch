@@ -960,6 +960,9 @@ impl Store {
     /// Write one observed remote-session state and mirror it onto the Run row
     /// (§5.3 mapping). The session status vocabulary is the PTY state machine's;
     /// the Run status is the unified ledger's. One transaction, one audit row.
+    /// A run already at a terminal status is returned untouched: the reconnect
+    /// driver races the user's decisions, and the ledger never lets a late
+    /// probe overwrite a done/failed/cancelled/abandoned run.
     pub fn remote_session_transition(&mut self,run_id:&str,session_status:&str,remote_session_id:Option<&str>,exit_code:Option<i32>,now:u64)->Result<Run>{
         let mapped=match (session_status,exit_code) {
             ("queued",_)=>"queued",
@@ -977,13 +980,80 @@ impl Store {
         let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut run=read_run(&tx,run_id)?;
         ensure!(is_remote_template(&run.template),"remote_session_transition requires a remote template");
+        if is_terminal_status(&run.status) { return Ok(run); }
         let changed=tx.execute("UPDATE remote_sessions SET status=?1,remote_session_id=COALESCE(?2,remote_session_id),last_contact_at=?3,detail_json=json_set(detail_json,'$.exit_code',?4) WHERE run_id=?5",
             params![session_status,remote_session_id,now as i64,exit_code.map(|code|code as i64),run_id])?;
         ensure!(changed==1,"remote session row missing for run");
         run.status=mapped.into();
         run.detail["progress_at"]=json!(now);
         save_run(&tx,&run)?;
-        Store::audit_tx(&tx,json!({"at":now,"action":format!("remote_session.{session_status}"),"run_id":run_id,"exit_code":exit_code}))?;
+        let action=if mapped=="unknown" { "remote_session.unknown".to_owned() } else { format!("remote_session.{session_status}") };
+        Store::audit_tx(&tx,json!({"at":now,"action":action,"run_id":run_id,"session_status":session_status,"exit_code":exit_code}))?;
+        tx.commit()?;Ok(run)
+    }
+
+    /// Read one persisted remote-session row by run id.
+    pub fn remote_session_row(&self,run_id:&str)->Result<RemoteSessionRow>{
+        self.list_remote_sessions(500)?.into_iter().find(|row|row.run_id==run_id).context("unknown remote session run")
+    }
+
+    /// Backfill the runtime-generated session identity (`ao-` + 8 hex) the
+    /// first time a live helper reports it. First write wins; later reconciles
+    /// with a different key are left alone (the row keeps the identity the
+    /// ledger first saw).
+    pub fn set_remote_session_identity(&mut self,run_id:&str,remote_session_id:&str,now:u64)->Result<()>{
+        let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("UPDATE remote_sessions SET remote_session_id=?1,last_contact_at=?2 WHERE run_id=?3 AND remote_session_id IS NULL",
+            params![remote_session_id,now as i64,run_id])?;
+        tx.commit()?;Ok(())
+    }
+
+    /// Record one completed reconnect: bump `reconnect_count`, stamp
+    /// `reconnected_at`, and clear any pending retry backoff.
+    pub fn remote_session_reconnected(&mut self,run_id:&str,now:u64)->Result<()>{
+        let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed=tx.execute("UPDATE remote_sessions SET reconnect_count=reconnect_count+1,last_contact_at=?1,detail_json=json_remove(detail_json,'$.next_retry_at') WHERE run_id=?2",
+            params![now as i64,run_id])?;
+        ensure!(changed==1,"remote session row missing for run");
+        tx.commit()?;Ok(())
+    }
+
+    /// Schedule the next reconnect attempt: `next_retry_at = now + backoff`.
+    /// `count` is the number of attempts already made.
+    pub fn set_remote_retry_state(&mut self,run_id:&str,count:u64,next_retry_at:u64,now:u64)->Result<()>{
+        let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed=tx.execute("UPDATE remote_sessions SET reconnect_count=?1,last_contact_at=?2,detail_json=json_set(detail_json,'$.next_retry_at',?3) WHERE run_id=?4",
+            params![count as i64,now as i64,next_retry_at as i64,run_id])?;
+        ensure!(changed==1,"remote session row missing for run");
+        tx.commit()?;Ok(())
+    }
+
+    /// Latch that a session cannot be reattached (helper reported `unknown`
+    /// capability, or the worker has no tmux). Sticky for the run's lifetime.
+    pub fn set_remote_non_reattachable(&mut self,run_id:&str,now:u64)->Result<()>{
+        let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed=tx.execute("UPDATE remote_sessions SET last_contact_at=?1,detail_json=json_set(detail_json,'$.non_reattachable',json('true')) WHERE run_id=?2",
+            params![now as i64,run_id])?;
+        ensure!(changed==1,"remote session row missing for run");
+        tx.commit()?;Ok(())
+    }
+
+    /// Abandon a remote-session run without a node assignment: the operator
+    /// declares the session beyond recovery. Validates the reason, refuses
+    /// terminal runs, writes `detail.abandon` and the `run.abandon` audit.
+    pub fn abandon_remote_run(&mut self,actor:&Actor,run_id:&str,reason:&str,now:u64)->Result<Run>{
+        let reason=reason.trim();
+        ensure!(!reason.is_empty() && reason.len()<=512,"abandon reason is required (1..512 chars)");
+        let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut run=read_run(&tx,run_id)?;
+        ensure!(is_remote_template(&run.template),"abandon_remote_run requires a remote template");
+        ensure!(!is_terminal_status(&run.status),"run is already terminal");
+        run.status="abandoned".into();
+        run.detail["progress_at"]=json!(now);
+        run.detail["abandon"]=json!({"reason":reason,"at":now,"actor":actor});
+        save_run(&tx,&run)?;
+        tx.execute("UPDATE remote_sessions SET last_contact_at=?1 WHERE run_id=?2",params![now as i64,run_id])?;
+        Store::audit_tx(&tx,json!({"at":now,"actor":actor,"action":"run.abandon","run_id":run_id,"reason":reason}))?;
         tx.commit()?;Ok(run)
     }
 

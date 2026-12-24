@@ -383,7 +383,7 @@ fn blocked_helper_result_maps_to_blocked_and_does_not_create_gateway() {
             state_dir: temp.path().join("state"),
             worker_exe: "unused.exe".into(),
             gateway_key: None,
-            gateway_model_token: None,
+            gateway_model_token: None, remote_sessions: None,
         },
         Arc::new(|| {}),
     )
@@ -400,7 +400,7 @@ fn provisioning_failure_does_not_replace_existing_gateway_snapshot_or_create_sta
     let (root, config_path) = gateway_fixture();
     let mut service = ServiceHandle::spawn_with_provisioner(ServiceOptions {
         mode: Mode::Real, state_dir: root.path().join("ui"), worker_exe: "unused.exe".into(),
-        gateway_key: None, gateway_model_token: None,
+        gateway_key: None, gateway_model_token: None, remote_sessions: None,
     }, Arc::new(|| {}), Box::new(OfflineFailure)).unwrap();
     let configure = service.try_submit(UiCommand::GatewayConfigure { config_path }).unwrap();
     assert!(wait_result(&mut service, configure).result.is_ok());
@@ -490,7 +490,7 @@ fn blocked_result_persists_redacted_remote_residual_facts_in_failed_ledger() {
         state_dir: temp.path().join("state"),
         worker_exe: "unused.exe".into(),
         gateway_key: None,
-        gateway_model_token: None,
+        gateway_model_token: None, remote_sessions: None,
     }, Arc::new(|| {}), Box::new(BlockedResidualProvisioner)).unwrap();
     let id = service.try_submit(UiCommand::ProvisionWorker { request: request() }).unwrap();
     assert!(wait_result(&mut service, id).result.is_err());
@@ -539,7 +539,7 @@ fn worker_routes_provision_failure_to_provision_error_not_real_not_ready() {
     let temp = tempfile::tempdir().unwrap();
     let mut service = ServiceHandle::spawn_with_provisioner(ServiceOptions {
         mode: Mode::Real, state_dir: temp.path().join("state"), worker_exe: "unused.exe".into(),
-        gateway_key: Some(b"untouched-key".to_vec()), gateway_model_token: Some(b"untouched-token".to_vec()),
+        gateway_key: Some(b"untouched-key".to_vec()), gateway_model_token: Some(b"untouched-token".to_vec()), remote_sessions: None,
     }, Arc::new(|| {}), Box::new(OfflineFailure)).unwrap();
     let id = service.try_submit(UiCommand::ProvisionWorker { request: request() }).unwrap();
     let until = std::time::Instant::now() + Duration::from_secs(3);

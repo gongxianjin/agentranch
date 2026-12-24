@@ -90,7 +90,7 @@ fn first_real_workbench_opens_settings_with_model_and_worker_sections_without_st
     let root = tempfile::tempdir().unwrap();
     let mut workbench = desktop::Workbench::new_with_provisioner(ServiceOptions {
         mode: Mode::Real, state_dir: root.path().join("ui"), worker_exe: "unused.exe".into(),
-        gateway_key: None, gateway_model_token: None,
+        gateway_key: None, gateway_model_token: None, remote_sessions: None,
     }, &context, Box::new(MissingHelperProvisioner)).unwrap();
     let initial = rendered(&mut workbench, &context);
     for label in ["模型配置", "模型服务地址", "API key", "默认模型"] {
@@ -198,7 +198,7 @@ fn removing_the_last_worker_page_lands_on_the_review_page() {
 fn four_configured_roles_round_trip_through_plaintext_save_and_restart() {
     let root = tempfile::tempdir().unwrap();
     let make = |context: &egui::Context| desktop::Workbench::new(ServiceOptions {
-        mode: Mode::Real, state_dir: root.path().join("ui"), worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None,
+        mode: Mode::Real, state_dir: root.path().join("ui"), worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None, remote_sessions: None,
     }, context).unwrap();
     let context = egui::Context::default();
     let mut first = make(&context);
@@ -334,7 +334,7 @@ fn settings_modal_clears_recovered_key_when_service_origin_changes() {
 fn new_workbench_restores_saved_settings_without_claiming_connection() {
     let root = tempfile::tempdir().unwrap();
     let make = |context: &egui::Context| desktop::Workbench::new(ServiceOptions {
-        mode: Mode::Real, state_dir: root.path().join("ui"), worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None,
+        mode: Mode::Real, state_dir: root.path().join("ui"), worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None, remote_sessions: None,
     }, context).unwrap();
     let first_ctx = egui::Context::default();
     let mut first = make(&first_ctx);
@@ -377,7 +377,7 @@ fn corrupt_plaintext_config_is_reported_and_never_silently_replaced() {
     let before = std::fs::read(&path).unwrap();
     let context = egui::Context::default();
     let mut workbench = desktop::Workbench::new(ServiceOptions {
-        mode: Mode::Real, state_dir: root.path().join("ui"), worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None,
+        mode: Mode::Real, state_dir: root.path().join("ui"), worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None, remote_sessions: None,
     }, &context).unwrap();
     open_settings(&mut workbench, &context);
     let text = rendered(&mut workbench, &context);
@@ -394,7 +394,7 @@ fn explicit_resave_replaces_a_corrupt_plaintext_config() {
     let (root, path) = corrupt_plaintext_fixture();
     let context = egui::Context::default();
     let mut workbench = desktop::Workbench::new(ServiceOptions {
-        mode: Mode::Real, state_dir: root.path().join("ui"), worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None,
+        mode: Mode::Real, state_dir: root.path().join("ui"), worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None, remote_sessions: None,
     }, &context).unwrap();
     open_settings(&mut workbench, &context);
     workbench.set_onboarding_fields_for_test("192.0.2.10", "root", "synthetic-password", "https://model.example", "synthetic-replacement", "test-model");
@@ -408,7 +408,7 @@ fn explicit_resave_replaces_a_corrupt_plaintext_config() {
     drop(workbench);
     let context = egui::Context::default();
     let mut restarted = desktop::Workbench::new(ServiceOptions {
-        mode: Mode::Real, state_dir: root.path().join("ui"), worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None,
+        mode: Mode::Real, state_dir: root.path().join("ui"), worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None, remote_sessions: None,
     }, &context).unwrap();
     open_settings(&mut restarted, &context);
     assert!(!restarted.onboarding_secrets_empty_for_test(), "re-saved plaintext key must restore");
@@ -421,7 +421,7 @@ fn partial_recovery_save_failure_blocks_preparation_without_a_request() {
     let root = tempfile::tempdir().unwrap();
     let context = egui::Context::default();
     let mut workbench = desktop::Workbench::new(ServiceOptions {
-        mode: Mode::Real, state_dir: root.path().join("ui"), worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None,
+        mode: Mode::Real, state_dir: root.path().join("ui"), worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None, remote_sessions: None,
     }, &context).unwrap();
     // Real filesystem replacement failure, not a mocked save result.
     std::fs::create_dir_all(root.path().join("ui/connection-settings.sqlite")).unwrap();
@@ -454,7 +454,7 @@ fn prepare_saves_plaintext_credentials_in_sqlite() {
     let context = egui::Context::default();
     let mut workbench = desktop::Workbench::new_with_provisioner(ServiceOptions {
         mode: Mode::Real, state_dir: state.clone(), worker_exe: "unused.exe".into(),
-        gateway_key: None, gateway_model_token: None,
+        gateway_key: None, gateway_model_token: None, remote_sessions: None,
     }, &context, Box::new(MissingHelperProvisioner)).unwrap();
     valid_onboarding_fields(&mut workbench);
     open_settings(&mut workbench, &context);
@@ -486,7 +486,7 @@ fn missing_bundled_helper_explains_package_repair_without_blaming_credentials() 
     let root = tempfile::tempdir().unwrap();
     let mut workbench = desktop::Workbench::new_with_provisioner(ServiceOptions {
         mode: Mode::Real, state_dir: root.path().join("ui"), worker_exe: "unused.exe".into(),
-        gateway_key: None, gateway_model_token: None,
+        gateway_key: None, gateway_model_token: None, remote_sessions: None,
     }, &context, Box::new(MissingHelperProvisioner)).unwrap();
     valid_onboarding_fields(&mut workbench);
     open_settings(&mut workbench, &context);
@@ -535,6 +535,7 @@ fn snapshot(gateway: Option<GatewayView>) -> AppSnapshot {
         projects: vec![],
         gateway,
         provision_ledger: None,
+        remote_sessions: Vec::new(),
     }
 }
 
@@ -548,7 +549,7 @@ fn app(context: &egui::Context) -> desktop::Workbench {
         state_dir: path,
         worker_exe: "unused.exe".into(),
         gateway_key: None,
-        gateway_model_token: None,
+        gateway_model_token: None, remote_sessions: None,
     }, context).unwrap()
 }
 
@@ -565,7 +566,7 @@ fn app_with_failure_provisioner(
             state_dir: path,
             worker_exe: "unused.exe".into(),
             gateway_key: None,
-            gateway_model_token: None,
+            gateway_model_token: None, remote_sessions: None,
         },
         context,
         Box::new(BlockingFailureProvisioner { entered, release }),

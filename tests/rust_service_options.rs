@@ -7,7 +7,7 @@ fn service_options_debug_redacts_private_key_bytes() {
         state_dir: "synthetic-state".into(),
         worker_exe: "synthetic-unused-worker".into(),
         gateway_key: Some(vec![1, 2, 255]),
-        gateway_model_token: None,
+        gateway_model_token: None, remote_sessions: None,
     };
 
     let debug = format!("{options:?}");
@@ -23,10 +23,10 @@ fn service_options_debug_distinguishes_absent_private_key() {
         mode: Mode::Real,
         state_dir: "synthetic-state".into(),
         worker_exe: "synthetic-unused-worker".into(),
-        gateway_key: None, gateway_model_token: None,
+        gateway_key: None, gateway_model_token: None, remote_sessions: None,
     };
 
     let debug = format!("{options:?}");
-    assert!(debug.contains("gateway_key: None, gateway_model_token: None"));
+    assert!(debug.contains("gateway_key: None, gateway_model_token: None, remote_sessions: None"));
     assert!(!debug.contains("[REDACTED]"));
 }

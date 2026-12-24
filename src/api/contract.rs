@@ -232,6 +232,12 @@ pub fn encode_command(command: &UiCommand) -> Result<Vec<u8>, ServiceError> {
         | UiCommand::SkillDelete { .. }
         | UiCommand::ProjectSkills { .. }
         | UiCommand::ProjectSkillsBind { .. } => Err(bad_request()),
+        // Manager-local remote-session commands drive the in-process PTY
+        // runtime and the local ledger; like the skill commands they are
+        // unrepresentable on the HTTP command channel.
+        UiCommand::RemoteSessionQuery { .. }
+        | UiCommand::RemoteSessionReconnect { .. }
+        | UiCommand::RemoteSessionAbandon { .. } => Err(bad_request()),
     }
 }
 

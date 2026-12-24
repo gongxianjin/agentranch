@@ -47,8 +47,9 @@ fn snapshot(observed_at: u64) -> AppSnapshot {
         projects: vec![],
         gateway: None,
         provision_ledger: None,
-    }
+        remote_sessions: Vec::new(),
 }
+    }
 
 fn live_event(request_id: u64, project_id: &str, output: LiveOutput) -> LiveOutputEvent {
     LiveOutputEvent {

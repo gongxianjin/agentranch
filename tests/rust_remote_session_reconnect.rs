@@ -1,0 +1,324 @@
+//! Task 6: reconnect state machine and restart recovery. Pure orchestration
+//! tests: a real `Store` in a temp dir holds the ledger, synthetic
+//! `SessionView`s play the PTY runtime, and the `query`/`attach` closures are
+//! programmable — no SSH, no helper process. The manual `RemoteSession*`
+//! commands run against the real service handler with a runtime whose helper
+//! paths do not exist (rejections happen before any process spawn).
+use agentranch::{
+    config::Actor,
+    core::remote_ledger::reconcile_views,
+    core::remote_sessions::{restore, QueryReport, RemoteSessions, SessionView},
+    core::service::{remote_session_command, UiCommand},
+    core::store::{RemoteRunAdmission, Store},
+};
+use std::cell::Cell;
+use std::path::Path;
+
+const DEPLOYMENT: &str = "remote-session-reconnect";
+
+fn open(path: &Path) -> Store {
+    Store::open(path, DEPLOYMENT, &[]).unwrap()
+}
+
+fn view(id: &str, status: &str) -> SessionView {
+    SessionView {
+        id: id.into(),
+        label: "demo 会话".into(),
+        host: "10.0.0.5".into(),
+        port: 2202,
+        username: "dev".into(),
+        command: "cd /repo && claude".into(),
+        mode: "interactive".into(),
+        status: status.into(),
+        exit_code: None,
+        output: String::new(),
+        truncated: false,
+        detail: String::new(),
+    }
+}
+
+fn admission(id: &str) -> RemoteRunAdmission {
+    RemoteRunAdmission {
+        mode: "interactive".into(),
+        host: "10.0.0.5".into(),
+        port: 2202,
+        username: "dev".into(),
+        command: "cd /repo && claude".into(),
+        queued: false,
+        session_id: id.into(),
+        label: "demo 会话".into(),
+    }
+}
+
+fn no_tails(_id: &str, _offset: u64) -> Option<(u64, Vec<u8>)> {
+    None
+}
+
+fn report(state: &str, exit_code: Option<i32>) -> QueryReport {
+    QueryReport { state: state.into(), exit_code, tail: String::new() }
+}
+
+fn audits(path: &Path) -> Vec<String> {
+    let db = rusqlite::Connection::open(path).unwrap();
+    let bodies: Vec<String> = db
+        .prepare("SELECT body FROM audit ORDER BY seq")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    bodies
+}
+
+fn row(store: &mut Store, session_id: &str) -> agentranch::core::store::RemoteSessionRow {
+    store
+        .list_remote_sessions(500)
+        .unwrap()
+        .into_iter()
+        .find(|row| row.session_id == session_id)
+        .unwrap()
+}
+
+// ---------------------------------------------------------------------------
+// 1) an unexpected helper exit writes disconnected + run unknown once
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unexpected_exit_enters_disconnected_and_run_unknown() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("state/controller.sqlite");
+    let mut store = open(&path);
+    store
+        .admit_remote_run(&Actor::Local("gui".into()), "remote-session-v1", &admission("ao-1"), 1000)
+        .unwrap();
+
+    let query = |_id: &str| -> Result<QueryReport, anyhow::Error> { Err(anyhow::anyhow!("ssh unreachable")) };
+    let attach = |_id: &str| -> Result<(), anyhow::Error> { panic!("no attach is expected while the probe fails") };
+    let views = vec![view("ao-1", "disconnected")];
+    reconcile_views(&views, &no_tails, &query, &attach, &mut store, 1000).unwrap();
+
+    let row = row(&mut store, "ao-1");
+    assert_eq!(row.status, "disconnected", "the session row records the disconnect");
+    assert_eq!(row.reconnect_count, 1, "the failed probe counted as attempt 1");
+    assert_eq!(row.detail["next_retry_at"], 1001, "next retry backs off 1s");
+    let run = store.run(&row.run_id).unwrap();
+    assert_eq!(run.status, "unknown", "an unexplained exit leaves the run unknown");
+    assert!(audits(&path).iter().any(|body| body.contains("remote_session.unknown")), "audit names the unknown event");
+}
+
+// ---------------------------------------------------------------------------
+// 2) a live remote session is reattached without re-executing the command
+// ---------------------------------------------------------------------------
+
+#[test]
+fn auto_reconnect_attaches_without_reexecuting() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("state/controller.sqlite");
+    let mut store = open(&path);
+    store
+        .admit_remote_run(&Actor::Local("gui".into()), "remote-session-v1", &admission("ao-1"), 1000)
+        .unwrap();
+    let digest_before = row(&mut store, "ao-1").command_digest;
+
+    let attach_calls = Cell::new(0_u32);
+    let query = |_id: &str| -> Result<QueryReport, anyhow::Error> { Ok(report("running", None)) };
+    let attach = |_id: &str| -> Result<(), anyhow::Error> {
+        attach_calls.set(attach_calls.get() + 1);
+        Ok(())
+    };
+    let views = vec![view("ao-1", "disconnected")];
+    reconcile_views(&views, &no_tails, &query, &attach, &mut store, 1000).unwrap();
+
+    assert_eq!(attach_calls.get(), 1, "exactly one attach attempt");
+    let row = row(&mut store, "ao-1");
+    assert_eq!(row.status, "running", "the session row returns to running");
+    assert_eq!(row.reconnect_count, 1, "one successful reconnect");
+    assert_eq!(row.command_digest, digest_before, "the command was never re-admitted");
+    assert!(row.detail["next_retry_at"].is_null(), "no pending retry after a successful attach");
+    let run = store.run(&row.run_id).unwrap();
+    assert_eq!(run.status, "running", "the run returns to running");
+}
+
+// ---------------------------------------------------------------------------
+// 3) a finished remote task reports the real exit code into the ledger
+// ---------------------------------------------------------------------------
+
+#[test]
+fn query_exited_writes_terminal() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("state/controller.sqlite");
+    let mut store = open(&path);
+    for id in ["ao-ok", "ao-bad"] {
+        store
+            .admit_remote_run(&Actor::Local("gui".into()), "simple-task-v1", &admission(id), 1000)
+            .unwrap();
+    }
+    let query = |id: &str| -> Result<QueryReport, anyhow::Error> {
+        Ok(report("exited", Some(if id == "ao-ok" { 0 } else { 2 })))
+    };
+    let attach = |_id: &str| -> Result<(), anyhow::Error> { panic!("a finished task is never reattached") };
+    let views = vec![view("ao-ok", "disconnected"), view("ao-bad", "disconnected")];
+    reconcile_views(&views, &no_tails, &query, &attach, &mut store, 1000).unwrap();
+
+    for (id, expected) in [("ao-ok", "done"), ("ao-bad", "failed")] {
+        let row = row(&mut store, id);
+        assert_eq!(row.status, "exited");
+        let run = store.run(&row.run_id).unwrap();
+        assert_eq!(run.status, expected, "{id} maps the reported exit code to {expected}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4) not_found burns the retry budget, never fakes success
+// ---------------------------------------------------------------------------
+
+#[test]
+fn query_not_found_is_unknown_never_success() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("state/controller.sqlite");
+    let mut store = open(&path);
+    store
+        .admit_remote_run(&Actor::Local("gui".into()), "remote-session-v1", &admission("ao-1"), 1000)
+        .unwrap();
+
+    let calls = Cell::new(0_u32);
+    let query = |_id: &str| -> Result<QueryReport, anyhow::Error> {
+        calls.set(calls.get() + 1);
+        Ok(report("not_found", None))
+    };
+    let attach = |_id: &str| -> Result<(), anyhow::Error> { panic!("a missing session is never reattached") };
+    let views = vec![view("ao-1", "disconnected")];
+    reconcile_views(&views, &no_tails, &query, &attach, &mut store, 1000).unwrap();
+    reconcile_views(&views, &no_tails, &query, &attach, &mut store, 1001).unwrap();
+    reconcile_views(&views, &no_tails, &query, &attach, &mut store, 1004).unwrap();
+    reconcile_views(&views, &no_tails, &query, &attach, &mut store, 1010).unwrap();
+
+    assert_eq!(calls.get(), 3, "three probes total; the fourth reconcile must not probe");
+    let row = row(&mut store, "ao-1");
+    assert_eq!(row.reconnect_count, 3);
+    assert_eq!(row.status, "unknown");
+    let run = store.run(&row.run_id).unwrap();
+    assert_eq!(run.status, "unknown", "a vanished session is never reported as success");
+    assert!(audits(&path).iter().any(|body| body.contains("remote_session.unknown")));
+}
+
+// ---------------------------------------------------------------------------
+// 5) manual query/reconnect/abandon respect the run's state
+// ---------------------------------------------------------------------------
+
+#[test]
+fn manual_commands_respect_state() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("state/controller.sqlite");
+    let mut store = open(&path);
+    let sessions = RemoteSessions::with_paths(Path::new("missing-python").into(), Path::new("missing-helper").into());
+    let now = 1000_u64;
+
+    let run = store
+        .admit_remote_run(&Actor::Local("gui".into()), "remote-session-v1", &admission("ao-done"), 1000)
+        .unwrap();
+    store.remote_session_transition(&run.id, "exited", None, Some(0), 1000).unwrap();
+    assert!(remote_session_command(&mut store, &sessions, UiCommand::RemoteSessionQuery { run_id: run.id.clone() }, now).is_err());
+    assert!(remote_session_command(&mut store, &sessions, UiCommand::RemoteSessionReconnect { run_id: run.id.clone() }, now).is_err());
+    assert!(remote_session_command(
+        &mut store,
+        &sessions,
+        UiCommand::RemoteSessionAbandon { run_id: run.id.clone(), reason: "反正也结束了".into() },
+        now
+    )
+    .is_err(), "terminal runs are never abandoned again");
+
+    let unknown = store
+        .admit_remote_run(&Actor::Local("gui".into()), "remote-session-v1", &admission("ao-unknown"), 1000)
+        .unwrap();
+    store.remote_session_transition(&unknown.id, "disconnected", None, None, 1000).unwrap();
+    assert!(remote_session_command(
+        &mut store,
+        &sessions,
+        UiCommand::RemoteSessionAbandon { run_id: unknown.id.clone(), reason: "   ".into() },
+        now
+    )
+    .is_err(), "a reason is required");
+    assert!(remote_session_command(
+        &mut store,
+        &sessions,
+        UiCommand::RemoteSessionAbandon { run_id: unknown.id.clone(), reason: "x".repeat(513) },
+        now
+    )
+    .is_err(), "the reason is bounded at 512");
+    let abandoned = remote_session_command(
+        &mut store,
+        &sessions,
+        UiCommand::RemoteSessionAbandon { run_id: unknown.id.clone(), reason: "会话已无接管价值".into() },
+        now,
+    )
+    .unwrap();
+    assert_eq!(abandoned["status"], "abandoned");
+    assert_eq!(store.run(&unknown.id).unwrap().status, "abandoned");
+    assert!(audits(&path).iter().any(|body| body.contains("run.abandon")));
+}
+
+// ---------------------------------------------------------------------------
+// 6) a manager restart re-arms non-terminal sessions without spawning anything
+// ---------------------------------------------------------------------------
+
+#[test]
+fn restore_loads_nonterminal_rows_without_spawning() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("state/controller.sqlite");
+    let mut store = open(&path);
+    let running = store
+        .admit_remote_run(&Actor::Local("gui".into()), "remote-session-v1", &admission("ao-live"), 1000)
+        .unwrap();
+    let unknown = store
+        .admit_remote_run(&Actor::Local("gui".into()), "remote-session-v1", &admission("ao-gone"), 1000)
+        .unwrap();
+    store.remote_session_transition(&unknown.id, "unknown", Some("ao-key-gone"), None, 1000).unwrap();
+
+    let sessions = RemoteSessions::with_paths(Path::new("missing-python").into(), Path::new("missing-helper").into());
+    restore(&sessions, &store).unwrap();
+
+    let views = sessions.views();
+    assert_eq!(views.len(), 2, "both non-terminal rows return as entries");
+    let live = views.iter().find(|v| v.id == "ao-live").unwrap();
+    assert_eq!(live.status, "disconnected", "a running row restarts as disconnected");
+    assert_eq!(live.host, "10.0.0.5");
+    assert_eq!(live.mode, "interactive");
+    let gone = views.iter().find(|v| v.id == "ao-gone").unwrap();
+    assert_eq!(gone.status, "unknown");
+    assert!(sessions.tail_since("ao-live", 0).is_none(), "restored logs start empty");
+    let _ = running;
+    // Terminal rows must not return.
+    store.remote_session_transition(&running.id, "exited", None, Some(0), 1100).unwrap();
+    let other = RemoteSessions::with_paths(Path::new("missing-python").into(), Path::new("missing-helper").into());
+    restore(&other, &store).unwrap();
+    let views = other.views();
+    assert_eq!(views.len(), 1, "terminal runs are not restored");
+    assert_eq!(views[0].id, "ao-gone");
+}
+
+// ---------------------------------------------------------------------------
+// 7) attach/query frames accept command-less specs (restored rows carry no
+//    command text — the ledger stores a digest only)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn attach_and_query_frames_accept_command_less_specs() {
+    use agentranch::core::remote_sessions::{SessionSpec, build_frame, build_frame_with};
+    let spec = SessionSpec {
+        label: "demo 会话".into(),
+        host: "10.0.0.5".into(),
+        port: 2202,
+        username: "dev".into(),
+        password: "secret".into(),
+        known_hosts: String::new(),
+        command: String::new(),
+        cols: 120,
+        rows: 36,
+        mode: "interactive".into(),
+    };
+    assert!(build_frame(&spec).is_err(), "starting a session still requires a command");
+    assert!(build_frame_with(&spec, "ao-1234abcd", "attach").is_ok());
+    assert!(build_frame_with(&spec, "ao-1234abcd", "query").is_ok());
+    assert!(build_frame_with(&spec, "ao-1234abcd", "new").is_err());
+}

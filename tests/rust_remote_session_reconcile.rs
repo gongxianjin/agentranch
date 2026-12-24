@@ -58,6 +58,16 @@ fn no_tails(_id: &str, _offset: u64) -> Option<(u64, Vec<u8>)> {
     None
 }
 
+/// Task 6 fixtures: the driver's one-shot query probe and attach step, stubbed
+/// for the Task 4 tests (probe fails closed, attach never runs).
+fn query_not_found(_id: &str) -> Result<agentranch::core::remote_sessions::QueryReport, anyhow::Error> {
+    Ok(agentranch::core::remote_sessions::QueryReport { state: "not_found".into(), exit_code: None, tail: String::new() })
+}
+
+fn attach_noop(_id: &str) -> Result<(), anyhow::Error> {
+    Ok(())
+}
+
 fn rows_by_session(store: &mut Store) -> HashMap<String, (String, String, u64)> {
     store
         .list_remote_sessions(500)
@@ -80,7 +90,7 @@ fn reconcile_admits_unknown_session() {
         view("ao-1", "interactive", "running", None),
         view("ao-2", "simple_task", "queued", None),
     ];
-    reconcile_views(&views, &no_tails, &mut store, 1000).unwrap();
+    reconcile_views(&views, &no_tails, &query_not_found, &attach_noop, &mut store, 1000).unwrap();
 
     let rows = rows_by_session(&mut store);
     assert_eq!(rows.len(), 2);
@@ -109,7 +119,7 @@ fn reconcile_admits_unknown_session() {
     drop(db);
 
     // The same session ids reconcile again without creating more runs.
-    reconcile_views(&views, &no_tails, &mut store, 1100).unwrap();
+    reconcile_views(&views, &no_tails, &query_not_found, &attach_noop, &mut store, 1100).unwrap();
     let db = readback(&path);
     let count: i64 = db
         .query_row("SELECT count(*) FROM runs", [], |r| r.get(0))
@@ -140,7 +150,7 @@ fn reconcile_streams_output_and_advances_watermark() {
         }
     };
     let views = vec![view("ao-1", "interactive", "running", None)];
-    reconcile_views(&views, &tails, &mut store, 1000).unwrap();
+    reconcile_views(&views, &tails, &query_not_found, &attach_noop, &mut store, 1000).unwrap();
 
     let db = readback(&path);
     let (rows, seq): (i64, i64) = db
@@ -163,7 +173,7 @@ fn reconcile_streams_output_and_advances_watermark() {
     drop(db);
     assert_eq!(seen.borrow().clone(), vec![0], "first read starts at byte 0");
 
-    reconcile_views(&views, &tails, &mut store, 1100).unwrap();
+    reconcile_views(&views, &tails, &query_not_found, &attach_noop, &mut store, 1100).unwrap();
     assert_eq!(seen.borrow().clone(), vec![0, 100], "second read resumes at the persisted watermark");
     let db = readback(&path);
     let rows: i64 = db
@@ -195,7 +205,7 @@ fn reconcile_maps_terminal_statuses() {
         view("ao-stop", "interactive", "stopped", None),
         view("ao-fail", "interactive", "failed", Some(1)),
     ];
-    reconcile_views(&views, &no_tails, &mut store, 1100).unwrap();
+    reconcile_views(&views, &no_tails, &query_not_found, &attach_noop, &mut store, 1100).unwrap();
 
     let rows = rows_by_session(&mut store);
     for (id, expected) in [("ao-exit", "done"), ("ao-stop", "cancelled"), ("ao-fail", "failed")] {
@@ -241,7 +251,7 @@ fn reconcile_does_not_touch_ao_runs() {
     let before = store.run(&ao.id).unwrap();
 
     let views = vec![view("ao-1", "interactive", "running", None)];
-    reconcile_views(&views, &no_tails, &mut store, 1100).unwrap();
+    reconcile_views(&views, &no_tails, &query_not_found, &attach_noop, &mut store, 1100).unwrap();
 
     let after = store.run(&ao.id).unwrap();
     assert_eq!(

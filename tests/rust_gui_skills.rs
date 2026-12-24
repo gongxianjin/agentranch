@@ -261,7 +261,7 @@ fn handle(root: &std::path::Path) -> ServiceHandle {
             state_dir: root.join("state"),
             worker_exe: root.join("unused.exe"),
             gateway_key: None,
-            gateway_model_token: None,
+            gateway_model_token: None, remote_sessions: None,
         },
         Arc::new(|| {}),
     )

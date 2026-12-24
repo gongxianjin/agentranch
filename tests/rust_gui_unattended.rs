@@ -188,7 +188,7 @@ fn unattended_gui_reaches_admitted_deliverable() {
 
     let ctx = egui::Context::default();
     let mut app = desktop::Workbench::new_with_provisioner_and_factory(
-        ServiceOptions { mode: Mode::Real, state_dir: state_dir.clone(), worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None },
+        ServiceOptions { mode: Mode::Real, state_dir: state_dir.clone(), worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None, remote_sessions: None },
         &ctx,
         Box::new(PinnedProvisioner {
             helper: package.join("tools/paramiko_provision.py"),

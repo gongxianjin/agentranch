@@ -191,11 +191,20 @@ pub enum UiCommand {
  // Manager-local only: skill input is an upload-only HTTP surface and these
  // never cross the daemon bridge (see `api::contract::encode_command`).
  SkillsList,SkillDetail{id:String},SkillImport{path:PathBuf},SkillDelete{id:String},ProjectSkills{project_id:String},ProjectSkillsBind{project_id:String,skills:Vec<(String,bool)>},
+ // Manager-local only (P2): manual remote-session operations. They talk to the
+ // in-process PTY runtime and the local ledger; the HTTP command channel
+ // refuses to encode them, exactly like the skill commands above.
+ RemoteSessionQuery{run_id:String},RemoteSessionReconnect{run_id:String},RemoteSessionAbandon{run_id:String,reason:String},
 }
 /// True for the manager-local skill commands. They read a local ZIP path or
 /// the local project store, so they must not be reachable from the HTTP
 /// command channel.
 pub fn is_skill_command(command:&UiCommand)->bool{matches!(command,UiCommand::SkillsList|UiCommand::SkillDetail{..}|UiCommand::SkillImport{..}|UiCommand::SkillDelete{..}|UiCommand::ProjectSkills{..}|UiCommand::ProjectSkillsBind{..})}
+/// True for the manager-local remote-session commands (query / reconnect /
+/// abandon). Deliberately not part of `is_skill_command`: the HTTP client's
+/// skill router would `unreachable!()` on them — the two predicates route to
+/// different handlers and stay separate.
+pub fn is_remote_session_command(command:&UiCommand)->bool{matches!(command,UiCommand::RemoteSessionQuery{..}|UiCommand::RemoteSessionReconnect{..}|UiCommand::RemoteSessionAbandon{..})}
 /// Why a submit produced no request id. `Busy` = known non-acceptance (queue
 /// full / refused by policy / malformed): safe to retry later, the backend is
 /// fine. `Stopped` = the backend really is shutting down. `AcceptanceUnknown` =
@@ -877,6 +886,16 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
       }
       }
      }
+    }else if is_remote_session_command(&request.command) {
+     // Manager-local remote-session commands: they drive the in-process PTY
+     // runtime and the local ledger; the HTTP command channel refuses to
+     // encode them (encode_command Err), exactly like the skill commands.
+     let action=(||->Result<Value>{
+      let sessions=shared.remote_sessions.as_ref().context("remote sessions runtime is unavailable in this process")?;
+      if projects.is_none(){projects=Some(super::projects::Projects::open(&options.state_dir)?);}
+      remote_session_command(projects.as_mut().context("project state unavailable")?.ledger(),sessions,request.command,clock())
+     })();
+     action.map_err(|e|error("remote_session_rejected",&format!("{e:#}"),"确认会话存在且未到终态；终态会话不再接受查询/重连/放弃操作"))
     }else if is_skill_command(&request.command) {
      // Manager-local skill commands: they read a local ZIP or the local store,
      // so the HTTP command channel refuses to encode them and the manager
@@ -1120,6 +1139,48 @@ fn known_project(projects:&mut Option<super::projects::Projects>,state:&Path,pro
 /// a local path; the store, not this function, owns every bundle rule. Detail
 /// and preview read through the verified reader, so a tampered file is refused
 /// instead of displayed. Deletion is refused while a project binds the version.
+/// Execute one manual remote-session command against the local ledger and the
+/// in-process PTY runtime. Terminal runs are rejected before any runtime call;
+/// a manual query on a live session is read-only, and the terminal outcomes it
+/// observes (exited / not_found / unknown) are written straight into the
+/// ledger. A manual reconnect is one synchronous attach — the command text is
+/// never executed again.
+pub fn remote_session_command(store:&mut Store,sessions:&super::remote_sessions::RemoteSessions,command:UiCommand,now:u64)->Result<Value>{
+ let run_id=match &command{
+  UiCommand::RemoteSessionQuery{run_id}|UiCommand::RemoteSessionReconnect{run_id}|UiCommand::RemoteSessionAbandon{run_id,..}=>run_id.clone(),
+  _=>anyhow::bail!("not a remote session command"),
+ };
+ let row=store.remote_session_row(&run_id)?;
+ let run=store.run(&row.run_id)?;
+ ensure!(!super::store::is_terminal_status(&run.status),"remote session run is already terminal ({})",run.status);
+ match command{
+  UiCommand::RemoteSessionQuery{..}=>{
+   let report=sessions.query_remote(&row.session_id)?;
+   let status=match report.state.as_str(){
+    "exited"=>store.remote_session_transition(&row.run_id,"exited",row.remote_session_id.as_deref(),report.exit_code,now)?.status,
+    "not_found"=>store.remote_session_transition(&row.run_id,"unknown",row.remote_session_id.as_deref(),None,now)?.status,
+    "unknown"=>{store.set_remote_non_reattachable(&row.run_id,now)?;store.remote_session_transition(&row.run_id,"unknown",row.remote_session_id.as_deref(),None,now)?.status}
+    _=>run.status.clone(),
+   };
+   Ok(json!({"run_id":row.run_id,"state":report.state,"exit_code":report.exit_code,"tail":report.tail,"run_status":status}))
+  }
+  UiCommand::RemoteSessionReconnect{..}=>{
+   sessions.attach(&row.session_id)?;
+   let run=store.remote_session_transition(&row.run_id,"running",row.remote_session_id.as_deref(),None,now)?;
+   store.remote_session_reconnected(&row.run_id,now)?;
+   Ok(json!({"run_id":row.run_id,"state":"running","run_status":run.status}))
+  }
+  UiCommand::RemoteSessionAbandon{reason,..}=>{
+   let run=store.abandon_remote_run(&Actor::Local(super::remote_ledger::REMOTE_SESSIONS_ACTOR.into()),&row.run_id,&reason,now)?;
+   // The session runtime may not hold this entry (restored rows, restart);
+   // the ledger is already terminal so a failed stop is harmless.
+   let _=sessions.stop(&row.session_id);
+   Ok(serde_json::to_value(&run)?)
+  }
+  _=>unreachable!("remote session command dispatch"),
+ }
+}
+
 fn skill_command(state:&Path,projects:&mut Option<super::projects::Projects>,command:UiCommand,now:u64)->Result<Value>{
  use super::skills;
  let root=state;

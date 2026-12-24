@@ -94,7 +94,7 @@ impl Fixture {
 
     fn start(&self) -> ServiceHandle {
         ServiceHandle::spawn(ServiceOptions { mode: Mode::Real, state_dir: self.state.clone(),
-            worker_exe: self.state.join("absent-local-fixture.exe"), gateway_key: None, gateway_model_token: None }, Arc::new(|| {})).unwrap()
+            worker_exe: self.state.join("absent-local-fixture.exe"), gateway_key: None, gateway_model_token: None, remote_sessions: None }, Arc::new(|| {})).unwrap()
     }
 
     fn decision(&self) -> UiCommand {
@@ -274,7 +274,7 @@ fn real_decide_never_falls_back_to_local_fixture() {
     let root = tempfile::tempdir().unwrap();
     let state = root.path().join("must-not-be-created");
     let mut handle = ServiceHandle::spawn(ServiceOptions { mode: Mode::Real, state_dir: state.clone(),
-        worker_exe: root.path().join("absent-worker.exe"), gateway_key: None, gateway_model_token: None }, Arc::new(|| {})).unwrap();
+        worker_exe: root.path().join("absent-worker.exe"), gateway_key: None, gateway_model_token: None, remote_sessions: None }, Arc::new(|| {})).unwrap();
     let result = reply(&mut handle, UiCommand::Decide { run_id: "fixture-run".into(), attempt: 1,
         session: "fixture-session".into(), request_id: "fixture-request".into(), generation: 1,
         scope_hash: "fixture-scope".into(), decision_id: "allow_once".into() });

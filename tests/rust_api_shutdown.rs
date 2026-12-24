@@ -56,8 +56,9 @@ fn initial_snapshot() -> AppSnapshot {
         projects: vec![],
         gateway: None,
         provision_ledger: None,
-    }
+        remote_sessions: Vec::new(),
 }
+    }
 
 fn stopped_error() -> ServiceError {
     ServiceError {

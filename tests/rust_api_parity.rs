@@ -41,7 +41,7 @@ const PROJECT_KEYS: [&str; 17] = [
 ];
 
 fn options(state_dir: PathBuf) -> ServiceOptions {
-    ServiceOptions { mode: Mode::Real, state_dir, worker_exe: PathBuf::from(env!("CARGO_BIN_EXE_aw-cli")), gateway_key: None, gateway_model_token: None }
+    ServiceOptions { mode: Mode::Real, state_dir, worker_exe: PathBuf::from(env!("CARGO_BIN_EXE_aw-cli")), gateway_key: None, gateway_model_token: None, remote_sessions: None }
 }
 
 fn wait_result(backend: &mut dyn Backend, request_id: u64) -> agentranch::core::service::CommandResult {

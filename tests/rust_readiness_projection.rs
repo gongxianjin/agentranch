@@ -115,7 +115,7 @@ fn real_service_projects_configured_node_and_readiness_blocker_without_fixture_f
     drop(projects);
 
     let mut service = ServiceHandle::spawn(ServiceOptions {
-        mode: Mode::Real, state_dir: workflow, worker_exe: temp.path().join("unused.exe"), gateway_key: None, gateway_model_token: None,
+        mode: Mode::Real, state_dir: workflow, worker_exe: temp.path().join("unused.exe"), gateway_key: None, gateway_model_token: None, remote_sessions: None,
     }, Arc::new(|| {})).unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {

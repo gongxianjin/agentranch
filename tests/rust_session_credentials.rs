@@ -108,7 +108,7 @@ fn close_before_dispatch_registration_rejects_factory_and_store_work() {
         state_dir: root.path().join("ui"),
         worker_exe: "unused.exe".into(),
         gateway_key: Some(KEY.to_vec()),
-        gateway_model_token: Some(TOKEN.to_vec()),
+        gateway_model_token: Some(TOKEN.to_vec()), remote_sessions: None,
     }, Arc::new(|| {}), Box::new(agentranch::core::provision::BundledProvisioner), factory, hook).unwrap();
     let configure = service.try_submit(UiCommand::GatewayConfigure { config_path }).unwrap();
     assert!(wait_for(&mut service, configure).result.is_ok());
@@ -144,7 +144,7 @@ fn close_during_gateway_configure_publication_rejects_install() {
         state_dir: root.path().join("ui"),
         worker_exe: "unused.exe".into(),
         gateway_key: Some(KEY.to_vec()),
-        gateway_model_token: Some(TOKEN.to_vec()),
+        gateway_model_token: Some(TOKEN.to_vec()), remote_sessions: None,
     }, Arc::new(|| {}), Box::new(agentranch::core::provision::BundledProvisioner), factory, hook).unwrap();
     let configure = service.try_submit(UiCommand::GatewayConfigure { config_path }).unwrap();
     entered.wait();
@@ -171,7 +171,7 @@ fn session_credentials_debug_and_snapshot_are_redacted() {
         state_dir: root.path().join("ui"),
         worker_exe: "unused.exe".into(),
         gateway_key: Some(KEY.to_vec()),
-        gateway_model_token: Some(TOKEN.to_vec()),
+        gateway_model_token: Some(TOKEN.to_vec()), remote_sessions: None,
     };
     let options_debug = format!("{options:?}");
     assert!(!options_debug.contains("PRIVATE-KEY-SYNTHETIC"));
@@ -201,7 +201,7 @@ fn idle_service_tick_clears_expired_credentials_before_next_dispatch() {
         state_dir: root.path().join("ui"),
         worker_exe: "unused.exe".into(),
         gateway_key: Some(KEY.to_vec()),
-        gateway_model_token: Some(TOKEN.to_vec()),
+        gateway_model_token: Some(TOKEN.to_vec()), remote_sessions: None,
     }, Arc::new(|| {}), {
         let now = now.clone();
         Arc::new(move || now.load(Ordering::Acquire))
@@ -231,7 +231,7 @@ fn disconnect_waits_for_in_flight_transport_cleanup_without_releasing_unknown_as
         state_dir: root.path().join("ui"),
         worker_exe: "unused.exe".into(),
         gateway_key: Some(KEY.to_vec()),
-        gateway_model_token: Some(TOKEN.to_vec()),
+        gateway_model_token: Some(TOKEN.to_vec()), remote_sessions: None,
     }, Arc::new(|| {}), Arc::new(|| 100), factory).unwrap();
     let configure = service.try_submit(UiCommand::GatewayConfigure { config_path }).unwrap();
     wait_for(&mut service, configure).result.unwrap();
@@ -277,7 +277,7 @@ fn closing_or_timeout_clears_credentials() {    let mut credentials = SessionCre
         state_dir: root.path().join("ui"),
         worker_exe: "unused.exe".into(),
         gateway_key: Some(KEY.to_vec()),
-        gateway_model_token: Some(TOKEN.to_vec()),
+        gateway_model_token: Some(TOKEN.to_vec()), remote_sessions: None,
     }, Arc::new(|| {})).unwrap();
     let configure = service.try_submit(UiCommand::GatewayConfigure { config_path }).unwrap();
     wait_for(&mut service, configure).result.unwrap();

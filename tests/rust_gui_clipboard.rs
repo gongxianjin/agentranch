@@ -15,7 +15,7 @@ fn app(context: &egui::Context) -> desktop::Workbench {
             state_dir,
             worker_exe: "unused.exe".into(),
             gateway_key: None,
-            gateway_model_token: None,
+            gateway_model_token: None, remote_sessions: None,
         },
         context,
     )

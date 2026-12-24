@@ -9,13 +9,17 @@ use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-use super::remote_sessions::{RemoteSessions, SessionView};
+use super::remote_sessions::{QueryReport, RemoteSessions, SessionView};
 use super::store::{RemoteRunAdmission, RemoteSessionRow, Store};
 use crate::config::Actor;
 
 /// The manager-local actor owning remote session runs, same convention as the
 /// `native-readiness` probe runs.
-const REMOTE_SESSIONS_ACTOR: &str = "native-sessions";
+pub const REMOTE_SESSIONS_ACTOR: &str = "native-sessions";
+
+/// Reconnect attempts per disconnect before the session is parked as
+/// `unknown` (backoff 1s / 3s / 10s).
+pub const RECONNECT_MAX_ATTEMPTS: u64 = 3;
 
 /// One ledger-backed remote session row for the snapshot / session page.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -55,9 +59,19 @@ fn template_for(mode: &str) -> Result<&'static str> {
 }
 
 /// Admit unknown sessions, stream new output, and mirror status changes into
-/// the unified ledger. Idempotent per tick: known sessions with no change and
-/// no growth write nothing.
-pub fn reconcile_views(views: &[SessionView], tails: TailFn, store: &mut Store, now: u64) -> Result<()> {
+/// the unified ledger. A `disconnected` view drives the bounded reconnect
+/// state machine: probe the remote session once (`query`), attach a live one,
+/// record a real exit code, or schedule the next attempt (1s/3s/10s backoff,
+/// at most [`RECONNECT_MAX_ATTEMPTS`] probes per disconnect). Idempotent per
+/// tick: known sessions with no change and no growth write nothing.
+pub fn reconcile_views(
+    views: &[SessionView],
+    tails: TailFn,
+    query: &dyn Fn(&str) -> Result<QueryReport>,
+    attach: &dyn Fn(&str) -> Result<()>,
+    store: &mut Store,
+    now: u64,
+) -> Result<()> {
     if views.is_empty() { return Ok(()); }
     let existing: HashMap<String, RemoteSessionRow> = store
         .list_remote_sessions(500)?
@@ -107,6 +121,10 @@ pub fn reconcile_views(views: &[SessionView], tails: TailFn, store: &mut Store, 
             }
             store.set_remote_output_watermark(&row.run_id, total, now)?;
         }
+        if view.status == "disconnected" {
+            drive_reconnect(&row, &view, query, attach, store, now)?;
+            continue;
+        }
         if row.status != view.status {
             store.remote_session_transition(&row.run_id, &view.status, row.remote_session_id.as_deref(), view.exit_code, now)?;
         }
@@ -114,10 +132,86 @@ pub fn reconcile_views(views: &[SessionView], tails: TailFn, store: &mut Store, 
     Ok(())
 }
 
-/// Runtime wrapper: reconcile what the live PTY registry currently shows.
+/// One reconnect decision for a disconnected session. Writes
+/// `disconnected`/`unknown` once, then probes: a live session is reattached
+/// (never re-executed), a finished one reports its real exit code, a missing
+/// one burns a retry (until the attempt budget is spent and the run parks as
+/// `unknown`), and a worker without tmux is latched non-reattachable.
+fn drive_reconnect(
+    row: &RemoteSessionRow,
+    view: &SessionView,
+    query: &dyn Fn(&str) -> Result<QueryReport>,
+    attach: &dyn Fn(&str) -> Result<()>,
+    store: &mut Store,
+    now: u64,
+) -> Result<()> {
+    if row.status != "disconnected" && row.status != "unknown" {
+        store.remote_session_transition(&row.run_id, "disconnected", row.remote_session_id.as_deref(), view.exit_code, now)?;
+    }
+    if row.detail["non_reattachable"].as_bool().unwrap_or(false) { return Ok(()); }
+    let count = row.reconnect_count;
+    if count >= RECONNECT_MAX_ATTEMPTS { return Ok(()); }
+    let next_retry = row.detail["next_retry_at"].as_u64().unwrap_or(0);
+    if now < next_retry { return Ok(()); }
+    match query(&view.id) {
+        Ok(report) if report.state == "running" => {
+            if attach(&view.id).is_ok() {
+                store.remote_session_transition(&row.run_id, "running", row.remote_session_id.as_deref(), None, now)?;
+                store.remote_session_reconnected(&row.run_id, now)?;
+            } else {
+                schedule_reconnect_retry(store, row, count, now)?;
+            }
+        }
+        Ok(report) if report.state == "exited" => {
+            store.remote_session_transition(&row.run_id, "exited", row.remote_session_id.as_deref(), report.exit_code, now)?;
+        }
+        Ok(report) if report.state == "not_found" => {
+            store.remote_session_transition(&row.run_id, "unknown", row.remote_session_id.as_deref(), None, now)?;
+            schedule_reconnect_retry(store, row, count, now)?;
+        }
+        Ok(report) if report.state == "unknown" => {
+            store.set_remote_non_reattachable(&row.run_id, now)?;
+            store.remote_session_transition(&row.run_id, "unknown", row.remote_session_id.as_deref(), None, now)?;
+        }
+        Ok(_) => {}
+        Err(_) => schedule_reconnect_retry(store, row, count, now)?,
+    }
+    Ok(())
+}
+
+/// Book one failed probe: backoff 1s/3s/10s until [`RECONNECT_MAX_ATTEMPTS`]
+/// is reached, then park the run as `unknown` and stop probing.
+fn schedule_reconnect_retry(store: &mut Store, row: &RemoteSessionRow, count: u64, now: u64) -> Result<()> {
+    let next = count + 1;
+    if next >= RECONNECT_MAX_ATTEMPTS {
+        store.set_remote_retry_state(&row.run_id, RECONNECT_MAX_ATTEMPTS, now.saturating_add(10), now)?;
+        store.remote_session_transition(&row.run_id, "unknown", row.remote_session_id.as_deref(), None, now)?;
+    } else {
+        let backoff = [1_u64, 3, 10][(next - 1).min(2) as usize];
+        store.set_remote_retry_state(&row.run_id, next, now.saturating_add(backoff), now)?;
+    }
+    Ok(())
+}
+
+/// Runtime wrapper: backfill the ledger identity the first time a live helper
+/// reports it, then reconcile what the PTY registry currently shows.
 pub fn reconcile(sessions: &RemoteSessions, store: &mut Store, now: u64) -> Result<()> {
+    for row in store.list_remote_sessions(500)? {
+        if row.remote_session_id.is_none() {
+            if let Some(key) = sessions.session_key(&row.session_id) {
+                store.set_remote_session_identity(&row.run_id, &key, now)?;
+            }
+        }
+    }
     let views = sessions.views();
-    reconcile_views(&views, &|id: &str, offset: u64| sessions.tail_since(id, offset), store, now)
+    reconcile_views(
+        &views,
+        &|id: &str, offset: u64| sessions.tail_since(id, offset),
+        &|id: &str| sessions.query_remote(id),
+        &|id: &str| sessions.attach(id),
+        store,
+        now,
+    )
 }
 
 /// Project ledger rows (+ run statuses) for the snapshot. A row whose run has

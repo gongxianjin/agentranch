@@ -79,7 +79,7 @@ fn spawn_service(root: &tempfile::TempDir, with_credentials: bool) -> ServiceHan
         state_dir: root.path().join("ui"),
         worker_exe: "unused.exe".into(),
         gateway_key: with_credentials.then(|| b"07".repeat(32)),
-        gateway_model_token: with_credentials.then(|| b"sk-synthetic-token".to_vec()),
+        gateway_model_token: with_credentials.then(|| b"sk-synthetic-token".to_vec()), remote_sessions: None,
     }, Arc::new(|| {})).unwrap()
 }
 
@@ -168,7 +168,7 @@ fn project_dispatch_without_token_is_rejected_before_any_run() {
         state_dir: root.path().join("ui"),
         worker_exe: "unused.exe".into(),
         gateway_key: Some(b"07".repeat(32)),
-        gateway_model_token: None,
+        gateway_model_token: None, remote_sessions: None,
     }, Arc::new(|| {})).unwrap();
     let configure = service.try_submit(UiCommand::GatewayConfigure { config_path: path }).unwrap();
     wait_for(&mut service, configure).result.unwrap();

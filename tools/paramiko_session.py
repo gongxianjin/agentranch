@@ -226,6 +226,22 @@ def _relay_pty(client, command: str, cols: int, rows: int) -> None:
         time.sleep(0.05)
 
 
+def resolve_command(metadata: dict, resume: str) -> str:
+    """Return the sanitized command text, or "" when absent.
+
+    `attach`/`query` readdress a live session and never run the command: a
+    manager restarted since `new` reconstructs the frame from the ledger,
+    which stores a command digest only, so the command may be empty there.
+    Only `new` requires one.
+    """
+    command = metadata.get("command")
+    if not isinstance(command, str) or len(command) > 8192 or "\n" in command or "\0" in command:
+        command = ""
+    if resume == "new" and not command:
+        raise ValueError("remote command is required")
+    return command
+
+
 def main() -> int:
     try:
         metadata, password = read_frame(sys.stdin.buffer)
@@ -236,7 +252,7 @@ def main() -> int:
         if type(port) is not int or not 1 <= port <= 65535:
             raise ValueError("invalid session port")
         user = _require_str(metadata, "user", 256)
-        command = _require_str(metadata, "command", 8192)
+        command = resolve_command(metadata, resume)
         known_hosts = metadata.get("known_hosts") or ""
         cols = metadata.get("cols", 120)
         rows = metadata.get("rows", 36)

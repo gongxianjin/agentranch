@@ -121,7 +121,7 @@ fn restart_recovery_rejects_ambiguous_or_escaped_ledger() {
         state_dir: root.path().to_path_buf(),
         worker_exe: PathBuf::from("unused.exe"),
         gateway_key: None,
-        gateway_model_token: None,
+        gateway_model_token: None, remote_sessions: None,
     };
     let mut service = ServiceHandle::spawn(options, Arc::new(|| {})).unwrap();
     assert!(service.snapshot().gateway.is_none(), "recovery must never recreate a live gateway");
@@ -146,7 +146,7 @@ fn service_startup_recovers_non_secret_ledger_without_claiming_live_connection()
         state_dir: root.path().to_path_buf(),
         worker_exe: PathBuf::from("unused.exe"),
         gateway_key: None,
-        gateway_model_token: None,
+        gateway_model_token: None, remote_sessions: None,
     }, Arc::new(|| {})).unwrap();
     let deadline = Instant::now() + Duration::from_secs(2);
     while service.snapshot().provision_ledger.is_none() && Instant::now() < deadline {

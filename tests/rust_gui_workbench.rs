@@ -11,7 +11,7 @@ fn workbench_viewport() -> egui::Rect {
 
 fn app(state: &Path, mode: Mode) -> (desktop::Workbench, egui::Context) {
     let ctx = egui::Context::default();
-    let app = desktop::Workbench::new(ServiceOptions { mode, state_dir: state.into(), worker_exe: env!("CARGO_BIN_EXE_aw-cli").into(), gateway_key: None, gateway_model_token: None }, &ctx).unwrap();
+    let app = desktop::Workbench::new(ServiceOptions { mode, state_dir: state.into(), worker_exe: env!("CARGO_BIN_EXE_aw-cli").into(), gateway_key: None, gateway_model_token: None, remote_sessions: None }, &ctx).unwrap();
     (app, ctx)
 }
 fn wait(app: &mut desktop::Workbench, predicate: impl Fn(&agentranch::core::service::AppSnapshot) -> bool) {
@@ -583,7 +583,7 @@ fn new_with_backend_falls_back_to_inproc_when_no_daemon_or_api() {
     let state = root.path().join("real");
     let ctx = egui::Context::default();
     let mut app = desktop::Workbench::new_with_backend_for_test(
-        ServiceOptions { mode: Mode::Real, state_dir: state, worker_exe: env!("CARGO_BIN_EXE_aw-cli").into(), gateway_key: None, gateway_model_token: None },
+        ServiceOptions { mode: Mode::Real, state_dir: state, worker_exe: env!("CARGO_BIN_EXE_aw-cli").into(), gateway_key: None, gateway_model_token: None, remote_sessions: None },
         None, false, &ctx,
     ).unwrap();
     let snapshot = app.snapshot();
@@ -601,7 +601,7 @@ fn agentranch_backend_inproc_forces_inproc_even_with_a_stale_endpoint_file() {
         br#"{"schema":"api-endpoint/1","url":"http://127.0.0.1:1","pid":1,"started_at":0,"instance_id":"00000000-0000-0000-0000-000000000000"}"#).unwrap();
     let ctx = egui::Context::default();
     let mut app = desktop::Workbench::new_with_backend_for_test(
-        ServiceOptions { mode: Mode::Real, state_dir: state, worker_exe: env!("CARGO_BIN_EXE_aw-cli").into(), gateway_key: None, gateway_model_token: None },
+        ServiceOptions { mode: Mode::Real, state_dir: state, worker_exe: env!("CARGO_BIN_EXE_aw-cli").into(), gateway_key: None, gateway_model_token: None, remote_sessions: None },
         None, true, &ctx,
     ).unwrap();
     assert_eq!(app.snapshot().mode, Mode::Real);

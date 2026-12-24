@@ -152,7 +152,7 @@ fn project_work_submit_without_current_activation_is_blocked_before_store_admiss
         state_dir: state,
         worker_exe: "unused.exe".into(),
         gateway_key: None,
-        gateway_model_token: None,
+        gateway_model_token: None, remote_sessions: None,
     }, Arc::new(|| {})).unwrap();
     let request = service.try_submit(UiCommand::ProjectWorkSubmit { project_id: id }).unwrap();
     let result = wait_for(&mut service, request).result.unwrap_err();
@@ -172,7 +172,7 @@ fn config_only_gateway_cannot_grant_the_direct_submit_gate() {
     drop(projects);
 
     let mut service = ServiceHandle::spawn(ServiceOptions {
-        mode: Mode::Real, state_dir: state, worker_exe: "unused.exe".into(), gateway_key: Some(b"x".to_vec()), gateway_model_token: Some(b"token".to_vec()),
+        mode: Mode::Real, state_dir: state, worker_exe: "unused.exe".into(), gateway_key: Some(b"x".to_vec()), gateway_model_token: Some(b"token".to_vec()), remote_sessions: None,
     }, Arc::new(|| {})).unwrap();
     let configure = service.try_submit(UiCommand::GatewayConfigure { config_path: gateway_config(root.path()) }).unwrap();
     assert!(wait_for(&mut service, configure).result.is_ok());
@@ -210,7 +210,7 @@ fn unconfirmed_document_is_blocked_before_store_admission() {
     let calls = Arc::new(AtomicUsize::new(0));
     let factory = Arc::new(FixtureFactory { captured, calls: calls.clone(), outcome: FixtureOutcome::Done });
     let mut service = ServiceHandle::spawn_with_test_work_registration_hook(
-        ServiceOptions { mode: Mode::Real, state_dir: state.clone(), worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None },
+        ServiceOptions { mode: Mode::Real, state_dir: state.clone(), worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None, remote_sessions: None },
         Arc::new(|| {}), Box::new(FixtureProvisioner { bundle: bundle(root.path()) }), factory, Arc::new(|| {}),
     ).unwrap();
     let activate = service.try_submit(UiCommand::ProvisionWorker { request: request() }).unwrap();
@@ -382,7 +382,7 @@ fn streaming_service_with_final_barrier(root: &Path, release: Arc<AtomicBool>, f
     import_and_confirm(&mut projects, &id, "# Design\nSynthetic local stream only.\n");
     drop(projects);
     let mut service = ServiceHandle::spawn_with_test_work_registration_hook(
-        ServiceOptions { mode: Mode::Real, state_dir: state, worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None },
+        ServiceOptions { mode: Mode::Real, state_dir: state, worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None, remote_sessions: None },
         Arc::new(|| {}), Box::new(FixtureProvisioner { bundle: bundle(root) }), Arc::new(StreamingFactory { release, finish_release, fail }), Arc::new(|| {}),
     ).unwrap();
     let activate = service.try_submit(UiCommand::ProvisionWorker { request: request() }).unwrap();
@@ -943,7 +943,7 @@ fn streaming_service_with_an_earlier_project(root: &Path, release: Arc<AtomicBoo
     import_and_confirm(&mut projects, &id, "# Design\nSynthetic local stream only.\n");
     drop(projects);
     let mut service = ServiceHandle::spawn_with_test_work_registration_hook(
-        ServiceOptions { mode: Mode::Real, state_dir: state, worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None },
+        ServiceOptions { mode: Mode::Real, state_dir: state, worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None, remote_sessions: None },
         Arc::new(|| {}), Box::new(FixtureProvisioner { bundle: bundle(root) }), Arc::new(StreamingFactory { release, finish_release: None, fail: true }), Arc::new(|| {}),
     ).unwrap();
     let activate = service.try_submit(UiCommand::ProvisionWorker { request: request() }).unwrap();
@@ -1910,7 +1910,7 @@ impl GatewayTransportFactory for FixtureFactory {
 
 fn direct_service(root: &Path, factory: Arc<FixtureFactory>) -> ServiceHandle {
     ServiceHandle::spawn_with_test_work_registration_hook(
-        ServiceOptions { mode: Mode::Real, state_dir: root.join("ui"), worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None },
+        ServiceOptions { mode: Mode::Real, state_dir: root.join("ui"), worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None, remote_sessions: None },
         Arc::new(|| {}), Box::new(FixtureProvisioner { bundle: if root.join("bundle").exists() { root.join("bundle") } else { bundle(root) } }), factory, Arc::new(|| {}),
     ).unwrap()
 }
@@ -2145,7 +2145,7 @@ fn activated_direct_submit_captures_stored_identity_and_materializes_admitted_fi
     let calls = Arc::new(AtomicUsize::new(0));
     let factory = Arc::new(FixtureFactory { captured: captured.clone(), calls: calls.clone(), outcome: FixtureOutcome::Done });
     let mut service = ServiceHandle::spawn_with_test_work_registration_hook(
-        ServiceOptions { mode: Mode::Real, state_dir: state.clone(), worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None },
+        ServiceOptions { mode: Mode::Real, state_dir: state.clone(), worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None, remote_sessions: None },
         Arc::new(|| {}),
         Box::new(FixtureProvisioner { bundle: bundle(root.path()) }),
         factory,
@@ -2192,7 +2192,7 @@ fn activated_submit_with_eof_remains_unknown_and_retains_assignment() {
     let calls = Arc::new(AtomicUsize::new(0));
     let factory = Arc::new(FixtureFactory { captured, calls: calls.clone(), outcome: FixtureOutcome::Eof });
     let mut service = ServiceHandle::spawn_with_test_work_registration_hook(
-        ServiceOptions { mode: Mode::Real, state_dir: state, worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None },
+        ServiceOptions { mode: Mode::Real, state_dir: state, worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None, remote_sessions: None },
         Arc::new(|| {}), Box::new(FixtureProvisioner { bundle: bundle(root.path()) }), factory, Arc::new(|| {}),
     ).unwrap();
     let activate = service.try_submit(UiCommand::ProvisionWorker { request: request() }).unwrap();
@@ -2231,7 +2231,7 @@ fn project_work_submit_clears_expired_credentials_before_dispatch() {
         Arc::new(move || now.store(2_801, Ordering::SeqCst))
     };
     let mut service = ServiceHandle::spawn_with_clock_provisioner_factory_hook(
-        ServiceOptions { mode: Mode::Real, state_dir: state, worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None },
+        ServiceOptions { mode: Mode::Real, state_dir: state, worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None, remote_sessions: None },
         Arc::new(|| {}), clock, Box::new(FixtureProvisioner { bundle: bundle(root.path()) }), factory, before_work_registration,
     ).unwrap();
     let activate = service.try_submit(UiCommand::ProvisionWorker { request: request() }).unwrap();
@@ -2262,7 +2262,7 @@ fn project_work_submit_with_no_available_slot_does_not_leave_queued_orphan_run()
     let calls = Arc::new(AtomicUsize::new(0));
     let factory = Arc::new(FixtureFactory { captured, calls: calls.clone(), outcome: FixtureOutcome::Eof });
     let mut service = ServiceHandle::spawn_with_test_work_registration_hook(
-        ServiceOptions { mode: Mode::Real, state_dir: state, worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None },
+        ServiceOptions { mode: Mode::Real, state_dir: state, worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None, remote_sessions: None },
         Arc::new(|| {}), Box::new(FixtureProvisioner { bundle: bundle(root.path()) }), factory, Arc::new(|| {}),
     ).unwrap();
     let activate = service.try_submit(UiCommand::ProvisionWorker { request: request() }).unwrap();
@@ -2297,7 +2297,7 @@ fn unknown_holding_service(root: &Path) -> (ServiceHandle, String, Arc<AtomicUsi
     let calls = Arc::new(AtomicUsize::new(0));
     let factory = Arc::new(FixtureFactory { captured: Arc::new(Mutex::new(None)), calls: calls.clone(), outcome: FixtureOutcome::Eof });
     let mut service = ServiceHandle::spawn_with_test_work_registration_hook(
-        ServiceOptions { mode: Mode::Real, state_dir: state, worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None },
+        ServiceOptions { mode: Mode::Real, state_dir: state, worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None, remote_sessions: None },
         Arc::new(|| {}), Box::new(FixtureProvisioner { bundle: bundle(root) }), factory, Arc::new(|| {}),
     ).unwrap();
     let activate = service.try_submit(UiCommand::ProvisionWorker { request: request() }).unwrap();

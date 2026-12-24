@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     io::{Read, Write},
     path::PathBuf,
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -60,7 +60,8 @@ impl Drop for SessionSpec {
     fn drop(&mut self) { self.password.clear(); }
 }
 impl SessionSpec {
-    pub fn validate(&self) -> Result<()> {
+    /// Validation shared by all resume modes.
+    fn validate_except_command(&self) -> Result<()> {
         ensure!(!self.host.trim().is_empty() && self.host.len() <= 255, "host is required");
         ensure!(
             !self.host.starts_with('-')
@@ -76,10 +77,14 @@ impl SessionSpec {
             "username contains unsupported characters"
         );
         ensure!(!self.password.is_empty() && self.password.len() <= MAX_PASSWORD, "worker password is required");
-        ensure!(!self.command.trim().is_empty() && self.command.len() <= 8192, "remote command is required");
-        ensure!(!self.command.contains('\0') && !self.command.contains('\n'), "remote command is single-line");
         ensure!(self.label.len() <= 256, "label is too long");
         ensure!(self.mode == "interactive" || self.mode == "simple_task", "session mode must be interactive or simple_task");
+        Ok(())
+    }
+    pub fn validate(&self) -> Result<()> {
+        self.validate_except_command()?;
+        ensure!(!self.command.trim().is_empty() && self.command.len() <= 8192, "remote command is required");
+        ensure!(!self.command.contains('\0') && !self.command.contains('\n'), "remote command is single-line");
         Ok(())
     }
 }
@@ -152,8 +157,17 @@ struct SessionRuntime {
 struct Entry {
     spec: SessionSpec,
     id: String,
+    /// Runtime session identity (`ao-` + 8 hex, the tmux session name) shared
+    /// by every frame this entry ever sends: `new` creates it, `attach` and
+    /// `query` readdress it. Survives the manager restart via the ledger.
+    session_key: String,
     log: Arc<Mutex<SessionLog>>,
     runtime: Option<Arc<SessionRuntime>>,
+}
+
+/// Fresh runtime session identity: `ao-` + 8 hex digits.
+fn new_session_key() -> String {
+    format!("ao-{}", &uuid::Uuid::new_v4().simple().to_string()[..8])
 }
 
 /// Default concurrent sessions per worker host; overridable from the UI.
@@ -193,18 +207,19 @@ impl RemoteSessions {
     pub fn start(&self, spec: SessionSpec) -> Result<String> {
         spec.validate()?;
         let id = uuid::Uuid::new_v4().to_string();
+        let session_key = new_session_key();
         let queued = {
             let entries = self.entries.lock().map_err(|_| anyhow::anyhow!("session registry unavailable"))?;
             self.active_count(&entries, &spec.host) >= self.capacity(&spec.host)
         };
         if queued {
             let log = Arc::new(Mutex::new(SessionLog { status: "queued".into(), ..Default::default() }));
-            self.entries.lock().map_err(|_| anyhow::anyhow!("session registry unavailable"))?.push(Entry { spec, id: id.clone(), log, runtime: None });
+            self.entries.lock().map_err(|_| anyhow::anyhow!("session registry unavailable"))?.push(Entry { spec, id: id.clone(), session_key, log, runtime: None });
             return Ok(id);
         }
         let log = Arc::new(Mutex::new(SessionLog { status: "starting".into(), ..Default::default() }));
-        self.entries.lock().map_err(|_| anyhow::anyhow!("session registry unavailable"))?.push(Entry { spec: spec.clone(), id: id.clone(), log: Arc::clone(&log), runtime: None });
-        match self.spawn_entry(&id, &spec, Arc::clone(&log)) {
+        self.entries.lock().map_err(|_| anyhow::anyhow!("session registry unavailable"))?.push(Entry { spec: spec.clone(), id: id.clone(), session_key: session_key.clone(), log: Arc::clone(&log), runtime: None });
+        match self.spawn_entry(&id, &spec, &session_key, Arc::clone(&log)) {
             Ok(runtime) => {
                 if let Ok(mut state) = log.lock() { state.status = "running".into(); }
                 if let Ok(mut entries) = self.entries.lock() {
@@ -230,13 +245,13 @@ impl RemoteSessions {
                     if !is_queued || entry.runtime.is_some() { continue; }
                     if self.active_count(&entries, &entry.spec.host) >= self.capacity(&entry.spec.host) { continue; }
                     if let Ok(mut state) = entry.log.lock() { state.status = "starting".into(); }
-                    chosen = Some((index, entry.id.clone(), entry.spec.clone(), Arc::clone(&entry.log)));
+                    chosen = Some((index, entry.id.clone(), entry.spec.clone(), entry.session_key.clone(), Arc::clone(&entry.log)));
                     break;
                 }
                 chosen
             };
-            let Some((index, id, spec, log)) = next else { return; };
-            match self.spawn_entry(&id, &spec, Arc::clone(&log)) {
+            let Some((index, id, spec, session_key, log)) = next else { return; };
+            match self.spawn_entry(&id, &spec, &session_key, Arc::clone(&log)) {
                 Ok(runtime) => {
                     if let Ok(mut state) = log.lock() { state.status = "running".into(); }
                     if let Ok(mut entries) = self.entries.lock() {
@@ -253,11 +268,28 @@ impl RemoteSessions {
         }
     }
 
-    fn spawn_entry(&self, id: &str, spec: &SessionSpec, log: Arc<Mutex<SessionLog>>) -> Result<Arc<SessionRuntime>> {
+    fn spawn_entry(&self, id: &str, spec: &SessionSpec, session_key: &str, log: Arc<Mutex<SessionLog>>) -> Result<Arc<SessionRuntime>> {
         spec.validate()?;
+        let frame = build_frame_with(spec, session_key, "new")?;
+        let mut command = self.helper_command()?;
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn().context("spawn remote session helper")?;
+        let mut stdin = child.stdin.take().context("session helper stdin unavailable")?;
+        let stdout = child.stdout.take().context("session helper stdout unavailable")?;
+        let stderr = child.stderr.take().context("session helper stderr unavailable")?;
+        stdin.write_all(&frame).context("write session frame")?;
+        stdin.flush().ok();
+        // Clear the password copy in the frame as soon as it is written.
+        let mut frame = frame;
+        frame.fill(0);
+        self.wire_runtime(&id, child, stdin, stdout, stderr, log)
+    }
+
+    /// Helper process command: bundled interpreter, isolated env, no console
+    /// window on Windows. Shared by first attach, reconnect attach and query.
+    fn helper_command(&self) -> Result<Command> {
         ensure!(self.interpreter.is_file(), "bundled Python runtime is missing: {}", self.interpreter.display());
         ensure!(self.helper.is_file(), "Paramiko session helper is missing: {}", self.helper.display());
-        let frame = build_frame(spec)?;
         let mut command = Command::new(&self.interpreter);
         command.args(["-I", "-B", self.helper.to_string_lossy().as_ref()]);
         command.env_clear();
@@ -269,21 +301,18 @@ impl RemoteSessions {
                 .context("Windows SystemRoot environment is required for bundled Python runtime")?;
             command.env("SystemRoot", system_root);
         }
-        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = command.spawn().context("spawn remote session helper")?;
-        let mut stdin = child.stdin.take().context("session helper stdin unavailable")?;
-        let mut stdout = child.stdout.take().context("session helper stdout unavailable")?;
-        let mut stderr = child.stderr.take().context("session helper stderr unavailable")?;
-        stdin.write_all(&frame).context("write session frame")?;
-        stdin.flush().ok();
-        // Clear the password copy in the frame as soon as it is written.
-        let mut frame = frame;
-        frame.fill(0);
+        Ok(command)
+    }
 
+    /// Spawn the pump and wait threads for a started helper. The wait thread
+    /// distinguishes a clean exit (`exited`, code 0) from every other loss
+    /// (`disconnected`) — the reconnect driver probes a disconnected session
+    /// to learn whether the remote task finished with a real exit code.
+    fn wire_runtime(&self, id: &str, child: Child, stdin: ChildStdin, mut stdout: ChildStdout, mut stderr: ChildStderr, log: Arc<Mutex<SessionLog>>) -> Result<Arc<SessionRuntime>> {
         let runtime = Arc::new(SessionRuntime { child: Mutex::new(Some(child)), stdin: Mutex::new(Some(stdin)), stop: AtomicBool::new(false) });
 
         let out_log = Arc::clone(&log);
-        std::thread::Builder::new().name(format!("session-out-{}", short(&id))).spawn(move || {
+        std::thread::Builder::new().name(format!("session-out-{}", short(id))).spawn(move || {
             let mut buffer = [0_u8; 8192];
             loop {
                 match stdout.read(&mut buffer) {
@@ -297,7 +326,7 @@ impl RemoteSessions {
             }
         })?;
         let err_log = Arc::clone(&log);
-        std::thread::Builder::new().name(format!("session-err-{}", short(&id))).spawn(move || {
+        std::thread::Builder::new().name(format!("session-err-{}", short(id))).spawn(move || {
             let mut buffer = [0_u8; 4096];
             loop {
                 match stderr.read(&mut buffer) {
@@ -315,7 +344,7 @@ impl RemoteSessions {
         })?;
         let wait_log = Arc::clone(&log);
         let wait_runtime = Arc::clone(&runtime);
-        std::thread::Builder::new().name(format!("session-wait-{}", short(&id))).spawn(move || {
+        std::thread::Builder::new().name(format!("session-wait-{}", short(id))).spawn(move || {
             loop {
                 if wait_runtime.stop.load(Ordering::Acquire) {
                     if let Ok(mut guard) = wait_runtime.child.lock() {
@@ -343,9 +372,9 @@ impl RemoteSessions {
                     if let Ok(mut state) = wait_log.lock() {
                         match outcome {
                             Ok(Some(0)) => { state.status = "exited".into(); state.exit_code = Some(0); }
-                            Ok(Some(code)) => { state.status = "failed".into(); state.exit_code = Some(code); }
-                            Ok(None) => { state.status = "failed".into(); }
-                            Err(error) => { state.status = "failed".into(); state.append_detail(format!("wait failed: {error}").as_bytes()); }
+                            Ok(Some(code)) => { state.status = "disconnected".into(); state.exit_code = Some(code); }
+                            Ok(None) => { state.status = "disconnected".into(); }
+                            Err(error) => { state.status = "disconnected".into(); state.append_detail(format!("wait failed: {error}").as_bytes()); }
                         }
                     }
                     return;
@@ -385,6 +414,116 @@ impl RemoteSessions {
             }
         }
         Ok(())
+    }
+
+    /// The runtime session identity an entry owns (`ao-` + 8 hex), or `None`
+    /// for an unknown id. The reconcile wrapper backfills the ledger's
+    /// `remote_session_id` from this before driving reconnects.
+    pub fn session_key(&self, id: &str) -> Option<String> {
+        let entries = self.entries.lock().ok()?;
+        entries.iter().find(|entry| entry.id == id).map(|entry| entry.session_key.clone())
+    }
+
+    /// Reattach a disconnected session's tmux window in place. Spawns a
+    /// protocol-v2 helper with `resume: attach`, consumes its `AO-HELLO`
+    /// prefix synchronously (the service thread may block up to the helper's
+    /// own connect timeout), then wires the usual pump/wait threads. The
+    /// remote command is never executed again.
+    pub fn attach(&self, id: &str) -> Result<()> {
+        let (spec, session_key, log) = {
+            let entries = self.entries.lock().map_err(|_| anyhow::anyhow!("session registry unavailable"))?;
+            let entry = entries.iter().find(|entry| entry.id == id).context("unknown session")?;
+            let status = entry.log.lock().map(|state| state.status.clone()).unwrap_or_default();
+            ensure!(status == "disconnected" || status == "unknown", "session is not disconnected");
+            (entry.spec.clone(), entry.session_key.clone(), Arc::clone(&entry.log))
+        };
+        let frame = build_frame_with(&spec, &session_key, "attach")?;
+        let mut command = self.helper_command()?;
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn().context("spawn remote session helper")?;
+        let result = (|| -> Result<Arc<SessionRuntime>> {
+            let mut stdin = child.stdin.take().context("session helper stdin unavailable")?;
+            let mut stdout = child.stdout.take().context("session helper stdout unavailable")?;
+            let stderr = child.stderr.take().context("session helper stderr unavailable")?;
+            stdin.write_all(&frame).context("write session frame")?;
+            stdin.flush().ok();
+            let mut frame = frame;
+            frame.fill(0);
+            // Read the AO-HELLO prefix line (or a v1 helper's plain bytes) up
+            // to a bounded prefix; EOF before hello means the connect failed.
+            let mut prefix = Vec::new();
+            let mut byte = [0_u8; 1];
+            loop {
+                match stdout.read(&mut byte) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        prefix.push(byte[0]);
+                        if byte[0] == b'\n' || prefix.len() >= 4096 { break; }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            let attached = (|| -> Result<()> {
+                let hello = parse_hello(&prefix)
+                    .ok_or_else(|| anyhow::anyhow!("session helper did not announce protocol v2"))?;
+                if hello.reattach != "tmux" { return Err(anyhow::anyhow!("worker has no tmux; cannot reattach this session")); }
+                if hello.session_id != session_key { return Err(anyhow::anyhow!("helper reported a different session identity")); }
+                Ok(())
+            })();
+            if attached.is_err() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            attached?;
+            self.wire_runtime(id, child, stdin, stdout, stderr, Arc::clone(&log))
+        })();
+        match result {
+            Ok(runtime) => {
+                if let Ok(mut state) = log.lock() { state.status = "running".into(); }
+                if let Ok(mut entries) = self.entries.lock() {
+                    if let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) { entry.runtime = Some(runtime); }
+                }
+                Ok(())
+            }
+            Err(error) => {
+                if let Ok(mut state) = log.lock() {
+                    state.status = "disconnected".into();
+                    state.append_detail(format!("{error:#}").as_bytes());
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// One-shot liveness probe: spawns a `resume: query` helper, captures its
+    /// single JSON report line, exits. Blocks the calling thread for the SSH
+    /// round-trip (bounded by the helper's own timeouts).
+    pub fn query_remote(&self, id: &str) -> Result<QueryReport> {
+        let (spec, session_key) = {
+            let entries = self.entries.lock().map_err(|_| anyhow::anyhow!("session registry unavailable"))?;
+            let entry = entries.iter().find(|entry| entry.id == id).context("unknown session")?;
+            (entry.spec.clone(), entry.session_key.clone())
+        };
+        let frame = build_frame_with(&spec, &session_key, "query")?;
+        let mut command = self.helper_command()?;
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn().context("spawn remote session helper")?;
+        {
+            let mut stdin = child.stdin.take().context("session helper stdin unavailable")?;
+            stdin.write_all(&frame).context("write session frame")?;
+            stdin.flush().ok();
+        }
+        let mut stdout = child.stdout.take().context("session helper stdout unavailable")?;
+        let mut output = Vec::new();
+        stdout.read_to_end(&mut output).context("read query report")?;
+        let status = child.wait().context("wait query helper")?;
+        if !status.success() {
+            anyhow::bail!("query helper failed with status {}", status.code().unwrap_or(-1));
+        }
+        let text = String::from_utf8_lossy(&output);
+        let line = text.trim().lines().last().unwrap_or("");
+        parse_query_report(line)
     }
 
     /// Incremental output tail for one session: `(new_watermark, bytes)`
@@ -428,6 +567,41 @@ impl Drop for RemoteSessions {
     }
 }
 
+/// Re-arm non-terminal remote-session rows after a manager restart. The ledger
+/// is read only when its file already exists (a first launch creates nothing —
+/// the caller checks); entries are seeded with the statuses the ledger saw
+/// (`running`/`queued` rows restart as `disconnected`). Nothing is spawned and
+/// the specs carry no command text and no password: reconnect happens through
+/// the reconcile driver or the manual commands, once the operator has refilled
+/// the worker password in the UI. Rows already present in the registry are
+/// skipped, so a double restore is a no-op.
+pub fn restore(sessions: &RemoteSessions, store: &crate::core::store::Store) -> Result<()> {
+    for row in store.list_remote_sessions(500)? {
+        if sessions.session_key(&row.session_id).is_some() { continue; }
+        let run = store.run(&row.run_id)?;
+        if crate::core::store::is_terminal_status(&run.status) { continue; }
+        let status = if row.status == "unknown" { "unknown" } else { "disconnected" };
+        let label = run.detail["remote"]["label"].as_str().unwrap_or(&row.worker_host).to_owned();
+        let spec = SessionSpec {
+            label,
+            host: row.worker_host.clone(),
+            port: row.worker_port,
+            username: row.worker_username.clone(),
+            password: String::new(),
+            known_hosts: String::new(),
+            command: String::new(),
+            cols: 120,
+            rows: 36,
+            mode: row.mode.clone(),
+        };
+        let session_key = row.remote_session_id.clone().unwrap_or_else(new_session_key);
+        let log = Arc::new(Mutex::new(SessionLog { status: status.into(), ..Default::default() }));
+        let mut entries = sessions.entries.lock().map_err(|_| anyhow::anyhow!("session registry unavailable"))?;
+        entries.push(Entry { spec, id: row.session_id, session_key, log, runtime: None });
+    }
+    Ok(())
+}
+
 fn short(id: &str) -> &str { id.get(..8).unwrap_or(id) }
 
 /// Metadata schema for the protocol-v2 helper; the frame MAGIC is a framing
@@ -450,7 +624,11 @@ pub fn build_frame(spec: &SessionSpec) -> Result<Vec<u8>> {
 /// `query`) — protocol v2. `attach`/`query` readdress a live session by its
 /// `session_id` instead of running the original command again.
 pub fn build_frame_with(spec: &SessionSpec, session_id: &str, resume: &str) -> Result<Vec<u8>> {
-    spec.validate()?;
+    // `new` runs the command; `attach`/`query` readdress a live session and
+    // never execute it — restored entries (manager restart) reconstruct the
+    // spec from the ledger, which stores a command digest only, so their
+    // command text is empty by design.
+    if resume == "new" { spec.validate()?; } else { spec.validate_except_command()?; }
     ensure!(is_valid_session_id(session_id), "session id must be `ao-` + 8 hex digits");
     ensure!(
         matches!(resume, "new" | "attach" | "query"),
@@ -551,7 +729,7 @@ mod tests {
             let id = uuid::Uuid::new_v4().to_string();
             let log = Arc::new(Mutex::new(SessionLog { status: status.into(), ..Default::default() }));
             log.lock().unwrap().append_output(output);
-            self.entries.lock().unwrap().push(Entry { spec, id: id.clone(), log, runtime: None });
+            self.entries.lock().unwrap().push(Entry { spec, id: id.clone(), session_key: new_session_key(), log, runtime: None });
             id
         }
     }

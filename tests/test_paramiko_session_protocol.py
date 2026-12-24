@@ -122,5 +122,22 @@ class QueryReportTests(unittest.TestCase):
         self.assertEqual(report["reason"], "no reattach capability")
 
 
+class CommandGateTests(unittest.TestCase):
+    """Task 6: attach/query frames carry no command text (the ledger stores a
+    digest only, so restored entries cannot reconstruct it); only `new` runs
+    one."""
+
+    def test_command_required_only_for_new(self):
+        helper = load_helper()
+        self.assertEqual(helper.resolve_command({"command": "cd /repo && claude"}, "new"), "cd /repo && claude")
+        self.assertEqual(helper.resolve_command({}, "attach"), "")
+        self.assertEqual(helper.resolve_command({}, "query"), "")
+        self.assertEqual(helper.resolve_command({"command": "cd /repo"}, "attach"), "cd /repo")
+        with self.assertRaises(ValueError):
+            helper.resolve_command({}, "new")
+        with self.assertRaises(ValueError):
+            helper.resolve_command({"command": "a\nb"}, "new")
+
+
 if __name__ == "__main__":
     unittest.main()

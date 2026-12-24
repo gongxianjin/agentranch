@@ -30,8 +30,9 @@ fn snapshot() -> AppSnapshot {
         projects: vec![],
         gateway: None,
         provision_ledger: None,
-    }
+        remote_sessions: Vec::new(),
 }
+    }
 
 fn replayed_frame(hub: &EventHub, seq: u64) -> EventFrame {
     let frames = match hub.subscribe(Some(Cursor::current(0))).unwrap() {
