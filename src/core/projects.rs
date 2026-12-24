@@ -188,7 +188,7 @@ impl Projects{
  }
  fn save(&mut self,mut p:ProjectSnapshot)->Result<Value>{project(&mut p);let body=serde_json::to_string(&p)?;self.store.db.execute("INSERT INTO projects(id,body) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",params![p.id,body])?;let value=serde_json::to_value(&p)?;if let Some(old)=self.items.iter_mut().find(|i|i.id==p.id){*old=p}else{self.items.push(p)}Ok(value)}
  pub fn command(&mut self,command:UiCommand)->Result<Value>{use UiCommand::*;
-  if let ProjectCreate{name}=command{ensure!(!name.trim().is_empty()&&name.len()<=256&&self.items.len()<100,"invalid project name or project limit");let id=uuid::Uuid::new_v4().to_string();let(project_path,product_path)=self.managed_paths(&id)?;return self.save(ProjectSnapshot{direct:None,plan:vec![],id,name:name.trim().into(),phase:"needs_document".into(),project_path,product_path,document:None,tasks:vec![],actions:vec![],blockers:vec![],can_confirm:false,can_split:false,can_start:false,can_test:false,can_repair:false,can_accept:false,newer_document:false})}
+  if let ProjectCreate{name}=command{ensure!(!name.trim().is_empty()&&name.len()<=256&&self.items.len()<100,"invalid project name or project limit");let id=uuid::Uuid::new_v4().to_string();let(project_path,product_path)=self.managed_paths(&id)?;self.store.db.execute("INSERT INTO project_settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO NOTHING",params![format!("pipeline:{}",id),json!({"version":1,"stages":DEFAULT_PIPELINE_STAGES}).to_string()])?;return self.save(ProjectSnapshot{direct:None,plan:vec![],id,name:name.trim().into(),phase:"needs_document".into(),project_path,product_path,document:None,tasks:vec![],actions:vec![],blockers:vec![],can_confirm:false,can_split:false,can_start:false,can_test:false,can_repair:false,can_accept:false,newer_document:false})}
   if let ProjectDelete{project_id,force}=command{
    let p=self.items.iter().find(|p|p.id==project_id).cloned().context("unknown project")?;
    let unresolved=busy(&p)||p.direct.as_ref().is_some_and(|d|d.active.is_some()||d.pending_save.is_some());
@@ -335,7 +335,29 @@ impl Projects{
   // and frozen-input logic is identical. A failed auto-issue is surfaced as the
   // command's own error and never silently retried in the same tick.
   if transport.is_ok() && self.engine.as_ref().is_some_and(|e| e.auto_handoff) {
-   for cmd in auto_advance_commands(&self.items) { let _=self.command(cmd); }
+   let mut commands=Vec::new();
+   let mut unsupported=Vec::new();
+   for p in self.items.iter() {
+    let raw:Option<String>=self.store.db.query_row("SELECT value FROM project_settings WHERE key=?1",[format!("pipeline:{}",p.id)],|r|r.get(0)).optional().unwrap_or(None);
+    let value=raw.as_deref().and_then(|raw|serde_json::from_str::<serde_json::Value>(raw).ok());
+    let stages=parse_pipeline_template(value.as_ref());
+    if stages.is_empty() {
+     if !busy(p)&&p.phase!="accepted" { unsupported.push(p.id.clone()); }
+    } else if !busy(p) {
+     commands.extend(auto_advance_commands(std::slice::from_ref(p),&stages));
+    }
+   }
+   for id in unsupported {
+    if let Some(pos)=self.items.iter().position(|p|p.id==id) {
+     let message="流水线模板版本不受支持；自动推进已停用";
+     let mut p=self.items[pos].clone();
+     if !p.blockers.iter().any(|b|b.contains(message)) {
+      p.blockers.insert(0,message.to_string());
+      let _=self.save(p);
+     }
+    }
+   }
+   for cmd in commands { let _=self.command(cmd); }
   }
   transport
  }
@@ -343,18 +365,58 @@ impl Projects{
 }
 pub fn is_project_command(c:&UiCommand)->bool{use UiCommand::*;matches!(c,ProjectCreate{..}|ProjectImport{..}|ProjectConfirm{..}|ProjectPlanSet{..}|ProjectSplit{..}|TaskReview{..}|TaskRedo{..}|ProjectStart{..}|ProjectTest{..}|ProjectRepair{..}|ProjectAccept{..}|ProjectRefresh{..}|ProjectDelete{..}|ProjectConfigure{..})}
 
-/// The opt-in automatic four-role handoff decisions for the current project
-/// set. Pure (no I/O) so it is unit-testable without a live transport:
-///   - a `ready` project (all tasks individually approved, idle) → ProjectStart
-///     (runs development on the develop role);
-///   - a `developed` project (idle) → ProjectTest (runs tests on the test role).
-/// Task review, repair, and final acceptance are never auto-issued; they remain
-/// explicit human gates.
-fn auto_advance_commands(items:&[ProjectSnapshot])->Vec<UiCommand>{
+/// The fixed seven-stage pipeline vocabulary. Every project stores a template
+/// (`project_settings` key `pipeline:<project_id>`) whose `stages` select which
+/// of these run automatically; the human gates (`human_task_review`,
+/// `artifact_review`, `evidence_review`, `human_accept`) are names in the
+/// vocabulary but never issue commands — they exist so a template can document
+/// where the human sits, and so stage order stays explicit.
+pub const DEFAULT_PIPELINE_STAGES:[&str;7]=["split","human_task_review","develop","test","artifact_review","evidence_review","human_accept"];
+fn default_pipeline_stages()->Vec<&'static str>{DEFAULT_PIPELINE_STAGES.to_vec()}
+
+/// Parse a stored pipeline template into its stage list.
+///   - absent row / non-object value / missing version / missing-or-bad stages /
+///     any unknown stage → the full default template (fail-open to the same
+///     behavior as projects created before templates existed);
+///   - a version other than 1 → an empty list: the caller issues no auto
+///     commands at all (fail-closed — a newer writer's template must not drive
+///     this older build), and surfaces a blocker.
+pub fn parse_pipeline_template(value:Option<&serde_json::Value>)->Vec<&'static str>{
+ let Some(value)=value else{return default_pipeline_stages();};
+ if !value.is_object(){return default_pipeline_stages();}
+ match value.get("version").and_then(|v|v.as_i64()){
+  None=>return default_pipeline_stages(),
+  Some(1)=>{},
+  Some(_)=>return Vec::new(),
+ }
+ let Some(stages)=value.get("stages").and_then(|s|s.as_array()) else{return default_pipeline_stages();};
+ if stages.is_empty()||stages.iter().any(|s|!s.as_str().is_some_and(|s|DEFAULT_PIPELINE_STAGES.contains(&s))){return default_pipeline_stages();}
+ let mut out=Vec::new();
+ for stage in stages.iter().filter_map(|s|s.as_str()){
+  if let Some(known)=DEFAULT_PIPELINE_STAGES.iter().find(|known|**known==stage){out.push(*known);}
+ }
+ out
+}
+
+/// The template-driven automatic stage commands for the current project set.
+/// Pure (no I/O) so it is unit-testable without a live transport. For each idle
+/// project, exactly one mapping exists per phase:
+///   - `confirmed` + template stage `split`  → ProjectSplit;
+///   - `ready`     + template stage `develop` → ProjectStart;
+///   - `developed` + template stage `test`    → ProjectTest.
+/// A stage absent from the template is skipped for every project; the human
+/// stages never issue commands; phase advancement itself still happens only
+/// through `ProjectEngine::tick`'s admitted+released projection — this decides
+/// who asks, not what completes.
+pub fn auto_advance_commands(items:&[ProjectSnapshot],stages:&[&str])->Vec<UiCommand>{
  let mut out=Vec::new();
  for p in items.iter().filter(|p|!busy(p)) {
-  if p.phase=="ready" { out.push(UiCommand::ProjectStart{project_id:p.id.clone()}); }
-  else if p.phase=="developed" { out.push(UiCommand::ProjectTest{project_id:p.id.clone()}); }
+  match p.phase.as_str() {
+   "confirmed" if stages.contains(&"split")=>{ out.push(UiCommand::ProjectSplit{project_id:p.id.clone()}); }
+   "ready" if stages.contains(&"develop")=>{ out.push(UiCommand::ProjectStart{project_id:p.id.clone()}); }
+   "developed" if stages.contains(&"test")=>{ out.push(UiCommand::ProjectTest{project_id:p.id.clone()}); }
+   _=>{}
+  }
  }
  out
 }
@@ -429,7 +491,7 @@ mod readiness_tests {
             snapshot("ready-1", "ready", ""),
             snapshot("dev-1", "developed", ""),
         ];
-        let cmds = auto_advance_commands(&items);
+        let cmds = auto_advance_commands(&items, &DEFAULT_PIPELINE_STAGES);
         assert_eq!(cmds.len(), 2);
         assert!(cmds.iter().any(|c| matches!(c, UiCommand::ProjectStart { project_id } if project_id == "ready-1")));
         assert!(cmds.iter().any(|c| matches!(c, UiCommand::ProjectTest { project_id } if project_id == "dev-1")));
@@ -445,7 +507,7 @@ mod readiness_tests {
             snapshot("accept-1", "awaiting_acceptance", ""),
             snapshot("busy-ready", "ready", "requested"),
         ];
-        assert!(auto_advance_commands(&items).is_empty(), "human-gated/busy phases must not auto-advance");
+        assert!(auto_advance_commands(&items, &DEFAULT_PIPELINE_STAGES).is_empty(), "human-gated/busy phases must not auto-advance");
     }
 
     #[test]
