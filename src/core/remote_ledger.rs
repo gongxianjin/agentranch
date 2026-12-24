@@ -7,6 +7,7 @@
 
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
 use std::collections::HashMap;
 
 use super::remote_sessions::{QueryReport, RemoteSessions, SessionView};
@@ -125,9 +126,83 @@ pub fn reconcile_views(
             drive_reconnect(&row, &view, query, attach, store, now)?;
             continue;
         }
+        if view.status == "exited" && view.mode == "simple_task" {
+            apply_simple_task_gate(&row, &view, store, now)?;
+            continue;
+        }
         if row.status != view.status {
             store.remote_session_transition(&row.run_id, &view.status, row.remote_session_id.as_deref(), view.exit_code, now)?;
         }
+    }
+    Ok(())
+}
+
+/// Parse the structured diff region a simple task appends to its output:
+/// `__AO_DIFF_START__` … `\n__AO_DIFF_END__<git exit>__`. Returns the diff
+/// text between the markers and git's exit code. A truncated region (worker
+/// died mid-diff) or a missing marker is `None` — never partial evidence.
+pub fn extract_diff(text: &str) -> Option<(String, i32)> {
+    const START: &str = "__AO_DIFF_START__";
+    const END: &str = "__AO_DIFF_END__";
+    let start = text.find(START)?;
+    let body_from = start + START.len();
+    let body = &text[body_from..];
+    let body = body.strip_prefix('\n').unwrap_or(body);
+    let end = body.find(END)?;
+    // The END printf prepends one newline that separates it from the diff
+    // output; that separator belongs to the protocol, not to the diff text.
+    let region = &body[..end];
+    let diff = region.strip_suffix('\n').unwrap_or(region);
+    let after_end = &body[end + END.len()..];
+    let after_end = after_end.strip_prefix('\n').unwrap_or(after_end);
+    let digits_end = after_end.find("__")?;
+    let code: i32 = after_end[..digits_end].parse().ok()?;
+    Some((diff.to_owned(), code))
+}
+
+/// Exit marker a session's wrap prints after the task command finishes:
+/// the last `__AO_EXIT__<code>__` in the output. This is the authoritative
+/// task exit for both tmux and direct-exec modes.
+fn exit_marker_code(text: &str) -> Option<i32> {
+    const MARK: &str = "__AO_EXIT__";
+    let start = text.rfind(MARK)?;
+    let after = &text[start + MARK.len()..];
+    let digits_end = after.find("__")?;
+    after[..digits_end].parse().ok()
+}
+
+/// Simple-task completion gate (design §5.4): `exited` maps to `done` only
+/// with both an `__AO_EXIT__0__` marker and a recorded diff digest (an empty
+/// diff is fine); a non-zero exit maps to `failed`; missing evidence parks
+/// the run as `unknown` — never `done` without proof. Interactive sessions
+/// are not gated. Idempotent per tick: once the run is terminal nothing is
+/// written, and an already-parked `unknown` row is not re-transitioned.
+fn apply_simple_task_gate(row: &RemoteSessionRow, view: &SessionView, store: &mut Store, now: u64) -> Result<()> {
+    if crate::core::store::is_terminal_status(&store.run(&row.run_id)?.status) { return Ok(()); }
+    let text = store.read_remote_output(&row.run_id, row.attempt)?;
+    let marker = exit_marker_code(&text);
+    let non_zero = match view.exit_code {
+        Some(code) if code != 0 => Some(code),
+        _ => marker.filter(|code| *code != 0),
+    };
+    if let Some(code) = non_zero {
+        store.remote_session_transition(&row.run_id, "exited", row.remote_session_id.as_deref(), Some(code), now)?;
+        return Ok(());
+    }
+    if let Some((diff, _git_code)) = extract_diff(&text) {
+        let digest = hex::encode(sha2::Sha256::digest(diff.as_bytes()));
+        store.append_remote_output(&row.run_id, row.attempt, "diff", diff.as_bytes(), now)?;
+        store.set_remote_diff_digest(&row.run_id, &digest, now)?;
+    }
+    let digest_recorded = store
+        .remote_session_row(&row.run_id)?
+        .detail["diff_sha256"]
+        .as_str()
+        .is_some();
+    if marker == Some(0) && digest_recorded {
+        store.remote_session_transition(&row.run_id, "exited", row.remote_session_id.as_deref(), Some(0), now)?;
+    } else if row.status != "unknown" {
+        store.remote_session_transition(&row.run_id, "unknown", row.remote_session_id.as_deref(), None, now)?;
     }
     Ok(())
 }

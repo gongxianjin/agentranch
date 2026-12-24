@@ -1038,6 +1038,35 @@ impl Store {
         tx.commit()?;Ok(())
     }
 
+    /// Full combined-stream output text for one `(run, attempt)`, oldest seq
+    /// first. Old rows past the tail bound were trimmed at append time; the
+    /// exit marker and diff region always live at the end and survive.
+    pub fn read_remote_output(&self,run_id:&str,attempt:u32)->Result<String>{
+        let mut text=String::new();
+        let mut stmt=self.db.prepare("SELECT chunk FROM remote_session_output WHERE run_id=?1 AND attempt=?2 AND stream='combined' ORDER BY seq")?;
+        let rows=stmt.query_map(params![run_id,attempt],|r|Ok(r.get::<_,String>(0)))?;
+        for row in rows {
+            text.push_str(&row??);
+        }
+        Ok(text)
+    }
+
+    /// Record the simple-task diff digest (`detail_json.diff_sha256`) once the
+    /// completion gate extracted the diff region. Idempotent: a digest already
+    /// present stays untouched.
+    pub fn set_remote_diff_digest(&mut self,run_id:&str,sha256:&str,now:u64)->Result<()>{
+        let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed=tx.execute("UPDATE remote_sessions SET last_contact_at=?1,detail_json=json_set(detail_json,'$.diff_sha256',?2) WHERE run_id=?3 AND json_extract(detail_json,'$.diff_sha256') IS NULL",
+            params![now as i64,sha256,run_id])?;
+        if changed==0 {
+            // Either the digest is already recorded (idempotent replay) or the
+            // row is missing — only the former may pass.
+            let existing:Option<String>=tx.query_row("SELECT json_extract(detail_json,'$.diff_sha256') FROM remote_sessions WHERE run_id=?1",params![run_id],|r|r.get(0)).optional()?;
+            ensure!(existing.is_some(),"remote session row missing for run");
+        }
+        tx.commit()?;Ok(())
+    }
+
     /// Abandon a remote-session run without a node assignment: the operator
     /// declares the session beyond recovery. Validates the reason, refuses
     /// terminal runs, writes `detail.abandon` and the `run.abandon` audit.

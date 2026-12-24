@@ -263,7 +263,11 @@ pub fn shell_quote(value: &str) -> String {
 }
 
 /// Build a non-interactive simple-task command: run the template with the
-/// quoted prompt inside the repo, then print `git diff` for human acceptance.
+/// quoted prompt inside the repo, then print a structured `git diff` region.
+/// The template's exit code is captured into `agentranch_rc` and re-emitted
+/// at the end so the wrap's `__AO_EXIT__` marker (and the helper's own exit)
+/// carry the task's real exit; the completion gate reads the markers from
+/// the output tail.
 pub fn simple_task_command(directory: &str, template: &str, prompt: &str) -> Result<String, String> {
     if prompt.is_empty() { return Err("请填写任务描述".into()); }
     if prompt.len() > 8000 { return Err("任务描述过长（最多 8000 字节）".into()); }
@@ -274,7 +278,7 @@ pub fn simple_task_command(directory: &str, template: &str, prompt: &str) -> Res
     if directory.is_empty() { return Err("简单任务模式必须填写远端仓库目录".into()); }
     let command = template.replace("{prompt}", &shell_quote(prompt));
     Ok(format!(
-        "cd '{directory}' && {command} ; agentranch_rc=$?; echo; echo '=== git diff ==='; git -C '{directory}' --no-pager diff; exit $agentranch_rc"
+        "cd '{directory}' && {command} ; agentranch_rc=$?; printf \"\\n__AO_DIFF_START__\\n\"; git -C '{directory}' --no-pager diff; c=$?; printf \"\\n__AO_DIFF_END__%s__\" \"$c\"; exit $agentranch_rc"
     ))
 }
 
@@ -355,6 +359,12 @@ mod tests {
         let command = simple_task_command("/home/dev/repo", "claude -p {prompt}", "修复 bug; rm -rf /").unwrap();
         assert!(command.starts_with("cd '/home/dev/repo' && claude -p '修复 bug; rm -rf /'"));
         assert!(command.contains("git -C '/home/dev/repo' --no-pager diff"));
+        // Structured diff region markers (Task 7 completion gate reads these).
+        assert!(command.contains("__AO_DIFF_START__"));
+        assert!(command.contains("__AO_DIFF_END__%s__"));
+        // The template's exit code is re-emitted at the end so the wrap's
+        // __AO_EXIT__ marker carries the task's real exit.
+        assert!(command.ends_with("; exit $agentranch_rc"));
         assert!(simple_task_command("/repo", "claude", "x").is_err());
         assert!(simple_task_command("/repo", "claude -p {prompt}", "a\nb").is_err());
         assert!(simple_task_command("", "claude -p {prompt}", "x").is_err());
