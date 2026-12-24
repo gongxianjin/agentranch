@@ -43,6 +43,23 @@ pub struct NodeReadiness {pub id:String,pub address:String,pub used:u32,pub slot
 /// ask here instead of repeating the list.
 pub fn is_terminal_status(status:&str)->bool{matches!(status,"done"|"failed"|"cancelled"|"abandoned")}
 
+/// Templates whose execution never touches the AO worker ledger: interactive
+/// PTY sessions and one-shot simple tasks. Their facts live in
+/// `remote_sessions`/`remote_session_output` and their `Run.session` stays
+/// NULL forever (design §5.1: two identity planes, never mixed).
+pub const REMOTE_SESSION_TEMPLATES:[&str;2]=["remote-session-v1","simple-task-v1"];
+pub fn is_remote_template(template:&str)->bool{REMOTE_SESSION_TEMPLATES.contains(&template)}
+
+/// What the GUI/reporter hands the store when admitting a remote run. The
+/// struct has no password field by construction: credentials never cross into
+/// the ledger API surface.
+#[derive(Clone, Debug)]
+pub struct RemoteRunAdmission{pub mode:String,pub host:String,pub port:u16,pub username:String,pub command:String,pub queued:bool,pub session_id:String}
+
+/// One persisted remote-session row, projected for reconciliation and UI.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RemoteSessionRow{pub run_id:String,pub session_id:String,pub attempt:u32,pub epoch:String,pub mode:String,pub worker_host:String,pub worker_port:u16,pub worker_username:String,pub remote_session_id:Option<String>,pub command_digest:String,pub status:String,pub last_output_seq:u64,pub reconnect_count:u64,pub last_contact_at:u64,pub detail:Value}
+
 /// The result of a successful replay: the run's post-admission status and whether
 /// its slot is now released.
 #[derive(Clone, Debug)]
@@ -536,6 +553,12 @@ impl Store {
     pub fn takeover(&mut self, actor:&Actor, id:&str, query:&TakeoverQuery, now:u64)->Result<Run>{
         let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let run0=owned(&tx,actor,id)?;
+        // Design §5.1: the AO reattach machinery (TakeoverQuery/query/fetch) never
+        // applies to remote-template runs; their recovery is the remote session
+        // state machine. Reject before the precondition table can adopt them.
+        if is_remote_template(&run0.template) {
+            return reject_takeover(tx,actor,&run0,query,now,"remote_run_not_ao_reattachable");
+        }
         let generation=run0.detail.pointer("/reattach/generation").and_then(Value::as_u64).unwrap_or(0);
 
         // Precondition table (§5.1). `unknown` may take any outcome; a
@@ -619,7 +642,7 @@ impl Store {
         if let Some(parent)=path.parent(){std::fs::create_dir_all(parent)?;}
         let mut db=Connection::open(path)?;db.busy_timeout(Duration::from_secs(3))?;
         let version:u32=db.pragma_query_value(None,"user_version",|r|r.get(0))?;
-        ensure!(version<=2,"unsupported future native schema");
+        ensure!(version<=3,"unsupported future native schema");
         if version==0 {let count:i64=db.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",[],|r|r.get(0))?;ensure!(count==0,"refusing non-native/legacy database");}
         db.pragma_update(None,"journal_mode","WAL")?;db.pragma_update(None,"synchronous","FULL")?;db.pragma_update(None,"foreign_keys",true)?;
         let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -646,7 +669,17 @@ impl Store {
                 report_sha256 TEXT NOT NULL, bundle_json TEXT NOT NULL,
                 report_json TEXT NOT NULL, verification_json TEXT NOT NULL,
                 source_message_id TEXT NOT NULL, admitted_at INTEGER NOT NULL,
-                PRIMARY KEY(run,attempt));")?;
+                PRIMARY KEY(run,attempt));
+            CREATE TABLE IF NOT EXISTS remote_sessions(
+                run_id TEXT PRIMARY KEY, session_id TEXT NOT NULL UNIQUE, attempt INTEGER NOT NULL, epoch TEXT NOT NULL,
+                mode TEXT NOT NULL, worker_host TEXT NOT NULL, worker_port INTEGER NOT NULL, worker_username TEXT NOT NULL,
+                remote_session_id TEXT, command_digest TEXT NOT NULL, status TEXT NOT NULL,
+                last_output_seq INTEGER NOT NULL DEFAULT 0, reconnect_count INTEGER NOT NULL DEFAULT 0,
+                last_contact_at INTEGER NOT NULL, detail_json TEXT NOT NULL DEFAULT '{}');
+            CREATE TABLE IF NOT EXISTS remote_session_output(
+                run_id TEXT NOT NULL, attempt INTEGER NOT NULL, seq INTEGER NOT NULL, stream TEXT NOT NULL,
+                chunk TEXT NOT NULL, byte_len INTEGER NOT NULL, sha256 TEXT NOT NULL, received_at INTEGER NOT NULL,
+                PRIMARY KEY(run_id,attempt,seq));")?;
         let existing:Option<String>=tx.query_row("SELECT value FROM metadata WHERE key='deployment'",[],|r|r.get(0)).optional()?;
         if let Some(value)=existing {ensure!(value==deployment,"deployment identity changed");}
         else{tx.execute("INSERT INTO metadata(key,value) VALUES('deployment',?1)",[deployment])?;}
@@ -659,7 +692,7 @@ impl Store {
             else {ensure!(version==0,"node identity changed");tx.execute("INSERT INTO nodes VALUES(?1,?2,?3)",params![n.id,n.address,fingerprint])?;}
         }
         if version<2 { tx.execute_batch("ALTER TABLE inbox ADD COLUMN received_at INTEGER;")?; }
-        tx.pragma_update(None,"user_version",2)?;tx.commit()?;
+        tx.pragma_update(None,"user_version",3)?;tx.commit()?;
         let readiness_required=nodes.iter().any(|node|!node.healthy);
         Ok(Self{db,deployment:deployment.into(),nodes:nodes.to_vec(),readiness_required})
     }
@@ -862,7 +895,11 @@ impl Store {
     pub fn expire(&mut self,now:u64)->Result<usize>{
         let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let ids:Vec<String>={let mut stmt=tx.prepare("SELECT id FROM runs WHERE status NOT IN ('done','failed','cancelled','abandoned')")?;stmt.query_map([],|r|r.get(0))?.collect::<std::result::Result<_,_>>()?};
-        let mut count=0;for id in ids {let mut r=read_run(&tx,&id)?;if now<r.deadline{continue}count+=1;
+        let mut count=0;for id in ids {let mut r=read_run(&tx,&id)?;
+            // Remote runs are driven by the session state machine; their deadline
+            // is a display bound only and never triggers AO expiry (§5.1).
+            if is_remote_template(&r.template){continue}
+            if now<r.deadline{continue}count+=1;
             // A run this design put back into a running state and then saw expire
             // returns to `unknown` and stays there: it must never be pushed into
             // the `cancel_pending` dead end (H9), and matching `unknown` too keeps
@@ -885,6 +922,69 @@ impl Store {
         let r=Run{id:Uuid::new_v4().to_string(),owner:actor.clone(),template:template.into(),status:"queued".into(),attempt:1,epoch:Uuid::new_v4().to_string(),session:None,spawn_intent:false,deadline:now.checked_add(900).context("deadline overflow")?,detail:json!({"created_at":now,"progress_at":now})};
         let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("INSERT INTO runs(id,body,status,attempt) VALUES(?1,?2,?3,?4)",params![r.id,serde_json::to_string(&r)?,r.status,r.attempt])?;tx.commit()?;Ok(r)
+    }
+
+    /// Admit a remote-template run (interactive PTY session or simple task).
+    /// No node assignment, no outbox start envelope, no worker ledger: the
+    /// remote sessions state machine owns this run's lifecycle (§5.2).
+    pub fn admit_remote_run(&mut self,actor:&Actor,template:&str,admission:&RemoteRunAdmission,now:u64)->Result<Run>{
+        let actor_id=match actor{Actor::Local(s)|Actor::AoSession(s)=>s};ensure!(crate::config::valid_id(actor_id),"invalid actor");
+        ensure!(REMOTE_SESSION_TEMPLATES.contains(&template),"unknown fixed template");
+        ensure!(matches!(admission.mode.as_str(),"interactive"|"simple_task"),"invalid remote session mode");
+        ensure!(crate::config::valid_id(&admission.session_id),"invalid remote session id");
+        let digest=hex::encode(Sha256::digest(admission.command.as_bytes()));
+        let status=if admission.queued {"queued"}else{"running"};
+        let run=Run{id:Uuid::new_v4().to_string(),owner:actor.clone(),template:template.into(),status:status.into(),attempt:1,epoch:Uuid::new_v4().to_string(),session:None,spawn_intent:false,deadline:now.checked_add(6*3600).context("deadline overflow")?,detail:json!({"created_at":now,"progress_at":now,"remote":{"mode":admission.mode,"host":admission.host,"port":admission.port,"username":admission.username,"command_digest":digest,"command_bytes":admission.command.len()}})};
+        let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("INSERT INTO runs(id,body,status,attempt) VALUES(?1,?2,?3,?4)",params![run.id,serde_json::to_string(&run)?,run.status,run.attempt])?;
+        tx.execute("INSERT INTO remote_sessions(run_id,session_id,attempt,epoch,mode,worker_host,worker_port,worker_username,remote_session_id,command_digest,status,last_output_seq,reconnect_count,last_contact_at,detail_json) VALUES(?1,?2,1,?3,?4,?5,?6,?7,NULL,?8,?9,0,0,?10,'{}')",
+            params![run.id,admission.session_id,run.epoch,admission.mode,admission.host,admission.port as i64,admission.username,digest,status,now as i64])?;
+        Store::audit_tx(&tx,json!({"at":now,"actor":actor,"action":"remote.run_admitted","run_id":run.id,"template":template,"mode":admission.mode,"host":admission.host,"queued":admission.queued}))?;
+        tx.commit()?;Ok(run)
+    }
+
+    /// Write one observed remote-session state and mirror it onto the Run row
+    /// (§5.3 mapping). The session status vocabulary is the PTY state machine's;
+    /// the Run status is the unified ledger's. One transaction, one audit row.
+    pub fn remote_session_transition(&mut self,run_id:&str,session_status:&str,remote_session_id:Option<&str>,exit_code:Option<i32>,now:u64)->Result<Run>{
+        let mapped=match (session_status,exit_code) {
+            ("queued",_)=>"queued",
+            ("starting",_)=>"running",
+            ("running",_)=>"running",
+            ("disconnected",_)=>"unknown",
+            ("exited",Some(0))=>"done",
+            ("exited",Some(_))=>"failed",
+            ("exited",None)=>"failed",
+            ("failed",_)=>"failed",
+            ("stopped",_)=>"cancelled",
+            ("unknown",_)=>"unknown",
+            _=>anyhow::bail!("invalid remote session status"),
+        };
+        let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut run=read_run(&tx,run_id)?;
+        ensure!(is_remote_template(&run.template),"remote_session_transition requires a remote template");
+        let changed=tx.execute("UPDATE remote_sessions SET status=?1,remote_session_id=COALESCE(?2,remote_session_id),last_contact_at=?3 WHERE run_id=?4",
+            params![session_status,remote_session_id,now as i64,run_id])?;
+        ensure!(changed==1,"remote session row missing for run");
+        run.status=mapped.into();
+        run.detail["progress_at"]=json!(now);
+        save_run(&tx,&run)?;
+        Store::audit_tx(&tx,json!({"at":now,"action":format!("remote_session.{session_status}"),"run_id":run_id,"exit_code":exit_code}))?;
+        tx.commit()?;Ok(run)
+    }
+
+    /// Read persisted remote-session rows (newest contact first).
+    pub fn list_remote_sessions(&self,limit:usize)->Result<Vec<RemoteSessionRow>>{
+        let mut stmt=self.db.prepare("SELECT run_id,session_id,attempt,epoch,mode,worker_host,worker_port,worker_username,remote_session_id,command_digest,status,last_output_seq,reconnect_count,last_contact_at,detail_json FROM remote_sessions ORDER BY last_contact_at DESC LIMIT ?1")?;
+        let rows=stmt.query_map([limit.min(500) as i64],|r|Ok(RemoteSessionRow{
+            run_id:r.get(0)?,session_id:r.get(1)?,attempt:r.get::<_,i64>(2)? as u32,epoch:r.get(3)?,
+            mode:r.get(4)?,worker_host:r.get(5)?,worker_port:r.get::<_,i64>(6)? as u16,worker_username:r.get(7)?,
+            remote_session_id:r.get(8)?,command_digest:r.get(9)?,status:r.get(10)?,
+            last_output_seq:r.get::<_,i64>(11)? as u64,reconnect_count:r.get::<_,i64>(12)? as u64,
+            last_contact_at:r.get::<_,i64>(13)? as u64,
+            detail:serde_json::from_str(&r.get::<_,String>(14)?).map_err(|e|rusqlite::Error::FromSqlConversionFailure(14,rusqlite::types::Type::Text,Box::new(e)))?,
+        }))?;
+        rows.map(|row|row.map_err(Into::into)).collect()
     }
     pub fn dispatch_project(&mut self,actor:&Actor,work:&super::project_work::ProjectWork,now:u64)->Result<Run>{
         self.dispatch_project_with_skills(actor,work,&[],now)
@@ -953,7 +1053,7 @@ impl Store {
         let version:u32=db.pragma_query_value(None,"user_version",|r|r.get(0))?;
         let deployment:String=db.query_row("SELECT value FROM metadata WHERE key='deployment'",[],|r|r.get(0))?;
         let address:String=db.query_row("SELECT address FROM nodes WHERE id=?1",[&config.worker_id],|r|r.get(0))?;
-        ensure!(version==2 && deployment==config.deployment && address==format!("{}:22",config.host),"historical controller identity mismatch");
+        ensure!((2..=3).contains(&version) && deployment==config.deployment && address==format!("{}:22",config.host),"historical controller identity mismatch");
         Ok(Self{db,deployment,nodes:vec![],readiness_required:true})
     }
     pub(super) fn held_runs(&self) -> Result<Vec<Run>> {
