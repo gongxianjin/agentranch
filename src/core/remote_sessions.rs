@@ -430,11 +430,36 @@ impl Drop for RemoteSessions {
 
 fn short(id: &str) -> &str { id.get(..8).unwrap_or(id) }
 
+/// Metadata schema for the protocol-v2 helper; the frame MAGIC is a framing
+/// constant only and stays at `/1`.
+const SESSION_SCHEMA: &str = "ao-paramiko-session/2";
+
+/// Manager-generated session identity: `ao-` + 8 hex digits.
+fn is_valid_session_id(id: &str) -> bool {
+    id.len() == 11 && id.starts_with("ao-") && id[3..].bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 /// Frame: MAGIC + u32be(meta_len) + meta JSON + u32be(password_len) + password.
+/// Generates a fresh session identity and `resume: new`.
 pub fn build_frame(spec: &SessionSpec) -> Result<Vec<u8>> {
+    let session_id = format!("ao-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+    build_frame_with(spec, &session_id, "new")
+}
+
+/// Frame with explicit session identity and resume mode (`new` | `attach` |
+/// `query`) — protocol v2. `attach`/`query` readdress a live session by its
+/// `session_id` instead of running the original command again.
+pub fn build_frame_with(spec: &SessionSpec, session_id: &str, resume: &str) -> Result<Vec<u8>> {
     spec.validate()?;
+    ensure!(is_valid_session_id(session_id), "session id must be `ao-` + 8 hex digits");
+    ensure!(
+        matches!(resume, "new" | "attach" | "query"),
+        "resume must be new, attach or query"
+    );
     let metadata = serde_json::json!({
-        "schema": "ao-paramiko-session/1",
+        "schema": SESSION_SCHEMA,
+        "session_id": session_id,
+        "resume": resume,
         "host": spec.host.trim(),
         "port": spec.port,
         "user": spec.username,
@@ -455,6 +480,60 @@ pub fn build_frame(spec: &SessionSpec) -> Result<Vec<u8>> {
     frame.extend_from_slice(&(password.len() as u32).to_be_bytes());
     frame.extend_from_slice(password);
     Ok(frame)
+}
+
+/// Parsed `AO-HELLO {...}` prefix line a protocol-v2 helper writes before any
+/// PTY bytes: which reattach capability the worker has (`tmux` | `none`) and
+/// the session identity in use. Any malformed prefix — or a v1 helper's plain
+/// PTY bytes — is `None`, never a hang.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionHello {
+    pub protocol: u32,
+    pub session_id: String,
+    pub reattach: String,
+}
+
+pub fn parse_hello(stdout_prefix: &[u8]) -> Option<SessionHello> {
+    let text = std::str::from_utf8(stdout_prefix).ok()?;
+    let line = text.strip_prefix("AO-HELLO ")?.lines().next()?;
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    if value.get("schema")?.as_str()? != "ao-session-hello/1" { return None; }
+    let protocol = value.get("protocol")?.as_u64()?;
+    if protocol != 2 { return None; }
+    let session_id = value.get("session_id")?.as_str()?;
+    if session_id.is_empty() { return None; }
+    let reattach = value.get("reattach")?.as_str()?;
+    if reattach != "tmux" && reattach != "none" { return None; }
+    Some(SessionHello {
+        protocol: protocol as u32,
+        session_id: session_id.to_owned(),
+        reattach: reattach.to_owned(),
+    })
+}
+
+/// One-shot liveness report from a `resume: query` helper run:
+/// `running` (still attached), `exited` (marker + exit code seen),
+/// `not_found` (no such tmux session), or `unknown` (no capability).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueryReport {
+    pub state: String,
+    pub exit_code: Option<i32>,
+    pub tail: String,
+}
+
+pub fn parse_query_report(line: &str) -> Result<QueryReport> {
+    let value: serde_json::Value = serde_json::from_str(line).context("query report is not valid JSON")?;
+    ensure!(
+        value.get("schema").and_then(|schema| schema.as_str()) == Some("ao-session-query/1"),
+        "unsupported query report schema"
+    );
+    let state = value.get("state").and_then(|state| state.as_str()).context("query report state is missing")?.to_owned();
+    let exit_code = value
+        .get("exit_code")
+        .and_then(|code| code.as_i64())
+        .and_then(|code| i32::try_from(code).ok());
+    let tail = value.get("tail").and_then(|tail| tail.as_str()).unwrap_or_default().to_owned();
+    Ok(QueryReport { state, exit_code, tail })
 }
 
 #[cfg(test)]
@@ -511,7 +590,7 @@ mod tests {
         let offset = SESSION_MAGIC.len();
         let len = u32::from_be_bytes(frame[offset..offset + 4].try_into().unwrap()) as usize;
         let meta: serde_json::Value = serde_json::from_slice(&frame[offset + 4..offset + 4 + len]).unwrap();
-        assert_eq!(meta["schema"], "ao-paramiko-session/1");
+        assert_eq!(meta["schema"], "ao-paramiko-session/2");
         assert_eq!(meta["host"], "10.0.0.5");
         assert_eq!(meta["command"], "cd /repo && claude");
         assert!(!frame[offset + 4..offset + 4 + len].windows(6).any(|w| w == b"secret"));
