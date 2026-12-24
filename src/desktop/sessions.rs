@@ -218,17 +218,39 @@ impl SessionsUi {
                 components::page_header(ui, "远程会话", "左侧选择 Worker、填写远端目录与命令，点“新建会话”。多个会话可同时并行，互不占本地资源。");
                 return;
             };
-            self.ledger_row_body(ui, row, sessions, commands);
+            self.ledger_row_body(ui, row, sessions, workers, commands);
         });
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
         back
+    }
+
+    /// Refill the restored entry's worker password from the configured worker
+    /// before a manual query/reconnect. Restored specs carry no password (the
+    /// ledger stores a digest only); the saved plaintext connection settings
+    /// are the source — matched by host and username, landing in memory only.
+    /// Returns false when the action cannot proceed: no matching password (or
+    /// no entry) — the operator sees why and nothing is submitted.
+    fn refill_password(&mut self, sessions: &RemoteSessions, workers: &[ConfiguredWorker], row: &LedgerRow) -> bool {
+        let worker = workers.iter().find(|worker| {
+            worker.host.trim() == row.host && worker.username.trim() == row.username && !worker.password.is_empty()
+        });
+        match worker {
+            Some(worker) => match sessions.set_password(row.session_id, worker.password.trim()) {
+                Ok(()) => { self.error = None; true }
+                Err(error) => { self.error = Some(error.to_string()); false }
+            },
+            None => {
+                self.error = Some("连接设置里没有该 Worker 的密码；请先在连接设置填写并保存，再查询/重连。".into());
+                false
+            }
+        }
     }
 
     /// Central-panel body for one ledger row. Status decides the affordances:
     /// unknown → query only (input disabled, no send, no AO takeover claims);
     /// disconnected → reconnect; terminal → exit code, diff digest and tail
     /// view for simple tasks; otherwise the live terminal with input/^C/stop.
-    fn ledger_row_body(&mut self, ui: &mut egui::Ui, row: &LedgerRow, sessions: &RemoteSessions, commands: &mut Vec<(String, UiCommand)>) {
+    fn ledger_row_body(&mut self, ui: &mut egui::Ui, row: &LedgerRow, sessions: &RemoteSessions, workers: &[ConfiguredWorker], commands: &mut Vec<(String, UiCommand)>) {
         ui.horizontal_wrapped(|ui| {
             ui.heading(RichText::new(&row.title).strong());
             ui.label(RichText::new(format!("{}@{}", row.username, row.host)).color(theme::MUTED));
@@ -257,16 +279,22 @@ impl SessionsUi {
             ui.small("先“查询远端”确认真实状态，再决定重连或放弃；在确认前不要继续输入。");
             ui.add_enabled(false, egui::TextEdit::singleline(&mut self.input).hint_text("状态未知，查询恢复后再输入"));
             if ui.button("查询远端").clicked() {
-                commands.push((format!("remote-query:{}", row.run_id), UiCommand::RemoteSessionQuery { run_id: row.run_id.to_owned() }));
+                if self.refill_password(sessions, workers, row) {
+                    commands.push((format!("remote-query:{}", row.run_id), UiCommand::RemoteSessionQuery { run_id: row.run_id.to_owned() }));
+                }
             }
+            if let Some(error) = &self.error { ui.label(RichText::new(error).color(theme::WARN)); }
             return;
         }
         if row.session_status == "disconnected" {
             ui.label("会话已断开：远端 tmux 会话可能仍在运行。重连会接管现有会话，不重新执行命令。");
             ui.add_enabled(false, egui::TextEdit::singleline(&mut self.input).hint_text("重连后再输入"));
             if ui.button("重连").clicked() {
-                commands.push((format!("remote-reconnect:{}", row.run_id), UiCommand::RemoteSessionReconnect { run_id: row.run_id.to_owned() }));
+                if self.refill_password(sessions, workers, row) {
+                    commands.push((format!("remote-reconnect:{}", row.run_id), UiCommand::RemoteSessionReconnect { run_id: row.run_id.to_owned() }));
+                }
             }
+            if let Some(error) = &self.error { ui.label(RichText::new(error).color(theme::WARN)); }
             return;
         }
         if let Some(view) = row.view {

@@ -353,3 +353,35 @@ fn restore_marks_unidentified_rows_non_reattachable() {
     assert_eq!(restored.detail["non_reattachable"], serde_json::json!(true),
         "the row is latched non-reattachable");
 }
+
+// ---------------------------------------------------------------------------
+// 9) a restored entry's empty password is refilled in memory before attach:
+//    restored specs carry no password, the frame builder rejects one, and the
+//    UI refill unblocks query/reconnect without anything touching the ledger
+// ---------------------------------------------------------------------------
+
+#[test]
+fn restored_entry_accepts_password_refill() {
+    use agentranch::core::remote_sessions::build_frame_with;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("state/controller.sqlite");
+    let mut store = open(&path);
+    let run = store
+        .admit_remote_run(&Actor::Local("gui".into()), "remote-session-v1", &admission("ao-live"), 1000)
+        .unwrap();
+    store.set_remote_session_identity(&run.id, "ao-1a2b3c4d", 1005).unwrap();
+    store.remote_session_transition(&run.id, "disconnected", Some("ao-1a2b3c4d"), None, 1010).unwrap();
+
+    let sessions = RemoteSessions::with_paths(Path::new("missing-python").into(), Path::new("missing-helper").into());
+    restore(&sessions, &mut store, 2000).unwrap();
+    let spec = sessions.entry_spec("ao-live").expect("the reattachable row returns as an entry");
+    assert_eq!(spec.password, "", "restored specs carry no password");
+    assert!(build_frame_with(&spec, "ao-1a2b3c4d", "attach").is_err(),
+        "an empty password cannot build an attach frame");
+
+    sessions.set_password("ao-live", "secret").unwrap();
+    let spec = sessions.entry_spec("ao-live").unwrap();
+    assert_eq!(spec.password, "secret", "the refill lands on the entry spec only");
+    assert!(build_frame_with(&spec, "ao-1a2b3c4d", "attach").is_ok(),
+        "the refilled spec builds the reconnect frame");
+}

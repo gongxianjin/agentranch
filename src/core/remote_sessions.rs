@@ -424,6 +424,27 @@ impl RemoteSessions {
         entries.iter().find(|entry| entry.id == id).map(|entry| entry.session_key.clone())
     }
 
+    /// Refill one entry's worker password in memory. Restored entries carry no
+    /// password (the ledger stores a digest only); the desktop resolves the
+    /// configured worker's password at click time and lands it here so the
+    /// attach/query frames validate. Nothing is written to the ledger, and the
+    /// password dies with the entry (plaintext handling is the operator's
+    /// standing choice).
+    pub fn set_password(&self, id: &str, password: &str) -> Result<()> {
+        ensure!(!password.is_empty(), "worker password is empty");
+        let mut entries = self.entries.lock().map_err(|_| anyhow::anyhow!("session registry unavailable"))?;
+        let entry = entries.iter_mut().find(|entry| entry.id == id).context("unknown session")?;
+        entry.spec.password = password.to_owned();
+        Ok(())
+    }
+
+    /// A copy of one entry's session spec (host, credentials, mode). Used for
+    /// diagnostics and tests; passwords are shown in plaintext by design.
+    pub fn entry_spec(&self, id: &str) -> Option<SessionSpec> {
+        let entries = self.entries.lock().ok()?;
+        entries.iter().find(|entry| entry.id == id).map(|entry| entry.spec.clone())
+    }
+
     /// Reattach a disconnected session's tmux window in place. Spawns a
     /// protocol-v2 helper with `resume: attach`, consumes its `AO-HELLO`
     /// prefix synchronously (the service thread may block up to the helper's

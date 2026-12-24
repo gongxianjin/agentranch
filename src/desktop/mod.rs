@@ -599,6 +599,9 @@ impl Workbench {
     }
 
     #[cfg(test)]
+    pub fn remote_sessions_for_test(&self) -> &agentranch::core::remote_sessions::RemoteSessions { &self.remote_sessions }
+
+    #[cfg(test)]
     pub fn set_diagnostics_for_test(&mut self, diagnostics: bool) { self.diagnostics = diagnostics; }
 
     #[cfg(test)]

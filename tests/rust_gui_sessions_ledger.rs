@@ -226,3 +226,83 @@ fn inbox_lists_unknown_and_terminal_simple_tasks() {
     assert!(text.contains("查询远端"), "navigated page must select the unknown row: {text}");
     assert!(text.contains("会话状态未知"), "navigated page must show the unknown copy for the selected row: {text}");
 }
+
+// ---------------------------------------------------------------------------
+// 修复轮：恢复条目的密码回填。Workbench 构造器在账本文件已存在时走真实
+// restore 路径；预建一条已回填身份的 disconnected 行，验证点击“重连”时
+// 从连接设置的明文密码回填条目（只落内存，不写账本）。
+// ---------------------------------------------------------------------------
+
+fn ledger_seed(ui_dir: &std::path::Path) -> String {
+    let mut projects = agentranch::core::projects::Projects::open(ui_dir).unwrap();
+    let ledger = projects.ledger();
+    let run = ledger
+        .admit_remote_run(
+            &agentranch::config::Actor::Local("gui".into()),
+            "remote-session-v1",
+            &agentranch::core::store::RemoteRunAdmission {
+                mode: "interactive".into(), host: "worker-1".into(), port: 22,
+                username: "root".into(), command: "cd /repo && claude".into(),
+                queued: false, session_id: "sess-d1".into(), label: "断线会话".into(),
+            },
+            1000,
+        )
+        .unwrap();
+    ledger.set_remote_session_identity(&run.id, "ao-1a2b3c4d", 1005).unwrap();
+    ledger.remote_session_transition(&run.id, "disconnected", Some("ao-1a2b3c4d"), None, 1010).unwrap();
+    run.id
+}
+
+fn workbench_with_ledger(context: &egui::Context, rows: Vec<serde_json::Value>, ui_dir: &std::path::Path) -> desktop::Workbench {
+    let mut app = desktop::Workbench::new_with_provisioner(ServiceOptions {
+        mode: Mode::Real, state_dir: ui_dir.to_path_buf(), worker_exe: "unused.exe".into(),
+        gateway_key: None, gateway_model_token: None, remote_sessions: None,
+    }, context, Box::new(MissingHelperProvisioner)).unwrap();
+    if app.onboarding_form_open_for_test() {
+        for _ in 0..3 { frame(&mut app, context, vec![]); }
+        click_label(&mut app, context, "关闭设置");
+        for _ in 0..3 { frame(&mut app, context, vec![]); }
+    }
+    app
+}
+
+#[test]
+fn reconnect_refills_password_from_configured_worker() {
+    let context = egui::Context::default();
+    let root = tempfile::tempdir().unwrap();
+    let ui_dir = root.path().join("ui");
+    let run_id = ledger_seed(&ui_dir);
+    let mut app = workbench_with_ledger(&context, vec![], &ui_dir);
+    app.set_configured_workers_for_test(["worker-1", "", "", ""], "pw");
+    app.set_snapshot_for_test(snapshot_with(vec![
+        row(&run_id, "sess-d1", "断线会话", "disconnected", "running", "interactive", None, None),
+    ]));
+    open_sessions(&mut app, &context);
+    assert!(rendered(&mut app, &context).contains("重连"));
+    click_label(&mut app, &context, "重连");
+    let spec = app.remote_sessions_for_test().entry_spec("sess-d1")
+        .expect("constructor restore seeded the reattachable entry");
+    assert_eq!(spec.password, "pw",
+        "clicking reconnect refills the restored entry's password from the configured worker");
+}
+
+#[test]
+fn query_without_worker_password_stays_local() {
+    let context = egui::Context::default();
+    let root = tempfile::tempdir().unwrap();
+    let ui_dir = root.path().join("ui");
+    let run_id = ledger_seed(&ui_dir);
+    let mut app = workbench_with_ledger(&context, vec![], &ui_dir);
+    app.set_configured_workers_for_test(["worker-1", "", "", ""], "");
+    app.set_snapshot_for_test(snapshot_with(vec![
+        row(&run_id, "sess-d1", "断线会话", "unknown", "unknown", "interactive", None, None),
+    ]));
+    open_sessions(&mut app, &context);
+    let text = rendered(&mut app, &context);
+    assert!(text.contains("查询远端"));
+    click_label(&mut app, &context, "查询远端");
+    let text = rendered(&mut app, &context);
+    assert!(text.contains("该 Worker 的密码"), "the operator is told to fill the password first: {text}");
+    let spec = app.remote_sessions_for_test().entry_spec("sess-d1").unwrap();
+    assert_eq!(spec.password, "", "no refill without a configured password");
+}
