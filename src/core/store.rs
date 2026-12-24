@@ -1081,7 +1081,11 @@ impl Store {
         run.detail["progress_at"]=json!(now);
         run.detail["abandon"]=json!({"reason":reason,"at":now,"actor":actor});
         save_run(&tx,&run)?;
-        tx.execute("UPDATE remote_sessions SET last_contact_at=?1 WHERE run_id=?2",params![now as i64,run_id])?;
+        // The session row lands on the same terminal status as the run: a row
+        // left on `unknown` keeps the sessions page rendering the abandoned
+        // session as recoverable (query/reconnect would be refused as already
+        // terminal).
+        tx.execute("UPDATE remote_sessions SET status='abandoned', last_contact_at=?1 WHERE run_id=?2",params![now as i64,run_id])?;
         Store::audit_tx(&tx,json!({"at":now,"actor":actor,"action":"run.abandon","run_id":run_id,"reason":reason}))?;
         tx.commit()?;Ok(run)
     }

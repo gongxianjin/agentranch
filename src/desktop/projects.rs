@@ -782,14 +782,15 @@ impl Projects {
                 home_row(ui, row, &mut open);
             }
         });
-        // 远程会话收件箱：账本驱动的两条入口——unknown 行需要先查询恢复；
-        // 已终态的简单任务行可回看结果摘要。条目只导航到会话页，不派发命令。
+        // 远程会话收件箱：账本驱动的两条入口——unknown 行需要先查询恢复（run
+        // 终态的行不算 unknown：放弃过的会话不再是可恢复的）；已终态的简单任
+        // 务行可回看结果摘要。条目只导航到会话页，不派发命令。
+        let run_terminal = |status: &str| matches!(status.as_str(), "done" | "failed" | "exited" | "stopped" | "abandoned");
         let unknown_remote: Vec<&agentranch::core::remote_ledger::RemoteSessionView> = snapshot.remote_sessions.iter()
-            .filter(|row| row.session_status == "unknown" || row.run_status == "unknown").collect();
+            .filter(|row| !run_terminal(&row.run_status) && (row.session_status == "unknown" || row.run_status == "unknown")).collect();
         let terminal_simple: Vec<&agentranch::core::remote_ledger::RemoteSessionView> = snapshot.remote_sessions.iter()
-            .filter(|row| row.mode == "simple_task" && row.session_status != "unknown" && row.run_status != "unknown"
-                && (matches!(row.session_status.as_str(), "exited" | "failed" | "stopped")
-                    || matches!(row.run_status.as_str(), "done" | "failed" | "exited" | "stopped")))
+            .filter(|row| row.mode == "simple_task" && !row.session_status.is_empty()
+                && (run_terminal(&row.session_status) || run_terminal(&row.run_status)))
             .collect();
         components::quiet_section(ui, "远程会话", |ui| {
             if unknown_remote.is_empty() && terminal_simple.is_empty() {
@@ -803,7 +804,8 @@ impl Projects {
                 }
             }
             for row in terminal_simple.iter() {
-                let label = format!("{} · 已结束（查看结果）", remote_inbox_label(row));
+                let outcome = if row.run_status == "abandoned" || row.session_status == "abandoned" { "已放弃（查看会话）" } else { "已结束（查看结果）" };
+                let label = format!("{} · {}", remote_inbox_label(row), outcome);
                 if ui.button(label).clicked() {
                     self.sessions_toggle = true;
                     self.sessions_focus = Some(row.run_id.clone());

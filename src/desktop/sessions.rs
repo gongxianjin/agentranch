@@ -211,7 +211,7 @@ impl SessionsUi {
                     ui.label(RichText::new("还没有会话。").color(theme::MUTED));
                 }
                 for row in &rows {
-                    let label = format!("{}\n{} · {}", row.title, row.host, status_label(row.session_status));
+                    let label = format!("{}\n{} · {}", row.title, row.host, status_label(display_status(row)));
                     if ui.selectable_label(self.selected.as_deref() == Some(row.run_id), label).clicked() {
                         self.selected = Some(row.run_id.to_owned());
                         self.abandon_armed = false;
@@ -279,8 +279,10 @@ impl SessionsUi {
         ui.horizontal_wrapped(|ui| {
             ui.heading(RichText::new(&row.title).strong());
             ui.label(RichText::new(format!("{}@{}", row.username, row.host)).color(theme::MUTED));
-            let unknown = row.session_status == "unknown" || row.run_status == "unknown";
-            let status_text = if row.run_status.is_empty() || row.run_status == row.session_status {
+            let unknown = !terminal_run(row.run_status) && (row.session_status == "unknown" || row.run_status == "unknown");
+            let status_text = if terminal_run(row.run_status) {
+                status_label(display_status(row)).to_string()
+            } else if row.run_status.is_empty() || row.run_status == row.session_status {
                 status_label(row.session_status).to_string()
             } else {
                 format!("{}（账本：{}）", status_label(row.session_status), status_label(row.run_status))
@@ -298,7 +300,7 @@ impl SessionsUi {
             }
         }
         ui.separator();
-        let unknown = row.session_status == "unknown" || row.run_status == "unknown";
+        let unknown = !terminal_run(row.run_status) && (row.session_status == "unknown" || row.run_status == "unknown");
         if unknown {
             ui.label(RichText::new("未知/需恢复：会话状态未知，远端可能已中断或重启。").color(theme::WARN));
             ui.small("先“查询远端”确认真实状态，再决定重连或放弃；在确认前不要继续输入。");
@@ -482,16 +484,24 @@ fn status_label(status: &str) -> &'static str {
         "starting" => "启动中",
         "queued" => "排队中",
         "disconnected" => "已断开",
+        "abandoned" => "已放弃",
         "done" => "已完成",
         _ => "未知",
     }
 }
 
 /// PTY 状态机的终态；非终态（含 disconnected/unknown）都可继续恢复。
-fn terminal_session(status: &str) -> bool { matches!(status, "exited" | "failed" | "stopped") }
+fn terminal_session(status: &str) -> bool { matches!(status, "exited" | "failed" | "stopped" | "abandoned") }
 
 /// 统一账本 Run 的终态；"unknown" 不是终态（需要先查询恢复）。
-fn terminal_run(status: &str) -> bool { matches!(status, "done" | "failed" | "exited" | "stopped") }
+fn terminal_run(status: &str) -> bool { matches!(status, "done" | "failed" | "exited" | "stopped" | "abandoned") }
+
+/// UI 展示的生效状态：统一账本的 run 一旦终态就是权威记录——运行时镜像行
+/// 若停在 unknown（例如旧版本放弃时只落了 run），不得让该行继续显示为可恢
+/// 复；run 非终态时以运行时会话状态为准。
+fn display_status<'a>(row: &'a LedgerRow<'a>) -> &'a str {
+    if terminal_run(row.run_status) { row.run_status } else { row.session_status }
+}
 
 /// Prefer the provisioned gateway known_hosts; fall back to a local state file.
 fn known_hosts_for(snapshot: &AppSnapshot, state_dir: &str) -> String {

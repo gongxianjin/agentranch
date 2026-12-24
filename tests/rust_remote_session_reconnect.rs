@@ -374,6 +374,39 @@ fn manual_query_without_evidence_parks_unknown() {
 }
 
 // ---------------------------------------------------------------------------
+// 修复轮（2026-12-24，GUI 实机验收暴露）：放弃只把 run 标 abandoned，会话行
+// 停在 unknown —— 会话页继续把已放弃的会话渲染成“未知/需恢复”，还提供一
+// 个必然被拒（already terminal）的“查询远端”按钮。放弃是终态：会话行必须
+// 同步落终态，UI 才能显示“已放弃”并停用恢复操作。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn abandon_marks_the_session_row_terminal() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("state/controller.sqlite");
+    let mut store = open(&path);
+    let run = store
+        .admit_remote_run(&Actor::Local("gui".into()), "simple-task-v1", &simple_task_admission("ao-giveup"), 1000)
+        .unwrap();
+    store.set_remote_session_identity(&run.id, "ao-giveup", 1005).unwrap();
+    store.remote_session_transition(&run.id, "unknown", Some("ao-giveup"), None, 1010).unwrap();
+
+    let sessions = RemoteSessions::with_paths(Path::new("missing-python").into(), Path::new("missing-helper").into());
+    remote_session_command(
+        &mut store,
+        &sessions,
+        UiCommand::RemoteSessionAbandon { run_id: run.id.clone(), reason: "远端状态无法证明".into() },
+        2000,
+    )
+    .unwrap();
+
+    assert_eq!(store.run(&run.id).unwrap().status, "abandoned");
+    let session_row = store.remote_session_row(&run.id).unwrap();
+    assert_eq!(session_row.status, "abandoned",
+        "the session row must land on the same terminal status as the run");
+}
+
+// ---------------------------------------------------------------------------
 // 6) a manager restart re-arms non-terminal sessions without spawning anything
 // ---------------------------------------------------------------------------
 
