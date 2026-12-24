@@ -354,7 +354,8 @@ impl Workbench {
             let ledger = std::path::Path::new(&app.state_dir).join("project-workflow").join("controller.sqlite");
             if ledger.is_file() {
                 if let Ok(mut projects) = agentranch::core::projects::Projects::open(std::path::Path::new(&app.state_dir)) {
-                    let _ = agentranch::core::remote_sessions::restore(&app.remote_sessions, projects.ledger());
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                    let _ = agentranch::core::remote_sessions::restore(&app.remote_sessions, projects.ledger(), now);
                 }
             }
         }

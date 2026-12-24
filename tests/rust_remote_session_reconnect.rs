@@ -270,13 +270,16 @@ fn restore_loads_nonterminal_rows_without_spawning() {
     let running = store
         .admit_remote_run(&Actor::Local("gui".into()), "remote-session-v1", &admission("ao-live"), 1000)
         .unwrap();
+    // A reattachable live row has its helper identity backfilled by the first
+    // reconcile tick; a row without one is latched non-reattachable instead.
+    store.set_remote_session_identity(&running.id, "ao-key-live", 1005).unwrap();
     let unknown = store
         .admit_remote_run(&Actor::Local("gui".into()), "remote-session-v1", &admission("ao-gone"), 1000)
         .unwrap();
     store.remote_session_transition(&unknown.id, "unknown", Some("ao-key-gone"), None, 1000).unwrap();
 
     let sessions = RemoteSessions::with_paths(Path::new("missing-python").into(), Path::new("missing-helper").into());
-    restore(&sessions, &store).unwrap();
+    restore(&sessions, &mut store, 1500).unwrap();
 
     let views = sessions.views();
     assert_eq!(views.len(), 2, "both non-terminal rows return as entries");
@@ -291,7 +294,7 @@ fn restore_loads_nonterminal_rows_without_spawning() {
     // Terminal rows must not return.
     store.remote_session_transition(&running.id, "exited", None, Some(0), 1100).unwrap();
     let other = RemoteSessions::with_paths(Path::new("missing-python").into(), Path::new("missing-helper").into());
-    restore(&other, &store).unwrap();
+    restore(&other, &mut store, 1600).unwrap();
     let views = other.views();
     assert_eq!(views.len(), 1, "terminal runs are not restored");
     assert_eq!(views[0].id, "ao-gone");
@@ -321,4 +324,32 @@ fn attach_and_query_frames_accept_command_less_specs() {
     assert!(build_frame_with(&spec, "ao-1234abcd", "attach").is_ok());
     assert!(build_frame_with(&spec, "ao-1234abcd", "query").is_ok());
     assert!(build_frame_with(&spec, "ao-1234abcd", "new").is_err());
+}
+
+// ---------------------------------------------------------------------------
+// 8) a row the helper never identified is latched non-reattachable instead of
+//    gaining an invented session identity (spec §5.1: never fabricate a
+//    remote_session_id — mark the row unrecoverable)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn restore_marks_unidentified_rows_non_reattachable() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("state/controller.sqlite");
+    let mut store = open(&path);
+    let unmarked = store
+        .admit_remote_run(&Actor::Local("gui".into()), "remote-session-v1", &admission("ao-noid"), 1000)
+        .unwrap();
+    store.remote_session_transition(&unmarked.id, "disconnected", None, None, 1000).unwrap();
+
+    let sessions = RemoteSessions::with_paths(Path::new("missing-python").into(), Path::new("missing-helper").into());
+    restore(&sessions, &mut store, 2000).unwrap();
+
+    let views = sessions.views();
+    assert!(views.iter().all(|view| view.id != "ao-noid"),
+        "an unidentified row has nothing to reattach — no entry is seeded: {views:?}");
+    let restored = row(&mut store, "ao-noid");
+    assert_eq!(restored.remote_session_id, None, "the ledger must not gain an invented identity");
+    assert_eq!(restored.detail["non_reattachable"], serde_json::json!(true),
+        "the row is latched non-reattachable");
 }

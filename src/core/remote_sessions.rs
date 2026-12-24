@@ -575,11 +575,18 @@ impl Drop for RemoteSessions {
 /// the reconcile driver or the manual commands, once the operator has refilled
 /// the worker password in the UI. Rows already present in the registry are
 /// skipped, so a double restore is a no-op.
-pub fn restore(sessions: &RemoteSessions, store: &crate::core::store::Store) -> Result<()> {
+pub fn restore(sessions: &RemoteSessions, store: &mut crate::core::store::Store, now: u64) -> Result<()> {
     for row in store.list_remote_sessions(500)? {
         if sessions.session_key(&row.session_id).is_some() { continue; }
         let run = store.run(&row.run_id)?;
         if crate::core::store::is_terminal_status(&run.status) { continue; }
+        // Spec §5.1: a session the helper never identified has no stable id to
+        // reattach — latch the row unrecoverable instead of inventing an
+        // identity that would attach to nothing.
+        let Some(remote_session_id) = row.remote_session_id.clone() else {
+            store.set_remote_non_reattachable(&row.run_id, now)?;
+            continue;
+        };
         let status = if row.status == "unknown" { "unknown" } else { "disconnected" };
         let label = run.detail["remote"]["label"].as_str().unwrap_or(&row.worker_host).to_owned();
         let spec = SessionSpec {
@@ -594,7 +601,7 @@ pub fn restore(sessions: &RemoteSessions, store: &crate::core::store::Store) -> 
             rows: 36,
             mode: row.mode.clone(),
         };
-        let session_key = row.remote_session_id.clone().unwrap_or_else(new_session_key);
+        let session_key = remote_session_id;
         let log = Arc::new(Mutex::new(SessionLog { status: status.into(), ..Default::default() }));
         let mut entries = sessions.entries.lock().map_err(|_| anyhow::anyhow!("session registry unavailable"))?;
         entries.push(Entry { spec, id: row.session_id, session_key, log, runtime: None });
