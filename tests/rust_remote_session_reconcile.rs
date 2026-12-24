@@ -298,3 +298,81 @@ fn snapshot_projection_lists_remote_sessions() {
     assert!(v.non_reattachable, "remote templates are never AO reattachable");
     assert!(v.diff_sha256.is_none());
 }
+
+// ---------------------------------------------------------------------------
+// 修复轮：探测返回 unknown（worker 无法证明远端状态，典型如没有 tmux）时，
+// 输出尾部的 __AO_EXIT__ 标记是已在手的权威退出证据（Task 7 裁定：tmux 与
+// direct-exec 两种模式都真实携带任务退出码）。已证明的非零退出必须落
+// failed，而不是停在 unknown 等人工放弃；已证明的干净退出对 interactive 落
+// done，simple_task 的门槛仍要求 diff 摘要、无摘要保持 unknown（spec §5.4）。
+// ---------------------------------------------------------------------------
+
+fn query_unknown(_id: &str) -> Result<agentranch::core::remote_sessions::QueryReport, anyhow::Error> {
+    Ok(agentranch::core::remote_sessions::QueryReport { state: "unknown".into(), exit_code: None, tail: String::new() })
+}
+
+fn disconnected_run(store: &mut Store, session_id: &str, mode: &str, template: &str, output: &[u8]) -> String {
+    let admission = RemoteRunAdmission {
+        mode: mode.into(),
+        host: "10.0.0.5".into(),
+        port: 2202,
+        username: "dev".into(),
+        command: "cd /repo && claude".into(),
+        queued: false,
+        session_id: session_id.into(),
+        label: "demo 会话".into(),
+    };
+    let run = store
+        .admit_remote_run(&Actor::Local("gui".into()), template, &admission, 1000)
+        .unwrap();
+    store.set_remote_session_identity(&run.id, "ao-1a2b3c4d", 1005).unwrap();
+    store.append_remote_output(&run.id, 1, "combined", output, 1010).unwrap();
+    store.remote_session_transition(&run.id, "disconnected", Some("ao-1a2b3c4d"), None, 1020).unwrap();
+    run.id
+}
+
+#[test]
+fn unknown_probe_with_nonzero_exit_marker_maps_failed() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("state/controller.sqlite");
+    let mut store = open(&path);
+    let run = disconnected_run(&mut store, "ao-9", "simple_task", "simple-task-v1", b"task output\n__AO_EXIT__3__");
+
+    let views = vec![view("ao-9", "simple_task", "disconnected", Some(3))];
+    reconcile_views(&views, &no_tails, &query_unknown, &attach_noop, &mut store, 2000).unwrap();
+
+    let row = store.remote_session_row(&run).unwrap();
+    assert_eq!(row.status, "exited", "the proven non-zero exit resolves the session");
+    let run_body = store.run(&run).unwrap();
+    assert_eq!(run_body.status, "failed", "a proven failure is not parked as unknown");
+    assert_eq!(run_body.detail["progress_at"], serde_json::json!(2000));
+}
+
+#[test]
+fn unknown_probe_with_clean_exit_marker_done_for_interactive() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("state/controller.sqlite");
+    let mut store = open(&path);
+    let run = disconnected_run(&mut store, "ao-8", "interactive", "remote-session-v1", b"work done\n__AO_EXIT__0__");
+
+    let views = vec![view("ao-8", "interactive", "disconnected", None)];
+    reconcile_views(&views, &no_tails, &query_unknown, &attach_noop, &mut store, 2000).unwrap();
+
+    assert_eq!(store.remote_session_row(&run).unwrap().status, "exited");
+    assert_eq!(store.run(&run).unwrap().status, "done", "a proven clean exit finishes an interactive run");
+}
+
+#[test]
+fn unknown_probe_clean_exit_stays_unknown_until_diff_digest() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("state/controller.sqlite");
+    let mut store = open(&path);
+    let run = disconnected_run(&mut store, "ao-7", "simple_task", "simple-task-v1", b"__AO_EXIT__0__");
+
+    let views = vec![view("ao-7", "simple_task", "disconnected", Some(0))];
+    reconcile_views(&views, &no_tails, &query_unknown, &attach_noop, &mut store, 2000).unwrap();
+
+    assert_eq!(store.remote_session_row(&run).unwrap().status, "unknown",
+        "the simple-task gate still demands a diff digest before done");
+    assert_eq!(store.run(&run).unwrap().status, "unknown");
+}

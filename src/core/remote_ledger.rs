@@ -246,7 +246,23 @@ fn drive_reconnect(
         }
         Ok(report) if report.state == "unknown" => {
             store.set_remote_non_reattachable(&row.run_id, now)?;
-            store.remote_session_transition(&row.run_id, "unknown", row.remote_session_id.as_deref(), None, now)?;
+            // The probe cannot prove remote state (a worker without tmux, a
+            // broken link), but the session wrap's `__AO_EXIT__` marker in the
+            // stored output is authoritative exit evidence for both tmux and
+            // direct-exec modes. A proven non-zero exit resolves as failed and
+            // a proven clean exit finishes an interactive run; the simple-task
+            // gate still demands its diff digest, so a clean exit without one
+            // stays unknown (spec §5.4).
+            let marker = store
+                .read_remote_output(&row.run_id, row.attempt)
+                .ok()
+                .as_deref()
+                .and_then(exit_marker_code);
+            match marker {
+                Some(code) if code != 0 => store.remote_session_transition(&row.run_id, "exited", row.remote_session_id.as_deref(), Some(code), now)?,
+                Some(0) if row.mode != "simple_task" => store.remote_session_transition(&row.run_id, "exited", row.remote_session_id.as_deref(), Some(0), now)?,
+                _ => store.remote_session_transition(&row.run_id, "unknown", row.remote_session_id.as_deref(), None, now)?,
+            };
         }
         Ok(_) => {}
         Err(_) => schedule_reconnect_retry(store, row, count, now)?,
