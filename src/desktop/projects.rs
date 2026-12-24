@@ -785,7 +785,7 @@ impl Projects {
         // 远程会话收件箱：账本驱动的两条入口——unknown 行需要先查询恢复（run
         // 终态的行不算 unknown：放弃过的会话不再是可恢复的）；已终态的简单任
         // 务行可回看结果摘要。条目只导航到会话页，不派发命令。
-        let run_terminal = |status: &str| matches!(status.as_str(), "done" | "failed" | "exited" | "stopped" | "abandoned");
+        let run_terminal = |status: &str| matches!(status, "done" | "failed" | "exited" | "stopped" | "abandoned");
         let unknown_remote: Vec<&agentranch::core::remote_ledger::RemoteSessionView> = snapshot.remote_sessions.iter()
             .filter(|row| !run_terminal(&row.run_status) && (row.session_status == "unknown" || row.run_status == "unknown")).collect();
         let terminal_simple: Vec<&agentranch::core::remote_ledger::RemoteSessionView> = snapshot.remote_sessions.iter()
