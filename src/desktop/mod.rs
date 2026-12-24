@@ -194,7 +194,7 @@ pub struct Workbench {
     close_reason: Option<exit_status::CloseReason>,
     projects: projects::Projects,
     /// Remote interactive AI coding sessions run on configured SSH workers.
-    remote_sessions: agentranch::core::remote_sessions::RemoteSessions,
+    remote_sessions: Arc<agentranch::core::remote_sessions::RemoteSessions>,
     sessions_ui: sessions::SessionsUi,
     /// "技能" area: import/list/preview/bind. Display state only; the store is
     /// the core's.
@@ -292,7 +292,7 @@ impl Workbench {
     }
 
     fn new_inner(
-        options: ServiceOptions,
+        mut options: ServiceOptions,
         ctx: &egui::Context,
         provisioner: Option<Box<dyn agentranch::core::provision::Provisioner>>,
         factory: Option<Arc<dyn agentranch::core::service::GatewayTransportFactory>>,
@@ -300,13 +300,22 @@ impl Workbench {
         let repaint = ctx.clone();
         let state_dir = options.state_dir.display().to_string();
         let repaint = Arc::new(move || repaint.request_repaint());
+        // The PTY runtime must exist before the service spawns so the worker
+        // thread can reconcile sessions into the unified ledger every tick.
+        let remote_sessions = Arc::new(Self::open_remote_sessions());
+        options.remote_sessions = Some(Arc::clone(&remote_sessions));
         let service = match (provisioner, factory) {
             (Some(provisioner), Some(factory)) => ServiceHandle::spawn_with_clock_provisioner_and_factory(
                 options, repaint, Arc::new(agentranch::core::native_worker::clock), provisioner, factory)?,
             (Some(provisioner), None) => ServiceHandle::spawn_with_provisioner(options, repaint, provisioner)?,
             (None, _) => ServiceHandle::spawn(options, repaint)?,
         };
-        Ok(Self::from_service(service, ctx, state_dir))
+        Ok(Self::from_backend_with_sessions(Box::new(service), ctx, state_dir, remote_sessions))
+    }
+
+    fn open_remote_sessions() -> agentranch::core::remote_sessions::RemoteSessions {
+        agentranch::core::remote_sessions::RemoteSessions::bundled()
+            .unwrap_or_else(|_| agentranch::core::remote_sessions::RemoteSessions::with_paths(std::path::PathBuf::new(), std::path::PathBuf::new()))
     }
 
     /// Attach the ordinary UI to an existing core service; no native window is required.
@@ -322,6 +331,10 @@ impl Workbench {
     }
 
     fn from_backend(mut service: Box<dyn Backend>, ctx: &egui::Context, state_dir: String) -> Self {
+        Self::from_backend_with_sessions(service, ctx, state_dir, Arc::new(Self::open_remote_sessions()))
+    }
+
+    fn from_backend_with_sessions(mut service: Box<dyn Backend>, ctx: &egui::Context, state_dir: String, remote_sessions: Arc<agentranch::core::remote_sessions::RemoteSessions>) -> Self {
         let template = if service.snapshot().mode == Mode::Local { "sum-native-v1" } else { "sum-v1" }.into();
         let wait_for_stop_on_close = service.waits_for_stop_on_close();
         theme::apply(ctx);
@@ -330,8 +343,6 @@ impl Workbench {
         #[cfg(test)]
         let settings_store = worker_settings::SettingsStore::with_vault(std::path::Path::new(&state_dir), Box::new(settings_vault::TestVault));
         let connection_settings_store = connection_settings::ConnectionSettingsStore::new(std::path::Path::new(&state_dir));
-        let remote_sessions = agentranch::core::remote_sessions::RemoteSessions::bundled()
-            .unwrap_or_else(|_| agentranch::core::remote_sessions::RemoteSessions::with_paths(std::path::PathBuf::new(), std::path::PathBuf::new()));
         let mut app = Self { service, wait_for_stop_on_close, pending: Default::default(), receipts: VecDeque::new(), selected: None, template, onboarding_model_base_url: String::new(), onboarding_model_token: String::new(), onboarding_model: String::new(), configured_workers: Vec::new(), connection_settings_store, gateway_worker: String::new(), onboarding_form_open: false, settings_step: settings_wizard::Wizard::new(), onboarding_input_error: None, onboarding_failure: None, onboarding_reprepare_requested: false, settings_store, settings_notice: None, token_origin: String::new(), state_dir, notice: None, confirm_close: false, closing: false, close_requested: false, close_reason: None, projects: Default::default(), remote_sessions, sessions_ui: Default::default(), skills: Default::default(), diagnostics: false, project_diagnostics: false, abandon_reason: String::new(), abandon_force: false, abandon_for: None, #[cfg(test)] snapshot_override: None };
         app.restore_connection_settings();
         // 方案 A：产品启动落在“工作台”首页；直接构造 `Projects` 的测试不受影响。

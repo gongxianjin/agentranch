@@ -115,7 +115,7 @@ fn bundle(root:&Path)->PathBuf {
 fn service(root:&Path, mutation:&'static str)->(ServiceHandle, Arc<AtomicUsize>) {
     let calls=Arc::new(AtomicUsize::new(0));
     let provisioner=FixtureProvisioner { bundle:bundle(root), mutation, calls:calls.clone() };
-    let service=ServiceHandle::spawn_with_provisioner(ServiceOptions { mode:Mode::Real,state_dir:root.join("ui"),worker_exe:"unused.exe".into(),gateway_key:None,gateway_model_token:None },Arc::new(||{}),Box::new(provisioner)).unwrap();
+    let service=ServiceHandle::spawn_with_provisioner(ServiceOptions { mode:Mode::Real,state_dir:root.join("ui"),worker_exe:"unused.exe".into(),gateway_key:None,gateway_model_token:None, remote_sessions:None },Arc::new(||{}),Box::new(provisioner)).unwrap();
     (service,calls)
 }
 
@@ -142,7 +142,7 @@ fn expired_session_reprepare_failure_does_not_keep_an_old_submit_ready_gateway()
     let calls = Arc::new(AtomicUsize::new(0));
     let provisioner = FixtureProvisioner { bundle: bundle(root.path()), mutation: "fail_second", calls: calls.clone() };
     let mut service = ServiceHandle::spawn_with_clock_and_provisioner(
-        ServiceOptions { mode: Mode::Real, state_dir: root.path().join("ui"), worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None },
+        ServiceOptions { mode: Mode::Real, state_dir: root.path().join("ui"), worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None, remote_sessions: None },
         Arc::new(|| {}), clock, Box::new(provisioner),
     ).unwrap();
     let first = service.try_submit(UiCommand::ProvisionWorker { request: request() }).unwrap();
@@ -173,7 +173,7 @@ fn expired_session_allows_same_manager_to_start_a_new_provisioning_attempt() {
     let calls = Arc::new(AtomicUsize::new(0));
     let provisioner = FixtureProvisioner { bundle: bundle(root.path()), mutation: "", calls: calls.clone() };
     let mut service = ServiceHandle::spawn_with_clock_and_provisioner(
-        ServiceOptions { mode: Mode::Real, state_dir: root.path().join("ui"), worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None },
+        ServiceOptions { mode: Mode::Real, state_dir: root.path().join("ui"), worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None, remote_sessions: None },
         Arc::new(|| {}),
         clock,
         Box::new(provisioner),
@@ -217,7 +217,7 @@ fn close_during_post_validation_publication_does_not_publish_gateway_or_credenti
     };
     let provisioner = FixtureProvisioner { bundle: bundle(root.path()), mutation: "", calls: calls.clone() };
     let mut service = ServiceHandle::spawn_with_test_publication_hook(
-        ServiceOptions { mode: Mode::Real, state_dir: root.path().join("ui"), worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None },
+        ServiceOptions { mode: Mode::Real, state_dir: root.path().join("ui"), worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None, remote_sessions: None },
         Arc::new(|| {}), Box::new(provisioner), Arc::new(NoopFactory), hook,
     ).unwrap();
     let id = service.try_submit(UiCommand::ProvisionWorker { request: request() }).unwrap();
@@ -239,7 +239,7 @@ fn close_during_blocking_pass_does_not_publish_gateway_or_credentials() {
     let release=Arc::new(AtomicBool::new(false));
     let inner=FixtureProvisioner { bundle:bundle(root.path()), mutation:"", calls:calls.clone() };
     let provisioner=BlockingPassProvisioner { inner, entered:entered.clone(), release:release.clone() };
-    let mut service=ServiceHandle::spawn_with_provisioner(ServiceOptions { mode:Mode::Real,state_dir:root.path().join("ui"),worker_exe:"unused.exe".into(),gateway_key:None,gateway_model_token:None },Arc::new(||{}),Box::new(provisioner)).unwrap();
+    let mut service=ServiceHandle::spawn_with_provisioner(ServiceOptions { mode:Mode::Real,state_dir:root.path().join("ui"),worker_exe:"unused.exe".into(),gateway_key:None,gateway_model_token:None, remote_sessions:None },Arc::new(||{}),Box::new(provisioner)).unwrap();
     let id=service.try_submit(UiCommand::ProvisionWorker{request:request()}).unwrap();
     entered.wait();
     service.disconnect();
@@ -279,7 +279,7 @@ fn preflight_fact_is_current_session_only_and_clears_on_manager_restart() {
     service.stop();
 
     let mut restarted = ServiceHandle::spawn_with_provisioner(
-        ServiceOptions { mode: Mode::Real, state_dir: root.path().join("ui"), worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None },
+        ServiceOptions { mode: Mode::Real, state_dir: root.path().join("ui"), worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None, remote_sessions: None },
         Arc::new(|| {}),
         Box::new(FixtureProvisioner { bundle: root.path().join("not-used"), mutation: "", calls: Arc::new(AtomicUsize::new(0)) }),
     ).unwrap();

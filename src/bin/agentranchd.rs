@@ -63,6 +63,7 @@ fn run() -> Result<(), &'static str> {
             worker_exe: worker,
             gateway_key: None,
             gateway_model_token: None,
+            remote_sessions: None,
         },
         wake.repaint(),
     )

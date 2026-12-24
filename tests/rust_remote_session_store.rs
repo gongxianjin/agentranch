@@ -41,6 +41,7 @@ fn admission() -> RemoteRunAdmission {
         command: "cd /repo && claude --with a-very-secret-prompt".into(),
         queued: false,
         session_id: "ao-1234abcd".into(),
+        label: "demo".into(),
     }
 }
 

@@ -146,6 +146,7 @@ fn non_empty_snapshot_views_round_trip_without_field_loss() {
         "errors": [{"code": "fixture_error", "message": "safe", "next_step": "inspect"}],
         "unfinished": 1,
         "projects": [],
+        "remote_sessions": [],
         "gateway": {"worker_id": "worker-a", "host": "192.0.2.10", "remote_verified": true, "preflight_passed": true, "credentials_available": false, "used_slots": 1, "artifact_sha256": "a".repeat(64)},
         "provision_ledger": {
             "schema": "worker-provision-ledger/1", "state": "failed", "output_dir": "C:/state/output", "gateway_path": "C:/state/gateway.json",
@@ -165,6 +166,7 @@ fn options(state_dir: PathBuf) -> ServiceOptions {
         worker_exe: PathBuf::from(env!("CARGO_BIN_EXE_aw-cli")),
         gateway_key: None,
         gateway_model_token: None,
+        remote_sessions: None,
     }
 }
 

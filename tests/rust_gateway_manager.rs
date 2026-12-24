@@ -63,7 +63,7 @@ fn background_service_loads_pinned_worker_without_starting_transport() {
     use agentranch::{config::Mode,core::service::{ServiceHandle,ServiceOptions,UiCommand}};
     use std::{sync::Arc,time::{Duration,Instant}};
     let(root,path)=fixture();
-    let mut service=ServiceHandle::spawn(ServiceOptions{mode:Mode::Real,state_dir:root.path().join("ui"),worker_exe:"unused.exe".into(),gateway_key:None,gateway_model_token:None},Arc::new(||{})).unwrap();
+    let mut service=ServiceHandle::spawn(ServiceOptions{mode:Mode::Real,state_dir:root.path().join("ui"),worker_exe:"unused.exe".into(),gateway_key:None,gateway_model_token:None,remote_sessions:None},Arc::new(||{})).unwrap();
     let request=service.try_submit(UiCommand::GatewayConfigure{config_path:path}).unwrap();
     let until=Instant::now()+Duration::from_secs(3);
     loop {

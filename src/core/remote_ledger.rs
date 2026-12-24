@@ -1,0 +1,172 @@
+//! Reconcile the GUI-process PTY runtime ([`RemoteSessions`]) into the unified
+//! ledger ([`Store`]) and project the ledger back for the snapshot. Pure
+//! orchestration: no process operations, no SSH — the runtime owns sessions
+//! and the store owns every ledger rule (design §5.2). The password never
+//! crosses this boundary: views carry hosts and commands only, and admission
+//! keeps the command out of the ledger entirely (digest only).
+
+use anyhow::{anyhow, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+use super::remote_sessions::{RemoteSessions, SessionView};
+use super::store::{RemoteRunAdmission, RemoteSessionRow, Store};
+use crate::config::Actor;
+
+/// The manager-local actor owning remote session runs, same convention as the
+/// `native-readiness` probe runs.
+const REMOTE_SESSIONS_ACTOR: &str = "native-sessions";
+
+/// One ledger-backed remote session row for the snapshot / session page.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RemoteSessionView {
+    pub run_id: String,
+    pub session_id: String,
+    pub label: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub mode: String,
+    /// The PTY state machine's own status (queued/starting/running/…).
+    pub session_status: String,
+    /// The unified ledger's mapped run status (queued/running/done/…).
+    pub run_status: String,
+    pub exit_code: Option<i32>,
+    pub remote_session_id: Option<String>,
+    pub reconnect_count: u64,
+    pub last_output_seq: u64,
+    pub diff_sha256: Option<String>,
+    /// Remote templates are never AO reattachable (store guard §5.1).
+    pub non_reattachable: bool,
+    pub updated_at: u64,
+}
+
+/// Incremental output source: `(session_id, byte watermark)` →
+/// `(new watermark, bytes after the watermark)`, or `None` when unknown/no
+/// growth.
+pub type TailFn<'a> = &'a dyn Fn(&str, u64) -> Option<(u64, Vec<u8>)>;
+
+fn template_for(mode: &str) -> Result<&'static str> {
+    match mode {
+        "interactive" => Ok("remote-session-v1"),
+        "simple_task" => Ok("simple-task-v1"),
+        other => Err(anyhow!("unknown session mode: {other}")),
+    }
+}
+
+/// Admit unknown sessions, stream new output, and mirror status changes into
+/// the unified ledger. Idempotent per tick: known sessions with no change and
+/// no growth write nothing.
+pub fn reconcile_views(views: &[SessionView], tails: TailFn, store: &mut Store, now: u64) -> Result<()> {
+    if views.is_empty() { return Ok(()); }
+    let existing: HashMap<String, RemoteSessionRow> = store
+        .list_remote_sessions(500)?
+        .into_iter()
+        .map(|row| (row.session_id.clone(), row))
+        .collect();
+    let actor = Actor::Local(REMOTE_SESSIONS_ACTOR.into());
+    for view in views {
+        let row = match existing.get(&view.id) {
+            Some(row) => row.clone(),
+            None => {
+                let template = template_for(&view.mode)?;
+                let admission = RemoteRunAdmission {
+                    mode: view.mode.clone(),
+                    host: view.host.clone(),
+                    port: view.port,
+                    username: view.username.clone(),
+                    command: view.command.clone(),
+                    queued: view.status == "queued",
+                    session_id: view.id.clone(),
+                    label: view.label.clone(),
+                };
+                let run = store.admit_remote_run(&actor, template, &admission, now)?;
+                RemoteSessionRow {
+                    run_id: run.id,
+                    session_id: view.id.clone(),
+                    attempt: run.attempt,
+                    epoch: run.epoch,
+                    mode: admission.mode,
+                    worker_host: admission.host,
+                    worker_port: admission.port,
+                    worker_username: admission.username,
+                    remote_session_id: None,
+                    command_digest: run.detail["remote"]["command_digest"].as_str().unwrap_or_default().to_owned(),
+                    status: if admission.queued { "queued".into() } else { "running".into() },
+                    last_output_seq: 0,
+                    reconnect_count: 0,
+                    last_contact_at: now,
+                    detail: serde_json::json!({}),
+                }
+            }
+        };
+        let offset = row.detail["output_bytes"].as_u64().unwrap_or(0);
+        if let Some((total, bytes)) = tails(&view.id, offset) {
+            for chunk in bytes.chunks(64 * 1024) {
+                store.append_remote_output(&row.run_id, row.attempt, "combined", chunk, now)?;
+            }
+            store.set_remote_output_watermark(&row.run_id, total, now)?;
+        }
+        if row.status != view.status {
+            store.remote_session_transition(&row.run_id, &view.status, row.remote_session_id.as_deref(), view.exit_code, now)?;
+        }
+    }
+    Ok(())
+}
+
+/// Runtime wrapper: reconcile what the live PTY registry currently shows.
+pub fn reconcile(sessions: &RemoteSessions, store: &mut Store, now: u64) -> Result<()> {
+    let views = sessions.views();
+    reconcile_views(&views, &|id: &str, offset: u64| sessions.tail_since(id, offset), store, now)
+}
+
+/// Project ledger rows (+ run statuses) for the snapshot. A row whose run has
+/// vanished reports `run_status: "unknown"` instead of failing the snapshot.
+pub fn project_remote_sessions(store: &Store) -> Result<Vec<RemoteSessionView>> {
+    let mut out = Vec::new();
+    for row in store.list_remote_sessions(200)? {
+        let run = match store.run(&row.run_id) {
+            Ok(run) => run,
+            Err(_) => {
+                out.push(RemoteSessionView {
+                    run_id: row.run_id,
+                    session_id: row.session_id,
+                    label: row.worker_host.clone(),
+                    host: row.worker_host.clone(),
+                    port: row.worker_port,
+                    username: row.worker_username,
+                    mode: row.mode,
+                    session_status: row.status.clone(),
+                    run_status: "unknown".into(),
+                    exit_code: None,
+                    remote_session_id: row.remote_session_id,
+                    reconnect_count: row.reconnect_count,
+                    last_output_seq: row.last_output_seq,
+                    diff_sha256: row.detail["diff_sha256"].as_str().map(str::to_owned),
+                    non_reattachable: true,
+                    updated_at: row.last_contact_at,
+                });
+                continue;
+            }
+        };
+        out.push(RemoteSessionView {
+            label: run.detail["remote"]["label"].as_str().unwrap_or(&row.worker_host).to_owned(),
+            host: row.worker_host,
+            port: row.worker_port,
+            username: row.worker_username,
+            mode: row.mode,
+            session_status: row.status,
+            run_status: run.status,
+            exit_code: row.detail["exit_code"].as_i64().map(|value| value as i32),
+            remote_session_id: row.remote_session_id,
+            reconnect_count: row.reconnect_count,
+            last_output_seq: row.last_output_seq,
+            diff_sha256: row.detail["diff_sha256"].as_str().map(str::to_owned),
+            non_reattachable: true,
+            run_id: run.id,
+            session_id: row.session_id,
+            updated_at: row.last_contact_at,
+        });
+    }
+    Ok(out)
+}

@@ -57,7 +57,7 @@ pub const REMOTE_OUTPUT_TAIL_BYTES: usize = 512 * 1024;
 /// struct has no password field by construction: credentials never cross into
 /// the ledger API surface.
 #[derive(Clone, Debug)]
-pub struct RemoteRunAdmission{pub mode:String,pub host:String,pub port:u16,pub username:String,pub command:String,pub queued:bool,pub session_id:String}
+pub struct RemoteRunAdmission{pub mode:String,pub host:String,pub port:u16,pub username:String,pub command:String,pub queued:bool,pub session_id:String,pub label:String}
 
 /// One persisted remote-session row, projected for reconciliation and UI.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -937,13 +937,24 @@ impl Store {
         ensure!(crate::config::valid_id(&admission.session_id),"invalid remote session id");
         let digest=hex::encode(Sha256::digest(admission.command.as_bytes()));
         let status=if admission.queued {"queued"}else{"running"};
-        let run=Run{id:Uuid::new_v4().to_string(),owner:actor.clone(),template:template.into(),status:status.into(),attempt:1,epoch:Uuid::new_v4().to_string(),session:None,spawn_intent:false,deadline:now.checked_add(6*3600).context("deadline overflow")?,detail:json!({"created_at":now,"progress_at":now,"remote":{"mode":admission.mode,"host":admission.host,"port":admission.port,"username":admission.username,"command_digest":digest,"command_bytes":admission.command.len()}})};
+        let run=Run{id:Uuid::new_v4().to_string(),owner:actor.clone(),template:template.into(),status:status.into(),attempt:1,epoch:Uuid::new_v4().to_string(),session:None,spawn_intent:false,deadline:now.checked_add(6*3600).context("deadline overflow")?,detail:json!({"created_at":now,"progress_at":now,"remote":{"mode":admission.mode,"host":admission.host,"port":admission.port,"username":admission.username,"label":admission.label,"command_digest":digest,"command_bytes":admission.command.len()}})};
         let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("INSERT INTO runs(id,body,status,attempt) VALUES(?1,?2,?3,?4)",params![run.id,serde_json::to_string(&run)?,run.status,run.attempt])?;
         tx.execute("INSERT INTO remote_sessions(run_id,session_id,attempt,epoch,mode,worker_host,worker_port,worker_username,remote_session_id,command_digest,status,last_output_seq,reconnect_count,last_contact_at,detail_json) VALUES(?1,?2,1,?3,?4,?5,?6,?7,NULL,?8,?9,0,0,?10,'{}')",
             params![run.id,admission.session_id,run.epoch,admission.mode,admission.host,admission.port as i64,admission.username,digest,status,now as i64])?;
         Store::audit_tx(&tx,json!({"at":now,"actor":actor,"action":"remote.run_admitted","run_id":run.id,"template":template,"mode":admission.mode,"host":admission.host,"queued":admission.queued}))?;
         tx.commit()?;Ok(run)
+    }
+
+    /// Persist the reconcile-side byte watermark (`detail_json.output_bytes`)
+    /// for one remote session, advancing `last_contact_at`. Refuses unknown
+    /// runs so a stale caller cannot write into nothing.
+    pub fn set_remote_output_watermark(&mut self,run_id:&str,total_bytes:u64,now:u64)->Result<()>{
+        let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed=tx.execute("UPDATE remote_sessions SET detail_json=json_set(detail_json,'$.output_bytes',?1),last_contact_at=?2 WHERE run_id=?3",
+            params![total_bytes as i64,now as i64,run_id])?;
+        ensure!(changed==1,"remote session row missing for run");
+        tx.commit()?;Ok(())
     }
 
     /// Write one observed remote-session state and mirror it onto the Run row
@@ -966,8 +977,8 @@ impl Store {
         let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut run=read_run(&tx,run_id)?;
         ensure!(is_remote_template(&run.template),"remote_session_transition requires a remote template");
-        let changed=tx.execute("UPDATE remote_sessions SET status=?1,remote_session_id=COALESCE(?2,remote_session_id),last_contact_at=?3 WHERE run_id=?4",
-            params![session_status,remote_session_id,now as i64,run_id])?;
+        let changed=tx.execute("UPDATE remote_sessions SET status=?1,remote_session_id=COALESCE(?2,remote_session_id),last_contact_at=?3,detail_json=json_set(detail_json,'$.exit_code',?4) WHERE run_id=?5",
+            params![session_status,remote_session_id,now as i64,exit_code.map(|code|code as i64),run_id])?;
         ensure!(changed==1,"remote session row missing for run");
         run.status=mapped.into();
         run.detail["progress_at"]=json!(now);

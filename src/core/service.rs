@@ -162,7 +162,7 @@ pub fn classify_stream_failure(cause: &str) -> Option<StreamFailure> {
     })
 }
 
-pub struct ServiceOptions {pub mode:Mode,pub state_dir:PathBuf,pub worker_exe:PathBuf,pub gateway_key:Option<Vec<u8>>,pub gateway_model_token:Option<Vec<u8>>}
+pub struct ServiceOptions {pub mode:Mode,pub state_dir:PathBuf,pub worker_exe:PathBuf,pub gateway_key:Option<Vec<u8>>,pub gateway_model_token:Option<Vec<u8>>,pub remote_sessions:Option<Arc<super::remote_sessions::RemoteSessions>>}
 impl fmt::Debug for ServiceOptions {
  fn fmt(&self, formatter:&mut fmt::Formatter<'_>)->fmt::Result {
   formatter.debug_struct("ServiceOptions")
@@ -267,7 +267,7 @@ impl LiveMailbox {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)] pub struct OfferedDecision{pub id:String,pub kind:DecisionKind,pub label:String}
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)] pub struct ApprovalView{pub run_id:String,pub attempt:u32,pub session:String,pub request_id:String,pub generation:u64,pub scope_hash:String,pub expires_at:u64,pub offered:Vec<OfferedDecision>,pub summary:String,pub simulated:bool,pub can_decide:bool}
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)] pub struct GatewayView { pub worker_id:String,pub host:String,pub remote_verified:bool,pub preflight_passed:bool,pub credentials_available:bool,pub used_slots:u32,pub artifact_sha256:String }
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)] pub struct AppSnapshot{pub mode:Mode,pub role:String,pub readiness:Readiness,pub actor:Option<Actor>,pub observed_at:u64,pub running:bool,pub dependencies:Vec<DependencyView>,pub runs:Vec<RunView>,pub nodes:Vec<NodeView>,pub approvals:Vec<ApprovalView>,pub errors:Vec<ServiceError>,pub unfinished:usize,pub projects:Vec<ProjectSnapshot>,pub gateway:Option<GatewayView>,pub provision_ledger:Option<ProvisionLedger>}
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)] pub struct AppSnapshot{pub mode:Mode,pub role:String,pub readiness:Readiness,pub actor:Option<Actor>,pub observed_at:u64,pub running:bool,pub dependencies:Vec<DependencyView>,pub runs:Vec<RunView>,pub nodes:Vec<NodeView>,pub approvals:Vec<ApprovalView>,pub errors:Vec<ServiceError>,pub unfinished:usize,pub projects:Vec<ProjectSnapshot>,pub gateway:Option<GatewayView>,pub provision_ledger:Option<ProvisionLedger>,#[serde(default)] pub remote_sessions:Vec<super::remote_ledger::RemoteSessionView>}
 /// Snapshot/SSE boundary. Skill instruction bodies are needed only to build
 /// the worker's signed frame, which the store reads directly; what leaves this
 /// process is the identity of each injected skill, never the private text of
@@ -360,7 +360,7 @@ const BOUND:usize=32;
 struct Accepted {id:u64,command:UiCommand}
 struct Gate {next:u64,closed:bool}
 struct Cleanup { in_flight:usize, closing:bool }
-struct Shared {live:Mutex<LiveMailbox>,gate:Mutex<Gate>,credits:AtomicUsize,stop:Arc<AtomicBool>,snapshot:Mutex<Arc<AppSnapshot>>,credentials:Mutex<SessionCredentials>,cleanup:(Mutex<Cleanup>,Condvar),before_work_registration:Arc<dyn Fn()+Send+Sync>,before_publication:Arc<dyn Fn()+Send+Sync>,dispatch_cancel:Mutex<Option<(String,u64,Arc<AtomicBool>)>>}
+struct Shared {live:Mutex<LiveMailbox>,gate:Mutex<Gate>,credits:AtomicUsize,stop:Arc<AtomicBool>,snapshot:Mutex<Arc<AppSnapshot>>,credentials:Mutex<SessionCredentials>,cleanup:(Mutex<Cleanup>,Condvar),before_work_registration:Arc<dyn Fn()+Send+Sync>,before_publication:Arc<dyn Fn()+Send+Sync>,dispatch_cancel:Mutex<Option<(String,u64,Arc<AtomicBool>)>>,remote_sessions:Option<Arc<super::remote_sessions::RemoteSessions>>}
 struct InFlightGuard<'a> { shared:&'a Shared }
 struct PublicationGuard<'a> { shared:&'a Shared, _cleanup:std::sync::MutexGuard<'a, Cleanup> }
 impl<'a> InFlightGuard<'a> {
@@ -395,7 +395,7 @@ fn error(code:&str,message:&str,next:&str)->ServiceError {ServiceError{code:code
 fn stopped()->ServiceError {error("stopped","后台服务已停止；此请求未执行","重新打开服务；关闭窗口不代表取消任务")}
 fn initial(mode:Mode)->AppSnapshot {
  let real=mode==Mode::Real;
- AppSnapshot{mode,role:"controller + local fixture runner".into(),readiness:if real{Readiness::NotReady}else{Readiness::NotStarted},actor:None,observed_at:clock(),running:true,dependencies:vec![DependencyView{id:if real{"real-ports"}else{"local-fixture"}.into(),state:if real{"not_ready"}else{"not_started"}.into(),detail:if real{"真实 AO/Reason/模型尚未接通；不自动回退本地"}else{"本地体验未启动；无真实 AO/Reason/模型"}.into(),source:"explicit configured mode; no external probe".into(),observed_at:0}],runs:vec![],nodes:vec![],approvals:vec![],errors:vec![],unfinished:0,projects:vec![],gateway:None,provision_ledger:None}
+ AppSnapshot{mode,role:"controller + local fixture runner".into(),readiness:if real{Readiness::NotReady}else{Readiness::NotStarted},actor:None,observed_at:clock(),running:true,dependencies:vec![DependencyView{id:if real{"real-ports"}else{"local-fixture"}.into(),state:if real{"not_ready"}else{"not_started"}.into(),detail:if real{"真实 AO/Reason/模型尚未接通；不自动回退本地"}else{"本地体验未启动；无真实 AO/Reason/模型"}.into(),source:"explicit configured mode; no external probe".into(),observed_at:0}],runs:vec![],nodes:vec![],approvals:vec![],errors:vec![],unfinished:0,projects:vec![],gateway:None,provision_ledger:None,remote_sessions:vec![]}
 }
 impl ServiceHandle {
  pub fn spawn(options:ServiceOptions,repaint:Arc<dyn Fn()+Send+Sync>)->Result<Self> { Self::spawn_with_provisioner(options,repaint,Box::new(super::provision::BundledProvisioner)) }
@@ -413,9 +413,10 @@ impl ServiceHandle {
  pub fn spawn_with_test_work_registration_hook(options:ServiceOptions,repaint:Arc<dyn Fn()+Send+Sync>,provisioner:Box<dyn super::provision::Provisioner>,factory:Arc<dyn GatewayTransportFactory>,before_work_registration:Arc<dyn Fn()+Send+Sync>)->Result<Self> { Self::spawn_inner(options,repaint,provisioner,Arc::new(clock),factory,before_work_registration,Arc::new(||{})) }
  #[doc(hidden)]
  pub fn spawn_with_test_publication_hook(options:ServiceOptions,repaint:Arc<dyn Fn()+Send+Sync>,provisioner:Box<dyn super::provision::Provisioner>,factory:Arc<dyn GatewayTransportFactory>,before_publication:Arc<dyn Fn()+Send+Sync>)->Result<Self> { Self::spawn_inner(options,repaint,provisioner,Arc::new(clock),factory,Arc::new(||{}),before_publication) }
- fn spawn_inner(options:ServiceOptions,repaint:Arc<dyn Fn()+Send+Sync>,provisioner:Box<dyn super::provision::Provisioner>,clock:Arc<dyn Fn()->u64+Send+Sync>,factory:Arc<dyn GatewayTransportFactory>,before_work_registration:Arc<dyn Fn()+Send+Sync>,before_publication:Arc<dyn Fn()+Send+Sync>)->Result<Self> {
+ fn spawn_inner(mut options:ServiceOptions,repaint:Arc<dyn Fn()+Send+Sync>,provisioner:Box<dyn super::provision::Provisioner>,clock:Arc<dyn Fn()->u64+Send+Sync>,factory:Arc<dyn GatewayTransportFactory>,before_work_registration:Arc<dyn Fn()+Send+Sync>,before_publication:Arc<dyn Fn()+Send+Sync>)->Result<Self> {
   let cached=Arc::new(initial(options.mode.clone()));
-  let shared=Arc::new(Shared{live:Mutex::new(LiveMailbox::default()),gate:Mutex::new(Gate{next:1,closed:false}),credits:AtomicUsize::new(0),stop:Arc::new(AtomicBool::new(false)),snapshot:Mutex::new(cached.clone()),credentials:Mutex::new(SessionCredentials::default()),cleanup:(Mutex::new(Cleanup{in_flight:0,closing:false}),Condvar::new()),before_work_registration,before_publication,dispatch_cancel:Mutex::new(None)});
+  let remote_sessions=options.remote_sessions.take();
+  let shared=Arc::new(Shared{live:Mutex::new(LiveMailbox::default()),gate:Mutex::new(Gate{next:1,closed:false}),credits:AtomicUsize::new(0),stop:Arc::new(AtomicBool::new(false)),snapshot:Mutex::new(cached.clone()),credentials:Mutex::new(SessionCredentials::default()),cleanup:(Mutex::new(Cleanup{in_flight:0,closing:false}),Condvar::new()),before_work_registration,before_publication,dispatch_cancel:Mutex::new(None),remote_sessions});
   let(commands,rx)=mpsc::sync_channel(BOUND);let(tx,results)=mpsc::sync_channel(BOUND);
   let state=shared.clone();std::thread::Builder::new().name("native-core-service".into()).spawn(move||worker(options,state,rx,tx,repaint,provisioner,clock,factory))?;
   Ok(Self{commands,results,shared,cached})
@@ -488,7 +489,7 @@ mod snapshot_tests {
    credits:AtomicUsize::new(0),stop:Arc::new(AtomicBool::new(false)),snapshot:Mutex::new(cached.clone()),
    credentials:Mutex::new(SessionCredentials::default()),cleanup:(Mutex::new(Cleanup{in_flight:0,closing:false}),Condvar::new()),
    before_work_registration:Arc::new(||{}),before_publication:Arc::new(||{}),
-   dispatch_cancel:Mutex::new(None),
+   dispatch_cancel:Mutex::new(None),remote_sessions:None,
   });
   let (commands,_)=mpsc::sync_channel(BOUND);
   let (_,results)=mpsc::sync_channel(BOUND);
@@ -1066,6 +1067,22 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
   if let Some(manager)=gateway.as_ref() {
    if let Err(e)=project_gateway(manager,&mut snapshot,preflight_passed,shared.credentials.lock().map(|credentials| credentials.is_available()).unwrap_or(false)) {push_error(&mut snapshot,error("gateway_snapshot_failed",&e.to_string(),"保留账本并检查实际执行证据"));}
   }
+  // Remote sessions live in the GUI process; their ledger rows live in the
+  // unified store. Reconcile both directions every tick: admit/stream/mirror
+  // on the way in, project rows on the way out. Reconcile writes nothing when
+  // no session is live; a ledger is only opened for real sessions.
+  if let Some(sessions)=shared.remote_sessions.as_ref(){
+   if !sessions.views().is_empty()&&projects.is_none(){
+    match super::projects::Projects::open(&options.state_dir){Ok(p)=>projects=Some(p),Err(e)=>push_error(&mut snapshot,error("remote_ledger_unavailable",&format!("{e:#}"),"保留状态目录并检查权限；远端会话未写入统一账本"))}
+   }
+   if let Some(p)=projects.as_mut(){
+    if let Err(e)=super::remote_ledger::reconcile(sessions,p.ledger(),clock()){push_error(&mut snapshot,error("remote_reconcile_failed",&format!("{e:#}"),"保留账本与本地会话；未推断会话退出"))}
+   }
+  }
+  snapshot.remote_sessions=match projects.as_mut().map(|p|super::remote_ledger::project_remote_sessions(p.ledger())).unwrap_or_else(||Ok(Vec::new())){
+   Ok(views)=>views,
+   Err(e)=>{push_error(&mut snapshot,error("remote_sessions_unavailable",&format!("{e:#}"),"保留账本并检查状态目录；会话页保持上次快照"));Vec::new()}
+  };
   publish(&shared,&snapshot,&repaint,&mut last);
  }
 }

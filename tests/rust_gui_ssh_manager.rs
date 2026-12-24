@@ -9,7 +9,7 @@ use eframe::egui;
 fn real_manager_renders_worker_onboarding_without_starting_ssh() {
     let root=tempfile::tempdir().unwrap();
     let context=egui::Context::default();
-    let mut app=desktop::Workbench::new(ServiceOptions{mode:Mode::Real,state_dir:root.path().join("ui"),worker_exe:"unused.exe".into(),gateway_key:None,gateway_model_token:None},&context).unwrap();
+    let mut app=desktop::Workbench::new(ServiceOptions{mode:Mode::Real,state_dir:root.path().join("ui"),worker_exe:"unused.exe".into(),gateway_key:None,gateway_model_token:None,remote_sessions:None},&context).unwrap();
     app.reprepare_for_test(); // Real form is now inside the explicit settings modal.
     for _ in 0..3 {
         let mut warm=context.run_ui(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1100.,1400.))),..Default::default()},|ui|{

@@ -89,6 +89,7 @@ pub struct SessionView {
     pub id: String,
     pub label: String,
     pub host: String,
+    pub port: u16,
     pub username: String,
     pub command: String,
     /// interactive | simple_task
@@ -403,6 +404,7 @@ impl RemoteSessions {
                 id: entry.id.clone(),
                 label: entry.spec.label.clone(),
                 host: entry.spec.host.clone(),
+                port: entry.spec.port,
                 username: entry.spec.username.clone(),
                 command: entry.spec.command.clone(),
                 mode: entry.spec.mode.clone(),
