@@ -37,6 +37,8 @@ pub struct SessionSpec {
     pub command: String,
     pub cols: u16,
     pub rows: u16,
+    /// interactive | simple_task
+    pub mode: String,
 }
 impl std::fmt::Debug for SessionSpec {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -50,6 +52,7 @@ impl std::fmt::Debug for SessionSpec {
             .field("command", &self.command)
             .field("cols", &self.cols)
             .field("rows", &self.rows)
+            .field("mode", &self.mode)
             .finish()
     }
 }
@@ -76,6 +79,7 @@ impl SessionSpec {
         ensure!(!self.command.trim().is_empty() && self.command.len() <= 8192, "remote command is required");
         ensure!(!self.command.contains('\0') && !self.command.contains('\n'), "remote command is single-line");
         ensure!(self.label.len() <= 256, "label is too long");
+        ensure!(self.mode == "interactive" || self.mode == "simple_task", "session mode must be interactive or simple_task");
         Ok(())
     }
 }
@@ -87,6 +91,8 @@ pub struct SessionView {
     pub host: String,
     pub username: String,
     pub command: String,
+    /// interactive | simple_task
+    pub mode: String,
     /// starting | running | exited | failed | stopped
     pub status: String,
     pub exit_code: Option<i32>,
@@ -95,16 +101,20 @@ pub struct SessionView {
     pub detail: String,
 }
 
+/// In-process log for one session: a bounded output ring plus the monotonic
+/// byte watermark (`total_bytes`) that drives incremental tail reads.
 #[derive(Default)]
-struct SessionLog {
+pub struct SessionLog {
     output: Vec<u8>,
     truncated: bool,
     detail: Vec<u8>,
     status: String,
     exit_code: Option<i32>,
+    total_bytes: u64,
 }
 impl SessionLog {
-    fn append_output(&mut self, bytes: &[u8]) {
+    pub fn append_output(&mut self, bytes: &[u8]) {
+        self.total_bytes += bytes.len() as u64;
         self.output.extend_from_slice(bytes);
         if self.output.len() > MAX_OUTPUT_BYTES {
             let excess = self.output.len() - MAX_OUTPUT_BYTES;
@@ -118,6 +128,17 @@ impl SessionLog {
             let excess = self.detail.len() - MAX_DETAIL_BYTES;
             self.detail.drain(..excess);
         }
+    }
+    /// Bytes written after `offset` plus the new watermark. `None` when the
+    /// id/watermark has no growth. An offset inside the truncated region is
+    /// answered from the retained start; the watermark still advances to the
+    /// true total.
+    pub fn tail_since(&self, offset: u64) -> Option<(u64, Vec<u8>)> {
+        if offset >= self.total_bytes { return None; }
+        let retained_start = self.total_bytes - self.output.len() as u64;
+        let from = offset.max(retained_start);
+        let start = (from - retained_start) as usize;
+        Some((self.total_bytes, self.output[start..].to_vec()))
     }
 }
 
@@ -365,6 +386,15 @@ impl RemoteSessions {
         Ok(())
     }
 
+    /// Incremental output tail for one session: `(new_watermark, bytes)`
+    /// written after `offset`, or `None` for an unknown id / no growth.
+    pub fn tail_since(&self, id: &str, offset: u64) -> Option<(u64, Vec<u8>)> {
+        let entries = self.entries.lock().ok()?;
+        let entry = entries.iter().find(|entry| entry.id == id)?;
+        let state = entry.log.lock().ok()?;
+        state.tail_since(offset)
+    }
+
     pub fn views(&self) -> Vec<SessionView> {
         let Ok(entries) = self.entries.lock() else { return Vec::new(); };
         entries.iter().map(|entry| {
@@ -375,6 +405,7 @@ impl RemoteSessions {
                 host: entry.spec.host.clone(),
                 username: entry.spec.username.clone(),
                 command: entry.spec.command.clone(),
+                mode: entry.spec.mode.clone(),
                 status: log.as_ref().map(|state| state.status.clone()).unwrap_or_else(|| "unknown".into()),
                 exit_code: log.as_ref().and_then(|state| state.exit_code),
                 output: log.as_ref().map(|state| String::from_utf8_lossy(&state.output).into_owned()).unwrap_or_default(),
@@ -409,6 +440,7 @@ pub fn build_frame(spec: &SessionSpec) -> Result<Vec<u8>> {
         "command": spec.command,
         "cols": spec.cols.max(1),
         "rows": spec.rows.max(1),
+        "mode": spec.mode,
     });
     let metadata = serde_json::to_vec(&metadata)?;
     let password = spec.password.as_bytes();
@@ -428,7 +460,46 @@ mod tests {
     use super::*;
 
     fn spec() -> SessionSpec {
-        SessionSpec { label: "demo".into(), host: "10.0.0.5".into(), port: 22, username: "dev".into(), password: "secret".into(), known_hosts: String::new(), command: "cd /repo && claude".into(), cols: 120, rows: 36 }
+        SessionSpec { label: "demo".into(), host: "10.0.0.5".into(), port: 22, username: "dev".into(), password: "secret".into(), known_hosts: String::new(), command: "cd /repo && claude".into(), cols: 120, rows: 36, mode: "interactive".into() }
+    }
+
+    #[cfg(test)]
+    impl RemoteSessions {
+        /// Seed a registry entry without spawning the Python helper.
+        fn seed_entry(&self, spec: SessionSpec, status: &str, output: &[u8]) -> String {
+            let id = uuid::Uuid::new_v4().to_string();
+            let log = Arc::new(Mutex::new(SessionLog { status: status.into(), ..Default::default() }));
+            log.lock().unwrap().append_output(output);
+            self.entries.lock().unwrap().push(Entry { spec, id: id.clone(), log, runtime: None });
+            id
+        }
+    }
+
+    #[test]
+    fn views_contain_mode() {
+        let sessions = RemoteSessions::with_paths(PathBuf::new(), PathBuf::new());
+        sessions.seed_entry(spec_with_mode("simple_task"), "queued", b"");
+        let views = sessions.views();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].mode, "simple_task");
+        assert_eq!(views[0].status, "queued");
+    }
+
+    #[test]
+    fn tail_since_forwards_by_id_and_unknown_id_is_none() {
+        let sessions = RemoteSessions::with_paths(PathBuf::new(), PathBuf::new());
+        let id = sessions.seed_entry(spec_with_mode("interactive"), "running", b"hello");
+        let (watermark, bytes) = sessions.tail_since(&id, 0).unwrap();
+        assert_eq!(watermark, 5);
+        assert_eq!(bytes, b"hello");
+        assert!(sessions.tail_since(&id, 5).is_none());
+        assert!(sessions.tail_since("nope", 0).is_none());
+    }
+
+    fn spec_with_mode(mode: &str) -> SessionSpec {
+        let mut base = spec();
+        base.mode = mode.into();
+        base
     }
 
     #[test]

@@ -251,6 +251,7 @@ impl SessionsUi {
             command,
             cols: 140,
             rows: 40,
+            mode: if self.simple_task { "simple_task".into() } else { "interactive".into() },
         };
         sessions.start(spec).map_err(|error| format!("{error:#}"))
     }
