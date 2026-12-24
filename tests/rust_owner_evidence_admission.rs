@@ -209,7 +209,9 @@ fn schema1_migration_preserves_records_without_backfilling_owner_authority() {
     reopened.cancel_at(&actor(), &run.id, 101).unwrap();
     assert!(!reopened.release(&proof(&run)).unwrap());
     let db = rusqlite::Connection::open(&path).unwrap();
-    assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_,i64>(0)).unwrap(), 2);
+    // 迁移目标版本随 schema 演进（当前 v3，含 remote_sessions/remote_session_output）；
+    // 断言钉住"schema1 迁移到达当前目标版本"——升级 schema 时此处需同步更新。
+    assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_,i64>(0)).unwrap(), 3);
     assert_eq!(db.query_row("SELECT count(*) FROM owner_bindings", [], |r| r.get::<_,i64>(0)).unwrap(), 0);
     assert_eq!(db.query_row("SELECT count(*) FROM owner_evidence", [], |r| r.get::<_,i64>(0)).unwrap(), 0);
     assert!(db.query_row("SELECT count(*) FROM outbox", [], |r| r.get::<_,i64>(0)).unwrap() >= outbox);
