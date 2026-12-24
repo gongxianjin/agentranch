@@ -50,6 +50,9 @@ pub fn is_terminal_status(status:&str)->bool{matches!(status,"done"|"failed"|"ca
 pub const REMOTE_SESSION_TEMPLATES:[&str;2]=["remote-session-v1","simple-task-v1"];
 pub fn is_remote_template(template:&str)->bool{REMOTE_SESSION_TEMPLATES.contains(&template)}
 
+/// Bound for one run's persisted output tail (design §5.1: 有界尾部).
+pub const REMOTE_OUTPUT_TAIL_BYTES: usize = 512 * 1024;
+
 /// What the GUI/reporter hands the store when admitting a remote run. The
 /// struct has no password field by construction: credentials never cross into
 /// the ledger API surface.
@@ -985,6 +988,44 @@ impl Store {
             detail:serde_json::from_str(&r.get::<_,String>(14)?).map_err(|e|rusqlite::Error::FromSqlConversionFailure(14,rusqlite::types::Type::Text,Box::new(e)))?,
         }))?;
         rows.map(|row|row.map_err(Into::into)).collect()
+    }
+
+    /// Persist one ordered output chunk for a remote run. Sequence numbers are
+    /// assigned by the store; a chunk identical to the row at
+    /// `last_output_seq+1` is treated as a crash-window replay and returns the
+    /// existing seq without writing (the watermark had not advanced). Older
+    /// rows are trimmed once the tail exceeds `REMOTE_OUTPUT_TAIL_BYTES`, and
+    /// `output_truncated` is latched in the session detail.
+    pub fn append_remote_output(&mut self,run_id:&str,attempt:u32,stream:&str,chunk:&[u8],now:u64)->Result<u64>{
+        ensure!(matches!(stream,"combined"|"diff"),"invalid remote output stream");
+        ensure!(chunk.len()<=64*1024,"remote output chunk is oversized");
+        let text=String::from_utf8_lossy(chunk).into_owned();
+        let digest=hex::encode(Sha256::digest(chunk));
+        let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let last_output_seq:Option<i64>=tx.query_row("SELECT last_output_seq FROM remote_sessions WHERE run_id=?1",[run_id],|r|r.get(0)).optional()?;
+        if let Some(next)=last_output_seq.map(|value|value+1) {
+            let replayed:Option<i64>=tx.query_row(
+                "SELECT seq FROM remote_session_output WHERE run_id=?1 AND attempt=?2 AND seq=?3 AND sha256=?4",
+                params![run_id,attempt,next,digest],|r|r.get(0)).optional()?;
+            if let Some(seq)=replayed { return Ok(seq as u64); }
+        }
+        let seq:i64=tx.query_row("SELECT COALESCE(MAX(seq),0)+1 FROM remote_session_output WHERE run_id=?1 AND attempt=?2",params![run_id,attempt],|r|r.get(0))?;
+        tx.execute("INSERT OR REPLACE INTO remote_session_output(run_id,attempt,seq,stream,chunk,byte_len,sha256,received_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![run_id,attempt,seq,stream,text,chunk.len() as i64,digest,now as i64])?;
+        tx.execute("UPDATE remote_sessions SET last_output_seq=?1,last_contact_at=?2 WHERE run_id=?3",params![seq,now as i64,run_id])?;
+        let total:i64=tx.query_row("SELECT COALESCE(sum(byte_len),0) FROM remote_session_output WHERE run_id=?1 AND attempt=?2",params![run_id,attempt],|r|r.get(0))?;
+        if total as usize > REMOTE_OUTPUT_TAIL_BYTES {
+            // Keep the newest rows whose cumulative size fits the tail bound.
+            tx.execute(
+                "DELETE FROM remote_session_output WHERE run_id=?1 AND attempt=?2 AND seq NOT IN (
+                    SELECT seq FROM (
+                        SELECT seq, SUM(byte_len) OVER (ORDER BY seq DESC) AS running
+                        FROM remote_session_output WHERE run_id=?1 AND attempt=?2
+                    ) WHERE running <= ?3)",
+                params![run_id,attempt,REMOTE_OUTPUT_TAIL_BYTES as i64])?;
+            tx.execute("UPDATE remote_sessions SET detail_json=json_set(detail_json,'$.output_truncated',json('true')) WHERE run_id=?1",[run_id])?;
+        }
+        tx.commit()?;Ok(seq as u64)
     }
     pub fn dispatch_project(&mut self,actor:&Actor,work:&super::project_work::ProjectWork,now:u64)->Result<Run>{
         self.dispatch_project_with_skills(actor,work,&[],now)

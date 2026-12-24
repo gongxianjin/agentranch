@@ -339,3 +339,103 @@ fn no_credentials_in_ledger_dump() {
     let run = run_body(&db, &_run.id);
     assert!(run["remote"].get("command").is_none(), "run detail must keep only the digest");
 }
+
+// ---------------------------------------------------------------------------
+// Task 2 — output capture: bounded, idempotent
+// ---------------------------------------------------------------------------
+
+use agentranch::core::store::REMOTE_OUTPUT_TAIL_BYTES;
+
+fn admitted_run(store: &mut Store) -> String {
+    store
+        .admit_remote_run(&actor(), "remote-session-v1", &admission(), 1000)
+        .unwrap()
+        .id
+}
+
+#[test]
+fn append_remote_output_assigns_sequential_seqs() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = open(root.path().join("state/controller.sqlite").as_path());
+    let run_id = admitted_run(&mut store);
+    assert_eq!(store.append_remote_output(&run_id, 1, "combined", b"one", 1010).unwrap(), 1);
+    assert_eq!(store.append_remote_output(&run_id, 1, "combined", b"two", 1020).unwrap(), 2);
+    assert_eq!(store.append_remote_output(&run_id, 1, "diff", b"-old", 1030).unwrap(), 3);
+    let err = store
+        .append_remote_output(&run_id, 1, "stdout", b"x", 1040)
+        .unwrap_err();
+    assert!(err.to_string().contains("invalid remote output stream"), "{err}");
+}
+
+#[test]
+fn append_remote_output_is_idempotent_on_replayed_seq() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("state/controller.sqlite");
+    let mut store = open(&path);
+    let run_id = admitted_run(&mut store);
+    let seq1 = store.append_remote_output(&run_id, 1, "combined", b"chunk-a", 1010).unwrap();
+    let seq2 = store.append_remote_output(&run_id, 1, "combined", b"chunk-b", 1020).unwrap();
+    assert_eq!((seq1, seq2), (1, 2));
+    // Crash window: the writer persisted seq=3 but the store's watermark never
+    // advanced past 2. Re-sending chunk-c must return the existing seq 3 and
+    // never create a duplicate row.
+    let chunk_c_digest = {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(b"chunk-c"))
+    };
+    {
+        let db = readback(&path);
+        db.execute(
+            "INSERT INTO remote_session_output(run_id,attempt,seq,stream,chunk,byte_len,sha256,received_at) VALUES(?1,1,3,'combined','chunk-c',7,?2,1025)",
+            rusqlite::params![run_id, chunk_c_digest],
+        )
+        .unwrap();
+    }
+    let replayed = store
+        .append_remote_output(&run_id, 1, "combined", b"chunk-c", 1030)
+        .unwrap();
+    assert_eq!(replayed, 3, "replay of the unacknowledged write returns seq 3");
+    // A completed write re-sent by a buggy caller is NOT a replay: repeated
+    // identical terminal output must never be silently dropped.
+    let seq4 = store
+        .append_remote_output(&run_id, 1, "combined", b"chunk-b", 1040)
+        .unwrap();
+    assert_eq!(seq4, 4, "re-sending an already-acknowledged chunk lands as seq 4");
+    let count: i64 = readback(&path)
+        .query_row("SELECT count(*) FROM remote_session_output WHERE run_id=?1", [&run_id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 4, "exactly one row per seq");
+}
+
+#[test]
+fn output_tail_is_bounded_with_truncation_flag() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("state/controller.sqlite");
+    let mut store = open(&path);
+    let run_id = admitted_run(&mut store);
+    let block = vec![b'x'; 64 * 1024];
+    for i in 0..12u32 {
+        let now = 1010 + i as u64;
+        store
+            .append_remote_output(&run_id, 1, "combined", &block, now)
+            .unwrap();
+    }
+    let rows = store.list_remote_sessions(10).unwrap();
+    assert_eq!(rows[0].detail["output_truncated"], json!(true), "truncation flag is set");
+    let total: i64 = readback(&path)
+        .query_row("SELECT COALESCE(sum(byte_len),0) FROM remote_session_output WHERE run_id=?1", [&run_id], |r| r.get(0))
+        .unwrap();
+    assert!(
+        (total as usize) <= REMOTE_OUTPUT_TAIL_BYTES + 64 * 1024,
+        "bounded tail: {total}"
+    );
+    // Tail content is the newest bytes, genuinely read back (not faked).
+    let last: String = readback(&path)
+        .query_row(
+            "SELECT chunk FROM remote_session_output WHERE run_id=?1 ORDER BY seq DESC LIMIT 1",
+            [&run_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(last, "x".repeat(64 * 1024), "newest block survives trimming");
+}
