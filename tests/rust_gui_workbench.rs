@@ -669,10 +669,31 @@ fn toolbar_sessions_entry_opens_first_class_sessions_page_and_back_restores_proj
     click_label(&mut app, &ctx, "会话");
     let sessions = rendered_text(&render(&mut app, &ctx));
     assert!(sessions.contains("新建远程会话"), "toolbar 会话 must open the first-class sessions page: {sessions}");
+    assert!(!sessions.contains("新建项目"), "sessions page must be mutually exclusive with the project page: {sessions}");
     click_label(&mut app, &ctx, "工作台 / 项目");
     let restored = rendered_text(&render(&mut app, &ctx));
     assert!(restored.contains("新建项目"), "returning from sessions must restore the project workflow: {restored}");
     assert!(restored.contains("高级 · 本地诊断"), "returning must keep the toolbar reachable: {restored}");
+}
+
+// Review Focus：会话页与项目页互斥、且关闭后项目页状态（选中项目、home 标志）
+// 原样保留。选中一个项目后往返会话页，详情页必须原样回来，而不是退回欢迎页。
+#[test]
+fn sessions_round_trip_preserves_selected_project_detail() {
+    let t = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = app(t.path(), Mode::Local);
+    app.send("project-create".into(), UiCommand::ProjectCreate { name: "保留态项目".into() });
+    wait(&mut app, |s| s.projects.len() == 1);
+    let detail = rendered_text(&render(&mut app, &ctx));
+    assert!(detail.contains("删除项目"), "the created project's detail page must be open first: {detail}");
+    click_label(&mut app, &ctx, "会话");
+    let sessions = rendered_text(&render(&mut app, &ctx));
+    assert!(sessions.contains("新建远程会话"), "sessions page must open over the project detail: {sessions}");
+    assert!(!sessions.contains("删除项目"), "sessions page must hide the project detail entirely: {sessions}");
+    click_label(&mut app, &ctx, "项目工作流");
+    let restored = rendered_text(&render(&mut app, &ctx));
+    assert!(restored.contains("删除项目"), "returning must restore the selected project's detail page: {restored}");
+    assert!(!restored.contains("新建远程会话"), "sessions page must be closed after returning: {restored}");
 }
 
 // 603b858 回归：会话页打开后，顶栏“项目工作流”必须真正退出会话页回到项目页，
@@ -684,6 +705,7 @@ fn toolbar_project_workflow_exits_open_sessions_page() {
     click_label(&mut app, &ctx, "会话");
     let sessions = rendered_text(&render(&mut app, &ctx));
     assert!(sessions.contains("新建远程会话"), "sessions page must be open first: {sessions}");
+    assert!(!sessions.contains("新建项目"), "sessions page must be mutually exclusive with the project page: {sessions}");
     click_label(&mut app, &ctx, "项目工作流");
     let restored = rendered_text(&render(&mut app, &ctx));
     assert!(restored.contains("新建项目"), "项目工作流 must return to the project workflow: {restored}");
