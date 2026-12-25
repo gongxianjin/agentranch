@@ -151,6 +151,27 @@ fn pass_result_gateway_must_be_the_manager_output_gateway() {
         b"root-secret", b"api-secret", &context).is_err());
 }
 
+#[cfg(windows)]
+#[test]
+fn pass_result_gateway_matches_output_dir_across_windows_case_difference() {
+    // The helper resolves the requested output dir before staging, so its
+    // gateway_path carries the on-disk casing of every ancestor (e.g. C:\temp
+    // where the caller typed C:\Temp). NTFS treats both spellings as the same
+    // directory, so the containment check must not reject on case alone.
+    let root = tempfile::tempdir().unwrap();
+    let context = ProvisioningContext::from_state_dir(root.path()).unwrap();
+    let output = context.output_dir();
+    let leaf = output.file_name().unwrap().to_string_lossy().to_uppercase();
+    assert_ne!(leaf, output.file_name().unwrap().to_string_lossy(), "fixture needs a mixed-case leaf");
+    let recased = output.parent().unwrap().join(&leaf).join("gateway.json");
+    assert_ne!(recased.parent(), Some(output), "fixture must differ by case only");
+    let pass = json!({"schema":"worker-provision/1", "status":"PASS_WORKER_PROVISION", "preflight":true,
+        "gateway_path":recased, "attempt_id":context.attempt_id(), "next_step":"ready"});
+    let parsed = decode_result_frame_in_dir_with_attempt(&result_frame(&pass, b"synthetic-private-key"),
+        b"root-secret", b"api-secret", &context).unwrap();
+    assert_eq!(&*parsed.take_private_key(), b"synthetic-private-key");
+}
+
 fn child_command(mode: &str) -> Command {
     let mut command = Command::new(std::env::current_exe().unwrap());
     command

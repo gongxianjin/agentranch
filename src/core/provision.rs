@@ -435,6 +435,31 @@ fn contains_secret(value: &Value, secrets: &[&[u8]]) -> bool {
         _ => false,
     }
 }
+/// Directory identity, not spelling. The helper resolves the requested output
+/// dir before staging, so its gateway_path carries the on-disk casing of every
+/// ancestor while the manager keeps the caller's spelling; on Windows both
+/// spellings name the same directory (NTFS is case-insensitive), and the
+/// containment check must follow the platform, not the byte pattern.
+#[cfg(windows)]
+fn dir_matches(a: &Path, b: &Path) -> bool {
+    fn key(component: std::path::Component<'_>) -> String {
+        match component {
+            std::path::Component::RootDir => "\\".to_string(),
+            other => other.as_os_str().to_string_lossy().to_ascii_uppercase(),
+        }
+    }
+    let mut left = a.components().map(key);
+    let mut right = b.components().map(key);
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return true,
+            (Some(l), Some(r)) if l == r => continue,
+            _ => return false,
+        }
+    }
+}
+#[cfg(not(windows))]
+fn dir_matches(a: &Path, b: &Path) -> bool { a == b }
 fn validate_result_metadata(metadata: &Value, password: &[u8], token: &[u8], output_dir: Option<&Path>) -> Result<()> {
     let fields = metadata.as_object().context("provision result must be an object")?;
     const ALLOWED: &[&str] = &["schema", "status", "failed_stage", "error_type", "next_step", "preflight", "gateway_path", "artifact_sha256", "artifact_bytes", "worker_id", "host", "attempt_id", "remote_root", "remote_side_effects", "reason_code"];
@@ -478,7 +503,7 @@ fn validate_result_metadata(metadata: &Value, password: &[u8], token: &[u8], out
             ensure!(gateway_path.is_absolute(), "provision success requires absolute gateway path");
             if let Some(output) = output_dir {
                 ensure_no_reparse_ancestors(gateway_path)?;
-                ensure!(gateway_path.parent() == Some(output), "gateway path must be inside manager output directory");
+                ensure!(gateway_path.parent().is_some_and(|parent| dir_matches(parent, output)), "gateway path must be inside manager output directory");
                 ensure!(gateway_path.file_name().is_some_and(|name| name == "gateway.json"), "gateway path must name gateway.json");
             }
         },
