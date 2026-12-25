@@ -654,6 +654,27 @@ fn http_backed_client_closes_immediately_without_waiting_for_a_stopped_daemon() 
     assert!(app.snapshot().running, "the daemon is still running; the client did not wait for it");
 }
 
+// The sessions page is a first-class destination, not a buried sub-tab: the
+// toolbar must offer it in every mode, and returning must restore the project
+// workflow. Diagnostics mode renders no other “会话” entry, so this navigation
+// can only succeed through the toolbar button itself.
+#[test]
+fn toolbar_sessions_entry_opens_first_class_sessions_page_and_back_restores_projects() {
+    let t = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = app(t.path(), Mode::Local);
+    click_label(&mut app, &ctx, "高级 · 本地诊断");
+    let diagnostics = rendered_text(&render(&mut app, &ctx));
+    assert!(diagnostics.contains("任务诊断"), "diagnostics mode must be active before clicking 会话: {diagnostics}");
+    assert!(!diagnostics.contains("新建项目"), "project nav must be absent in task diagnostics mode: {diagnostics}");
+    click_label(&mut app, &ctx, "会话");
+    let sessions = rendered_text(&render(&mut app, &ctx));
+    assert!(sessions.contains("新建远程会话"), "toolbar 会话 must open the first-class sessions page: {sessions}");
+    click_label(&mut app, &ctx, "工作台 / 项目");
+    let restored = rendered_text(&render(&mut app, &ctx));
+    assert!(restored.contains("新建项目"), "returning from sessions must restore the project workflow: {restored}");
+    assert!(restored.contains("高级 · 本地诊断"), "returning must keep the toolbar reachable: {restored}");
+}
+
 #[test]
 fn delete_project_button_opens_confirmation_and_clears_the_project() {
     let t = tempfile::tempdir().unwrap();
