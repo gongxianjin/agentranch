@@ -815,7 +815,14 @@ mod b5_fleet_runner {
         // project later (or fail it to nobody).
         let delete_request = service.try_submit(UiCommand::ProjectDelete { project_id: doomed.clone(), force: false }).unwrap();
         assert!(wait_receipt(&mut service, delete_request).result.is_ok(), "the deletion itself succeeds");
-        assert!(!service.snapshot().queued_projects.contains(&doomed), "the deleted project leaves the queue hint: {:?}", service.snapshot().queued_projects);
+        // The queue hint is a projection rebuilt every tick; the delete has
+        // already retired the entry when its receipt lands, so poll for the
+        // projection to catch up instead of asserting same-instant consistency.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while service.snapshot().queued_projects.contains(&doomed) {
+            assert!(Instant::now() < deadline, "the deleted project leaves the queue hint: {:?}", service.snapshot().queued_projects);
+            std::thread::sleep(Duration::from_millis(5));
+        }
         release.store(true, Ordering::Release);
         let running_done = wait_terminal(&mut service, running_request).result.unwrap();
         assert_eq!(running_done["status"], "done");
