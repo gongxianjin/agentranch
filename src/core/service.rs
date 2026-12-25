@@ -370,7 +370,7 @@ const BOUND:usize=32;
 struct Accepted {id:u64,command:UiCommand}
 struct Gate {next:u64,closed:bool}
 struct Cleanup { in_flight:usize, closing:bool }
-struct Shared {live:Mutex<LiveMailbox>,gate:Mutex<Gate>,credits:AtomicUsize,stop:Arc<AtomicBool>,snapshot:Mutex<Arc<AppSnapshot>>,credentials:Mutex<SessionCredentials>,cleanup:(Mutex<Cleanup>,Condvar),before_work_registration:Arc<dyn Fn()+Send+Sync>,before_publication:Arc<dyn Fn()+Send+Sync>,dispatch_cancel:Mutex<Option<(String,u64,Arc<AtomicBool>)>>,remote_sessions:Option<Arc<super::remote_sessions::RemoteSessions>>}
+struct Shared {live:Mutex<LiveMailbox>,gate:Mutex<Gate>,credits:AtomicUsize,stop:Arc<AtomicBool>,snapshot:Mutex<Arc<AppSnapshot>>,credentials:Mutex<SessionCredentials>,cleanup:(Mutex<Cleanup>,Condvar),before_work_registration:Arc<dyn Fn()+Send+Sync>,before_publication:Arc<dyn Fn()+Send+Sync>,gateway_cancels:Arc<Mutex<std::collections::HashMap<String,Arc<AtomicBool>>>>,in_flight:Arc<Mutex<std::collections::HashMap<String,String>>>,live_route:Arc<Mutex<std::collections::HashMap<String,(u64,String)>>>,remote_sessions:Option<Arc<super::remote_sessions::RemoteSessions>>}
 struct InFlightGuard<'a> { shared:&'a Shared }
 struct PublicationGuard<'a> { shared:&'a Shared, _cleanup:std::sync::MutexGuard<'a, Cleanup> }
 impl<'a> InFlightGuard<'a> {
@@ -426,7 +426,7 @@ impl ServiceHandle {
  fn spawn_inner(mut options:ServiceOptions,repaint:Arc<dyn Fn()+Send+Sync>,provisioner:Box<dyn super::provision::Provisioner>,clock:Arc<dyn Fn()->u64+Send+Sync>,factory:Arc<dyn GatewayTransportFactory>,before_work_registration:Arc<dyn Fn()+Send+Sync>,before_publication:Arc<dyn Fn()+Send+Sync>)->Result<Self> {
   let cached=Arc::new(initial(options.mode.clone()));
   let remote_sessions=options.remote_sessions.take();
-  let shared=Arc::new(Shared{live:Mutex::new(LiveMailbox::default()),gate:Mutex::new(Gate{next:1,closed:false}),credits:AtomicUsize::new(0),stop:Arc::new(AtomicBool::new(false)),snapshot:Mutex::new(cached.clone()),credentials:Mutex::new(SessionCredentials::default()),cleanup:(Mutex::new(Cleanup{in_flight:0,closing:false}),Condvar::new()),before_work_registration,before_publication,dispatch_cancel:Mutex::new(None),remote_sessions});
+  let shared=Arc::new(Shared{live:Mutex::new(LiveMailbox::default()),gate:Mutex::new(Gate{next:1,closed:false}),credits:AtomicUsize::new(0),stop:Arc::new(AtomicBool::new(false)),snapshot:Mutex::new(cached.clone()),credentials:Mutex::new(SessionCredentials::default()),cleanup:(Mutex::new(Cleanup{in_flight:0,closing:false}),Condvar::new()),before_work_registration,before_publication,gateway_cancels:Arc::new(Mutex::new(std::collections::HashMap::new())),in_flight:Arc::new(Mutex::new(std::collections::HashMap::new())),live_route:Arc::new(Mutex::new(std::collections::HashMap::new())),remote_sessions});
   let(commands,rx)=mpsc::sync_channel(BOUND);let(tx,results)=mpsc::sync_channel(BOUND);
   let state=shared.clone();std::thread::Builder::new().name("native-core-service".into()).spawn(move||worker(options,state,rx,tx,repaint,provisioner,clock,factory))?;
   Ok(Self{commands,results,shared,cached})
@@ -471,18 +471,20 @@ impl ServiceHandle {
  /// kills the local helper, and the dispatch path records a user cancel without
  /// claiming an exit proof.
  pub fn request_cancel(&self,project_id:&str)->bool {
-  let target=self.shared.dispatch_cancel.lock().ok().and_then(|slot|slot.as_ref()
-      .filter(|(id,_,_)|id==project_id)
-      .map(|(_,request_id,flag)|(*request_id,Arc::clone(flag))));
-  let Some((request_id,flag))=target else { return false; };
-  flag.store(true,Ordering::Release);
+  // B5: the dispatch runs on the worker's own thread; the shared cancel map
+  // (held jointly with its GatewayPool) reaches the in-flight transport from
+  // this thread without going through the blocked command loop.
+  let route=self.shared.live_route.lock().ok().and_then(|route|route.get(project_id).cloned());
+  let Some((request_id,worker_id))=route else { return false; };
+  let flag=self.shared.gateway_cancels.lock().ok().and_then(|cancels|cancels.get(&worker_id).cloned());
+  if let Some(flag)=&flag { flag.store(true,Ordering::Release); }
   if let Ok(mut live)=self.shared.live.lock() {
    live.push(LiveOutputEvent{request_id,project_id:project_id.to_owned(),
     output:super::live_output::LiveOutput::Stage(super::live_output::StageEvent{
      stage:"cancel_requested".into(),elapsed_ms:0,detail:"用户请求取消；正在停止本次运行".into()}),
     received_at:std::time::Instant::now(),received_bytes:0,truncated:false});
   }
-  true
+  flag.is_some()
  }
 }
 impl Drop for ServiceHandle {fn drop(&mut self){self.disconnect();}}
@@ -499,7 +501,7 @@ mod snapshot_tests {
    credits:AtomicUsize::new(0),stop:Arc::new(AtomicBool::new(false)),snapshot:Mutex::new(cached.clone()),
    credentials:Mutex::new(SessionCredentials::default()),cleanup:(Mutex::new(Cleanup{in_flight:0,closing:false}),Condvar::new()),
    before_work_registration:Arc::new(||{}),before_publication:Arc::new(||{}),
-   dispatch_cancel:Mutex::new(None),remote_sessions:None,
+   gateway_cancels:Arc::new(Mutex::new(std::collections::HashMap::new())),in_flight:Arc::new(Mutex::new(std::collections::HashMap::new())),live_route:Arc::new(Mutex::new(std::collections::HashMap::new())),remote_sessions:None,
   });
   let (commands,_)=mpsc::sync_channel(BOUND);
   let (_,results)=mpsc::sync_channel(BOUND);
@@ -677,39 +679,35 @@ fn abandon_history(state:&Path,snapshot:&AppSnapshot,id:&str,reason:&str,force:b
  store.abandon_interrupted(&run,reason,force,message,now)
 }
 
-/// One prepared worker's live runtime: its manager plus this session's
-/// preflight verdict. Replaces the single-gateway slot; B5 routes pinned
-/// projects through these entries.
-struct WorkerGateway{manager:super::ssh_manager::SshManager,preflight_passed:bool}
+/// One prepared worker's live runtime (B5): its pool-thread command handle,
+/// the service-side read-only ledger copy (the manager itself lives in the
+/// worker's own thread), the config superset and this session's preflight
+/// verdict. Every exchange is sent through `handle`; this side only reads.
+struct WorkerGateway{
+ handle:super::gateway_pool::GatewayHandle,
+ ledger:super::store::Store,
+ config:super::ssh_gateway::SshGatewayConfig,
+ preflight_passed:bool,
+}
 impl WorkerGateway {
- /// Conservative busy test: a store read failure counts as busy so a broken
- /// manager is never silently replaced while tasks may still hold slots.
+ /// Conservative busy test: a ledger read failure counts as busy so a broken
+ /// worker is never silently replaced while tasks may still hold slots.
  fn busy(&self)->bool {
-  self.manager.used_slots().map_or(true,|used|used>0)
-   || self.manager.runs().map_or(true,|runs|runs.iter().any(|run|!super::store::is_terminal_status(&run.status)))
+  self.used_slots().map_or(true,|used|used>0)
+   || self.runs().map_or(true,|runs|runs.iter().any(|run|!super::store::is_terminal_status(&run.status)))
  }
+ fn used_slots(&self)->Result<u32>{self.ledger.used_slots_of(&self.config.worker_id)}
+ fn slot_held(&self,run:&super::store::Run)->Result<bool>{
+  Ok(!self.ledger.assignment(&run.id,run.attempt)?.context("missing direct assignment")?.released)
+ }
+ fn runs(&self)->Result<Vec<super::store::Run>>{self.ledger.list_runs(200)}
+ fn action_run(&self,action:&str)->Result<Option<super::store::Run>>{self.ledger.action_run(action)}
 }
-/// The worker whose store already holds this run id, across every prepared
+/// The worker whose ledger already holds this run id, across every prepared
 /// worker; first match wins (run ids are UUIDs, collisions are not a thing).
-fn manager_for_run<'a>(gateways:&'a mut std::collections::BTreeMap<String,WorkerGateway>,run_id:&str)->Result<(&'a str,&'a mut WorkerGateway)> {
- gateways.iter_mut().find(|(_,entry)|entry.manager.run(run_id).is_ok())
+fn gateway_for_run<'a>(gateways:&'a std::collections::BTreeMap<String,WorkerGateway>,run_id:&str)->Result<(&'a str,&'a WorkerGateway)> {
+ gateways.iter().find(|(_,entry)|entry.ledger.run(run_id).is_ok())
   .map(|(worker_id,entry)|(worker_id.as_str(),entry)).context("上次会话没有相符的任务")
-}
-/// Pick the worker a project submission routes to: the durable pin when one
-/// exists, otherwise the least-loaded preflight-passed worker (same rule the
-/// snapshot alias uses, so the UI shows the machine a submit will hit).
-fn route_worker<'a>(gateways:&'a mut std::collections::BTreeMap<String,WorkerGateway>,pinned:Option<&str>)->Result<(&'a str,&'a mut WorkerGateway)> {
- if let Some(worker_id)=pinned {
-  // Return the map's own key so the result never keeps the caller's borrow
-  // of the pin source (e.g. a project progress) alive.
-  return gateways.iter_mut().find(|(key,_)|key.as_str()==worker_id)
-   .map(|(key,entry)|(key.as_str(),entry))
-   .with_context(||format!("钉定的 Worker {worker_id} 未在本会话准备；请重新准备该 Worker"));
- }
- gateways.iter_mut().filter(|(_,entry)|entry.preflight_passed)
-  .min_by_key(|(worker_id,entry)|(entry.manager.used_slots().unwrap_or(u32::MAX),worker_id.as_str()))
-  .map(|(worker_id,entry)|(worker_id.as_str(),entry))
-  .context("当前没有活动 Worker；先完成 Worker 自动准备")
 }
 fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx:SyncSender<CommandResult>,repaint:Arc<dyn Fn()+Send+Sync>,provisioner:Box<dyn super::provision::Provisioner>,clock:Arc<dyn Fn()->u64+Send+Sync>,factory:Arc<dyn GatewayTransportFactory>){
  if let Ok(cleanup)=shared.cleanup.0.lock(){
@@ -729,6 +727,15 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
  let mut recovery_blocked=recovery.is_some();
  if let Some(ledger_error) = recovery { push_error(&mut snapshot, error("ledger_recovery", &ledger_error.to_string(), "修复或移除无效的本地 provisioning 账本后重新认证；未恢复 Gateway")); }
  let mut runtime:Option<LocalRuntime>=None;let mut gateways:std::collections::BTreeMap<String,WorkerGateway>=std::collections::BTreeMap::new();let mut projects:Option<super::projects::Projects>=None;let mut last=String::new();
+ // B5 机群状态：一台机器一个线程；放置与队列是纯内存态（重启后由持久钉定恢复）。
+ let mut fleet=super::fleet::FleetState::new();
+ let mut pending_starts:std::collections::HashMap<String,u64>=std::collections::HashMap::new();
+ let mut dispatch_kind:std::collections::HashMap<String,DispatchKind>=std::collections::HashMap::new();
+ let mut cancel_sent:std::collections::HashSet<String>=std::collections::HashSet::new();
+ let (outcome_tx,outcome_rx)=std::sync::mpsc::channel::<super::gateway_pool::GatewayOutcome>();
+ let mut pool=super::gateway_pool::GatewayPool::with_cancels(outcome_rx,shared.gateway_cancels.clone());
+ let mut live_buffers:std::collections::HashMap<String,Arc<Mutex<Vec<super::live_output::LiveOutput>>>>=std::collections::HashMap::new();
+ let mut deferred_outcomes:Vec<super::gateway_pool::GatewayOutcome>=Vec::new();
  if options.state_dir.join("project-workflow/controller.sqlite").is_file(){match super::projects::Projects::open(&options.state_dir){Ok(p)=>{snapshot.projects=p.snapshots();snapshot.unfinished=p.unfinished();projects=Some(p)},Err(_)=>push_error(&mut snapshot,error("project_state_unavailable","已有项目账本读取失败；未创建新项目或覆盖旧状态","保留状态目录并检查访问权限及数据库版本"))}}
  if options.mode==Mode::Real && !recovery_blocked {
   if let Err(e)=restore_direct_history(&mut snapshot,projects.as_mut()) {
@@ -742,12 +749,23 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
  // no session credentials.
  if options.mode==Mode::Real && !recovery_blocked && options.state_dir.join("workers").is_dir() {
   for registered in super::worker_registry::ids(&options.state_dir) {
-   let opened=(||->Result<super::ssh_manager::SshManager>{
+   let opened=(||->Result<WorkerGateway>{
     let registration=super::worker_registry::load(&options.state_dir,&registered)?;
-    super::ssh_manager::SshManager::open(&registration.gateway_config_path)
+    let manager=super::ssh_manager::SshManager::open(&registration.gateway_config_path)?;
+    let (config,ledger)=super::ssh_manager::SshManager::read_ledger(&registration.gateway_config_path)?;
+    let worker_id=config.worker_id.clone();
+    let live=Arc::new(Mutex::new(Vec::new()));
+    let handle=pool.spawn(&worker_id,manager,outcome_tx.clone(),live.clone(),repaint.clone(),factory.clone());
+    live_buffers.insert(worker_id.clone(),live);
+    Ok(WorkerGateway{handle,ledger,config,preflight_passed:false})
    })();
    match opened {
-    Ok(manager)=>{let worker_id=manager.config().worker_id.clone();gateways.insert(worker_id,WorkerGateway{manager,preflight_passed:false});},
+    Ok(entry)=>{
+     let worker_id=entry.config.worker_id.clone();
+     let _=entry.handle.send(super::gateway_pool::GatewayCmd::StartupReconcile{reason:"服务重启；上次任务结果未知".into()});
+     fleet.register(&worker_id);
+     gateways.insert(worker_id,entry);
+    },
     Err(e)=>push_error(&mut snapshot,error("worker_recovery",&format!("{registered}: {e:#}"),"该已注册 Worker 未恢复；重新准备它即可重建连接，不影响其他 Worker")),
    }
   }
@@ -757,7 +775,12 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
    // Serialize closure with try_submit, so no accepted command can arrive after this drain.
    if let Ok(mut gate)=shared.gate.lock(){gate.closed=true;}
    for request in rx.try_iter(){let _=tx.try_send(CommandResult{request_id:request.id,result:Err(stopped())});}
-   if let Ok(mut credentials)=shared.credentials.lock(){credentials.clear();}drop(gateways);drop(runtime.take());snapshot.running=false;snapshot.readiness=Readiness::Stopped;
+   // Kill every in-flight exchange at the transport checkpoints, then join the
+   // worker threads (drop(pool) → shutdown) so a later reopen cannot race a
+   // still-held ServiceLock.
+   if let Ok(cancels)=shared.gateway_cancels.lock(){for flag in cancels.values(){flag.store(true,Ordering::Release);}}
+   if let Ok(mut credentials)=shared.credentials.lock(){credentials.clear();}
+   drop(pool);drop(gateways);drop(runtime.take());snapshot.running=false;snapshot.readiness=Readiness::Stopped;
    for r in &mut snapshot.runs {r.can_status=false;r.can_approvals=false;r.can_decide=false;r.can_report=false;r.can_retry=false;r.can_cancel=false;r.can_query=false;r.can_takeover=false;r.can_abandon=false;r.disabled_reason=Some("服务已停止；关闭不等于任务已取消".into());}
    for a in &mut snapshot.approvals{a.can_decide=false;}
    publish(&shared,&snapshot,&repaint,&mut last);repaint_safely(&repaint);return
@@ -786,16 +809,16 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
       if let Some(worker_id)=known_worker.as_ref() {
        let expired=!credentials_available_for(worker_id);
        let busy=gateways.get(worker_id).is_some_and(|entry|entry.busy()) || pinned_unfinished;
-       let has_history=gateways.get(worker_id).is_some_and(|entry|entry.manager.runs().map(|runs|!runs.is_empty()).unwrap_or(false));
+       let has_history=gateways.get(worker_id).is_some_and(|entry|entry.runs().map(|runs|!runs.is_empty()).unwrap_or(false));
        if project_idle && !busy && (expired || has_history) {
         if let Ok(mut credentials)=shared.credentials.lock(){credentials.clear_worker(worker_id);}
-        if let Some(entry)=gateways.remove(worker_id){drop(entry.manager);}
+        if gateways.remove(worker_id).is_some(){pool.remove(worker_id);live_buffers.remove(worker_id);fleet.remove(worker_id);}
         snapshot.gateway=None;
         let _=append_diag(&options.state_dir,"gateway_replaced",&format!("worker={worker_id} session_expired={expired} ledger_idle=true"));
        }
        session_expired=expired;
       }
-      let used_total=gateways.values().map(|entry|entry.manager.used_slots().unwrap_or(0)).sum::<u32>();
+      let used_total=gateways.values().map(|entry|entry.used_slots().unwrap_or(0)).sum::<u32>();
       let busy_refusal=|snapshot:&AppSnapshot|->ServiceError {
        // A refused replacement is Manager-local and used to leave no trace, so
        // the log could not tell "refused, a slot is held" from "never asked".
@@ -869,7 +892,15 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
             credentials.set_worker_key_for_at(&config.worker_id,key,clock());
             credentials.set_model_token_for_at(&config.worker_id,&request.model_token,clock());
            }
-           gateways.insert(config.worker_id.clone(),WorkerGateway{manager,preflight_passed:true});
+           gateways.insert(config.worker_id.clone(),{
+            let (ledger_config,ledger)=super::ssh_manager::SshManager::read_ledger(&path)?;
+            let worker_id=ledger_config.worker_id.clone();
+            let live=Arc::new(Mutex::new(Vec::new()));
+            let handle=pool.spawn(&worker_id,manager,outcome_tx.clone(),live.clone(),repaint.clone(),factory.clone());
+            live_buffers.insert(worker_id.clone(),live);
+            WorkerGateway{handle,ledger,config:ledger_config,preflight_passed:true}
+           });
+           fleet.register(&config.worker_id);
            let available=|worker_id:&str|shared.credentials.lock().map(|credentials|credentials.is_available_for(worker_id)).unwrap_or(false);
            let mut projected=snapshot.clone();project_gateways(&gateways,&mut projected,&available)?;
            let receipt=json!({"state":"worker_preflight","remote_verified":false,"preflight":true,
@@ -882,6 +913,9 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
            // the pool or its credentials in the session map.
            if let Some(worker_id)=activated_worker {
             gateways.remove(&worker_id);
+            pool.remove(&worker_id);
+            live_buffers.remove(&worker_id);
+            fleet.remove(&worker_id);
             if let Ok(mut credentials)=shared.credentials.lock(){credentials.clear_worker(&worker_id);}
            }
           }
@@ -1001,17 +1035,17 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
     }else if matches!(&request.command,UiCommand::GatewayConfigure{..}|UiCommand::GatewayDispatch{..}|UiCommand::GatewayDispatchProject{..}|UiCommand::RunQuery{..}|UiCommand::RunTakeover{..}) {
      if let Ok(mut credentials)=shared.credentials.lock(){credentials.clear_if_expired(clock());}
      let takeover=matches!(request.command,UiCommand::RunTakeover{..});
-     let configured=gateway_command(&mut options,&shared,&mut gateways,&mut snapshot,request.command,&*factory).and_then(|mut value|{
+     let configured=gateway_command(&mut options,&shared,&mut gateways,&mut pool,&outcome_tx,&mut live_buffers,&mut snapshot,request.command,&factory,&repaint,&mut deferred_outcomes).and_then(|mut value|{
       if takeover && let Some(p)=projects.as_mut() {
        let run_id=value["id"].as_str().context("missing recovered run")?.to_owned();
-       let m=&mut manager_for_run(&mut gateways,&run_id)?.1.manager;
-       let run=m.run(&run_id)?;
-       reconcile_direct(p,&run,!m.slot_held(&run)?)?;
+       let (_worker_id,entry)=gateway_for_run(&gateways,&run_id)?;
+       let run=entry.ledger.run(&run_id)?;
+       reconcile_direct(p,&run,!entry.slot_held(&run)?)?;
        if run.status=="done" && let Some(id)=run.detail["project_work"]["project_id"].as_str()
         && let Some(mut progress)=p.snapshots().into_iter().find(|p|p.id==id).and_then(|p|p.direct)
         && progress.pending_save.as_ref().is_some_and(|step|step.run_id==run.id){
-        publish_files(&options.state_dir,p,id,&mut progress,Some(m))?;
-        value=serde_json::to_value(m.run(&run.id)?)?;
+        publish_files(&options.state_dir,p,id,&mut progress)?;
+        value=serde_json::to_value(entry.ledger.run(&run.id)?)?;
        }
       }
       Ok(value)
@@ -1029,15 +1063,46 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
      // without exit proof, keep every piece of evidence. No transport.
      let action=(||->Result<Value>{
       let UiCommand::RunAbandon{run_id,reason,force,query_message_id}=request.command else {unreachable!()};
-      let run=if let Ok((_,entry))=manager_for_run(&mut gateways,&run_id){
-       entry.manager.abandon(&run_id,&reason,force,query_message_id.as_deref(),clock())?
-      }else{
-       let run=abandon_history(&options.state_dir,&snapshot,&run_id,&reason,force,query_message_id.as_deref(),clock())?;
-       if let Some(view)=snapshot.runs.iter_mut().find(|view|view.run.id==run.id){view.run=redacted_run(run.clone());view.can_abandon=false;}
-       snapshot.unfinished=snapshot.runs.iter().filter(|view|view.can_abandon).count();
-       run
+      let owner=if let Ok((worker_id,_entry))=gateway_for_run(&gateways,&run_id){
+       let worker_id=worker_id.to_owned();
+       Some(match wait_outcome(&mut pool,&worker_id,&live_buffers,&shared,&options.state_dir,&mut deferred_outcomes,
+        super::gateway_pool::GatewayCmd::Abandon{actor:Actor::Local("direct-ssh-manager".into()),run_id:run_id.clone(),reason:reason.clone(),force,query_message_id:query_message_id.clone(),now:clock()})? {
+        super::gateway_pool::GatewayPayload::ExecDone{run:Some(run),result:Ok(()),..}=>Ok((worker_id,run)),
+        super::gateway_pool::GatewayPayload::ExecDone{result:Err(e),..}=>Err(anyhow::anyhow!("{e}")),
+        super::gateway_pool::GatewayPayload::Failed{message}=>Err(anyhow::anyhow!("{message}")),
+        _=>Err(anyhow::anyhow!("unexpected abandon outcome")),
+       })
+      }else{None};
+      let (owner_worker,run)=match owner {
+       Some(Ok(pair))=>(Some(pair.0),pair.1),
+       Some(Err(e))=>anyhow::bail!("{e}"),
+       None=>{
+        let run=abandon_history(&options.state_dir,&snapshot,&run_id,&reason,force,query_message_id.as_deref(),clock())?;
+        if let Some(view)=snapshot.runs.iter_mut().find(|view|view.run.id==run.id){view.run=redacted_run(run.clone());view.can_abandon=false;}
+        snapshot.unfinished=snapshot.runs.iter().filter(|view|view.can_abandon).count();
+        (None,run)
+       },
       };
       if let Some(p)=projects.as_mut(){reconcile_direct(p,&run,true)?;}
+      // B5: an abandoned project run completes the waiting submission on this
+      // receipt and frees the pinned worker's slot (queue advance included).
+      if run.template=="project-work-v1" && let Some(project)=run.detail["project_work"]["project_id"].as_str().map(str::to_owned) {
+       let request_id=shared.live_route.lock().ok().and_then(|route|route.get(&project).map(|(request_id,_)|*request_id))
+        .or_else(||pending_starts.get(&project).copied());
+       if let Some(request_id)=request_id {
+        let value=json!({"run_id":run.id,"status":run.status,"reason":run.detail["reason"],"slot_reserved":false,"project_id":project,
+         "document_version":run.detail["project_work"]["document"]["version"],"document_sha256":run.detail["project_work"]["document"]["sha256"]});
+        send_result(&tx,request_id,Ok(value),&shared);
+       }
+       retire_submission(&project,&shared,&mut dispatch_kind,&mut pending_starts);
+       if let Some(worker_id)=&owner_worker {
+        cancel_sent.remove(worker_id);
+        let starts=fleet.slot_released(worker_id);
+        if let Some(p)=projects.as_mut() {
+         run_queue_starts(&shared,&gateways,&mut fleet,p,&mut dispatch_kind,&mut pending_starts,&tx,starts,&*clock);
+        }
+       }
+      }
       let _=append_diag(&options.state_dir,"run_abandon",&format!("run_id={} status={}",run_id,run.status));
       Ok(serde_json::to_value(&run)?)
      })();
@@ -1049,7 +1114,7 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
       let (project_id,retry)=match request.command {
        UiCommand::ProjectWorkSubmit{project_id}=>(project_id,None),
        UiCommand::Retry{run_id,attempt}=>{
-        let run=manager_for_run(&mut gateways,&run_id).map_err(|_|anyhow::anyhow!("重新准备 Worker 后在原项目继续开发"))?.1.manager.run(&run_id)?;
+        let run=gateway_for_run(&gateways,&run_id).map_err(|_|anyhow::anyhow!("重新准备 Worker 后在原项目继续开发"))?.1.ledger.run(&run_id)?;
         let id=run.detail["project_work"]["project_id"].as_str().context("not a direct project")?.to_owned();
         (id,Some((run_id,attempt)))
        },_=>unreachable!()
@@ -1058,7 +1123,7 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
       let projects=projects.as_mut().context("project state unavailable")?;
       if let Ok(mut live)=shared.live.lock(){*live=LiveMailbox::default();}
       let stage_state_dir=options.state_dir.clone();
-      let mut emit=|output| {
+      let emit=|output| {
        if let super::live_output::LiveOutput::Stage(stage)=&output {
         if stage.stage!="heartbeat" {
          let _=append_diag(&stage_state_dir,"project_stage",&format!("project={} stage={} elapsed_ms={} detail={}",project_id,stage.stage,stage.elapsed_ms,stage.detail));
@@ -1067,7 +1132,7 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
        if let Ok(mut live)=shared.live.lock(){live.push(LiveOutputEvent{request_id:request.id,project_id:project_id.clone(),output,received_at:std::time::Instant::now(),received_bytes:0,truncated:false});}
        repaint_safely(&repaint);
       };
-      let result=submit_confirmed_project_work(&mut options,&shared,&mut gateways,&mut snapshot,projects,&project_id,request.id,&*factory,&mut emit,&*clock,retry);
+      let result=submit_confirmed_project_work(&mut options,&shared,&gateways,&mut fleet,&mut pending_starts,&mut dispatch_kind,&mut snapshot,projects,&project_id,request.id,retry,&tx,&*clock);
       match &result {
        Ok(value) if value["status"]=="failed"=>emit(super::live_output::LiveOutput::Error(format!("已确认本步失败，名额已释放；可重试本步。{}",value["reason"].as_str().unwrap_or_default()))),
        Ok(value) if value["status"]=="unknown"=>emit(super::live_output::LiveOutput::Error("任务尚无可准入的终态；保留已有输出，不会自动重跑。".into())),
@@ -1093,10 +1158,20 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
         && (!super::store::is_terminal_status(&view.run.status)||view.can_abandon))
         .map(|view|(view.run.id.clone(),view.can_abandon,super::store::is_terminal_status(&view.run.status))).collect();
        for (run_id,can_abandon,terminal) in unresolved {
-        let paused=if let Ok((_,entry))=manager_for_run(&mut gateways,&run_id){
-         let manager=&mut entry.manager;
-         if terminal { manager.abandon(&run_id,"删除项目前暂停任务",false,None,now) }
-         else { manager.user_cancel(&run_id,"删除项目前暂停任务",now) }
+        let paused=if let Ok((worker_id,_entry))=gateway_for_run(&gateways,&run_id){
+         let worker_id=worker_id.to_owned();
+         let cmd=if terminal {
+          super::gateway_pool::GatewayCmd::Abandon{actor:Actor::Local("direct-ssh-manager".into()),run_id:run_id.clone(),reason:"删除项目前暂停任务".into(),force:false,query_message_id:None,now}
+         }else{
+          super::gateway_pool::GatewayCmd::UserCancel{actor:Actor::Local("direct-ssh-manager".into()),run_id:run_id.clone(),reason:"删除项目前暂停任务".into(),now}
+         };
+         match wait_outcome(&mut pool,&worker_id,&live_buffers,&shared,&options.state_dir,&mut deferred_outcomes,cmd) {
+          Ok(super::gateway_pool::GatewayPayload::ExecDone{run:Some(run),result:Ok(()),..})=>Ok(run),
+          Ok(super::gateway_pool::GatewayPayload::ExecDone{result:Err(e),..})=>Err(anyhow::anyhow!("{e}")),
+          Ok(super::gateway_pool::GatewayPayload::Failed{message})=>Err(anyhow::anyhow!("{message}")),
+          Ok(_)=>Err(anyhow::anyhow!("unexpected pause outcome")),
+          Err(e)=>Err(e),
+         }
         }else if can_abandon {
          abandon_history(&options.state_dir,&snapshot,&run_id,"删除项目前暂停任务",true,None,now)
         }else{
@@ -1161,6 +1236,16 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
    },
    Err(mpsc::RecvTimeoutError::Disconnected)=>{shared.stop.store(true,Ordering::Release);},
    Err(mpsc::RecvTimeoutError::Timeout)=>{if let Ok(mut credentials)=shared.credentials.lock(){credentials.clear_if_expired(clock());}},
+  }
+  // B5 runner: live buffers first (live_route still maps in-flight projects),
+  // then deferred outcomes received while a gateway command was blocking,
+  // then fresh pooled outcomes.
+  drain_worker_live(&shared,&options.state_dir,&mut live_buffers);
+  for outcome in std::mem::take(&mut deferred_outcomes) {
+   handle_outcome(&options,&shared,&*clock,&mut gateways,&mut fleet,&mut dispatch_kind,&mut pending_starts,&mut cancel_sent,&tx,&mut snapshot,&mut projects,outcome);
+  }
+  while let Some(outcome)=pool.try_recv() {
+   handle_outcome(&options,&shared,&*clock,&mut gateways,&mut fleet,&mut dispatch_kind,&mut pending_starts,&mut cancel_sent,&tx,&mut snapshot,&mut projects,outcome);
   }
   if !shared.stop.load(Ordering::Acquire){if let Some(local)=runtime.as_mut(){
    if pump_local(&mut local.control.store,&mut local.runner,&mut local.ao,clock()).is_err(){snapshot.readiness=Readiness::NotReady;push_error(&mut snapshot,error("lifecycle_error","本地执行或持久化失败；未推断退出或释放名额","查看保留的任务状态并人工核对；不要自动重跑 UNKNOWN 任务"));}
@@ -1346,18 +1431,71 @@ fn skill_command(state:&Path,projects:&mut Option<super::projects::Projects>,com
  }
 }
 
-fn gateway_command(options:&mut ServiceOptions,shared:&Shared,gateways:&mut std::collections::BTreeMap<String,WorkerGateway>,snapshot:&mut AppSnapshot,command:UiCommand,factory:&dyn GatewayTransportFactory)->Result<Value> {
+/// Send one command to a worker thread and wait for its matching outcome.
+/// Unrelated outcomes that arrive meanwhile are parked in `deferred`; the
+/// runner consumes them after the command returns (the command loop is the
+/// only runner while it is blocked here, so nothing is lost). Live buffers
+/// keep draining on the loop tail, so the UI keeps moving while this blocks.
+fn wait_outcome(pool:&mut super::gateway_pool::GatewayPool,worker_id:&str,
+ live_buffers:&std::collections::HashMap<String,Arc<Mutex<Vec<super::live_output::LiveOutput>>>>,
+ shared:&Shared,state_dir:&Path,deferred:&mut Vec<super::gateway_pool::GatewayOutcome>,
+ cmd:super::gateway_pool::GatewayCmd)->Result<super::gateway_pool::GatewayPayload> {
+ let Some(handle)=pool.handle(worker_id) else {anyhow::bail!("Worker {worker_id} 的线程不存在；请重新准备该 Worker")};
+ handle.send(cmd).map_err(|_|anyhow::anyhow!("Worker {worker_id} 的线程已停止"))?;
+ loop {
+  drain_worker_live(shared,state_dir,live_buffers);
+  if shared.stop.load(Ordering::Acquire){anyhow::bail!("后台服务已停止；此请求未执行")}
+  match pool.try_recv() {
+   Some(outcome) if outcome.worker_id==worker_id => {
+    // StartupReconcile's `run:None + Ok(())` carries no command identity. If
+    // it lands between a command frame and its response it would be mistaken
+    // for that answer (e.g. an abandon of a run that is actually still
+    // in-flight). It is the only None+Ok producer; skip it and keep waiting.
+    if matches!(&outcome.payload, super::gateway_pool::GatewayPayload::ExecDone{run:None,result:Ok(()),..}) { continue; }
+    return Ok(outcome.payload);
+   }
+   Some(other)=>deferred.push(other),
+   None=>std::thread::sleep(Duration::from_millis(5)),
+  }
+ }
+}
+
+/// Take one dispatch lease for `worker_id` (expiry checked first).
+fn lease_for(shared:&Shared,worker_id:&str)->Result<super::session_credentials::CredentialLease> {
+ let mut credentials=shared.credentials.lock().map_err(|_|anyhow::anyhow!("session credentials unavailable"))?;
+ credentials.clear_if_expired(clock());
+ credentials.take_for_dispatch_for(worker_id).context("gateway credential unavailable; launch with --gateway-key-stdin")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gateway_command(options:&mut ServiceOptions,shared:&Shared,
+ gateways:&mut std::collections::BTreeMap<String,WorkerGateway>,
+ pool:&mut super::gateway_pool::GatewayPool,
+ outcome_tx:&std::sync::mpsc::Sender<super::gateway_pool::GatewayOutcome>,
+ live_buffers:&mut std::collections::HashMap<String,Arc<Mutex<Vec<super::live_output::LiveOutput>>>>,
+ snapshot:&mut AppSnapshot,command:UiCommand,factory:&Arc<dyn GatewayTransportFactory>,
+ repaint:&Arc<dyn Fn()+Send+Sync>,
+ deferred:&mut Vec<super::gateway_pool::GatewayOutcome>)->Result<Value> {
  ensure!(options.mode==Mode::Real,"direct SSH requires explicit real mode");
+ let spawn_thread=|pool:&mut super::gateway_pool::GatewayPool,live_buffers:&mut std::collections::HashMap<String,Arc<Mutex<Vec<super::live_output::LiveOutput>>>>,path:&Path,preflight:bool|->Result<WorkerGateway> {
+  let manager=super::ssh_manager::SshManager::open(path)?;
+  let (config,ledger)=super::ssh_manager::SshManager::read_ledger(path)?;
+  let worker_id=config.worker_id.clone();
+  let live=Arc::new(Mutex::new(Vec::new()));
+  let handle=pool.spawn(&worker_id,manager,outcome_tx.clone(),live.clone(),Arc::clone(repaint),Arc::clone(factory));
+  live_buffers.insert(worker_id.clone(),live);
+  Ok(WorkerGateway{handle,ledger,config,preflight_passed:preflight})
+ };
  match command {
   UiCommand::GatewayConfigure{config_path}=>{
    ensure!(!snapshot.runs.iter().any(|v|v.can_abandon),"上次会话仍有占位任务");
    ensure!(gateways.is_empty(),"gateway already configured; restart before changing pinned configuration");
-   let manager=super::ssh_manager::SshManager::open(&config_path)?;
-   let config=manager.config().clone();
-   let worker_id=config.worker_id.clone();
    (shared.before_publication)();
    let publication=PublicationGuard::try_new(shared)?;
-   gateways.insert(worker_id.clone(),WorkerGateway{manager,preflight_passed:false});
+   let entry=spawn_thread(pool,live_buffers,&config_path,false)?;
+   let worker_id=entry.config.worker_id.clone();
+   let config=entry.config.clone();
+   gateways.insert(worker_id.clone(),entry);
    let available=|worker_id:&str|shared.credentials.lock().map(|credentials|credentials.is_available_for(worker_id)).unwrap_or(false);
    let mut projected=snapshot.clone();
    project_gateways(gateways,&mut projected,&available)?;
@@ -1366,47 +1504,53 @@ fn gateway_command(options:&mut ServiceOptions,shared:&Shared,gateways:&mut std:
    *snapshot=projected.clone();publish_snapshot(shared,&projected);drop(publication);Ok(result)
   }
   UiCommand::GatewayDispatch{worker_id}=>{
-   let entry=gateways.get_mut(&worker_id).context("explicit SSH worker configuration required")?;
-   let manager=&mut entry.manager;
+   let _=gateways.get(&worker_id).context("explicit SSH worker configuration required")?;
    (shared.before_work_registration)();
    let _in_flight=InFlightGuard::try_new(shared)?;
-   let lease=shared.credentials.lock().map_err(|_|anyhow::anyhow!("session credentials unavailable"))?.take_for_dispatch_for(&worker_id).context("gateway credential unavailable; launch with --gateway-key-stdin")?;
-   let mut transport=factory.sum_transport(manager.config().clone(),lease,shared.stop.clone())?;
-   let result=manager.dispatch_with_transport(&Actor::Local("direct-ssh-manager".into()),&mut transport,clock())?;
-   let _=append_diag(&options.state_dir,"dispatch_result",&format!("run_id={} status={}",result.run_id,result.status));
-   Ok(serde_json::to_value(result)?)
+   let lease=lease_for(shared,&worker_id)?;
+   match wait_outcome(pool,&worker_id,live_buffers,shared,&options.state_dir,deferred,super::gateway_pool::GatewayCmd::SumDispatch{lease,now:clock()})? {
+    super::gateway_pool::GatewayPayload::Queried{report}=>{
+     let _=append_diag(&options.state_dir,"dispatch_result",&format!("run_id={} status={}",report["run_id"].as_str().unwrap_or("?"),report["status"].as_str().unwrap_or("?")));
+     Ok(report)
+    }
+    super::gateway_pool::GatewayPayload::Failed{message}=>anyhow::bail!("{message}"),
+    _=>anyhow::bail!("unexpected sum dispatch outcome"),
+   }
   }
   UiCommand::RunQuery{run_id}=>{
    // Read-only: never writes the run or enqueues anything. Uses the same worker
    // credential the dispatch used; a query is a short new exchange.
-   let (worker_id,entry)=manager_for_run(gateways,&run_id).map_err(|_|anyhow::anyhow!("explicit SSH worker configuration required"))?;
-   let manager=&mut entry.manager;
-   let lease=shared.credentials.lock().map_err(|_|anyhow::anyhow!("session credentials unavailable"))?.take_for_dispatch_for(worker_id).context("gateway credential unavailable; launch with --gateway-key-stdin")?;
-   let mut transport=factory.sum_transport(manager.config().clone(),lease,shared.stop.clone())?;
-   let outcome=manager.query_run_with_transport(&run_id,&mut transport,clock())?;
-   let _=append_diag(&options.state_dir,"run_query",&format!("run_id={} outcome={:?}",run_id,outcome.outcome));
-   Ok(json!({"run_id":run_id,"query":{"outcome":format!("{:?}",outcome.outcome),
-      "session":outcome.session,"epoch":outcome.epoch,"artifact_sha256":outcome.artifact_sha256,
-      "outbox":outcome.outbox,"truncated":outcome.truncated}}))
+   let (worker_id,_entry)=gateway_for_run(gateways,&run_id).map_err(|_|anyhow::anyhow!("explicit SSH worker configuration required"))?;
+   let worker_id=worker_id.to_owned();
+   let lease=lease_for(shared,&worker_id)?;
+   match wait_outcome(pool,&worker_id,live_buffers,shared,&options.state_dir,deferred,super::gateway_pool::GatewayCmd::Query{run_id:run_id.clone(),lease,now:clock()})? {
+    super::gateway_pool::GatewayPayload::Queried{report}=>{
+     let _=append_diag(&options.state_dir,"run_query",&format!("run_id={} outcome={}",run_id,report["query"]["outcome"].as_str().unwrap_or("?")));
+     Ok(report)
+    }
+    super::gateway_pool::GatewayPayload::Failed{message}=>anyhow::bail!("{message}"),
+    _=>anyhow::bail!("unexpected query outcome"),
+   }
   }
   UiCommand::RunTakeover{run_id,query_message_id}=>{
    // Query, then -- when the worker's ledger is terminal but its frames are
    // still its own words -- fetch those frames and replay them through the same
    // admission the live path uses. A running state is adopted with a bounded
    // lease. Never constructs a `start`.
-   let (worker_id,entry)=manager_for_run(gateways,&run_id).map_err(|_|anyhow::anyhow!("explicit SSH worker configuration required"))?;
-   let manager=&mut entry.manager;
-   let lease=shared.credentials.lock().map_err(|_|anyhow::anyhow!("session credentials unavailable"))?.take_for_dispatch_for(worker_id).context("gateway credential unavailable; launch with --gateway-key-stdin")?;
-   let mut transport=factory.sum_transport(manager.config().clone(),lease,shared.stop.clone())?;
-   let query=manager.reattach_query_with_transport(&run_id,&query_message_id,&mut transport,clock())?;
-   let run=manager.takeover(&run_id,&query,clock())?;
+   let (worker_id,_entry)=gateway_for_run(gateways,&run_id).map_err(|_|anyhow::anyhow!("explicit SSH worker configuration required"))?;
+   let worker_id=worker_id.to_owned();
+   let lease=lease_for(shared,&worker_id)?;
+   let run=match wait_outcome(pool,&worker_id,live_buffers,shared,&options.state_dir,deferred,super::gateway_pool::GatewayCmd::Takeover{run_id:run_id.clone(),query_message_id,lease,now:clock()})? {
+    super::gateway_pool::GatewayPayload::ExecDone{run:Some(run),..}=>run,
+    super::gateway_pool::GatewayPayload::Failed{message}=>anyhow::bail!("{message}"),
+    _=>anyhow::bail!("unexpected takeover outcome"),
+   };
    let _=append_diag(&options.state_dir,"run_takeover",&format!("run_id={} status={}",run_id,run.status));
    Ok(serde_json::to_value(&run)?)
   }
   UiCommand::RunAbandon{..}=>anyhow::bail!("run_abandon is not a gateway transport command"),
   UiCommand::GatewayDispatchProject{worker_id,doc_path}=>{
-   let entry=gateways.get_mut(&worker_id).context("explicit SSH worker configuration required")?;
-   let manager=&mut entry.manager;
+   let _=gateways.get(&worker_id).context("explicit SSH worker configuration required")?;
    // Read the confirmed design document from an explicit operator path only.
    let raw=std::fs::read(&doc_path).with_context(||format!("文档读取失败: {}",doc_path.display()))?;
    ensure!(!raw.is_empty(),"文档为空；project-work 派工需要已确认的设计文档");
@@ -1414,29 +1558,34 @@ fn gateway_command(options:&mut ServiceOptions,shared:&Shared,gateways:&mut std:
    let text=String::from_utf8(raw).context("文档必须为 UTF-8 文本")?;
    (shared.before_work_registration)();
    let _in_flight=InFlightGuard::try_new(shared)?;
-   let lease=shared.credentials.lock().map_err(|_|anyhow::anyhow!("session credentials unavailable"))?.take_for_dispatch_for(&worker_id).context("gateway credential unavailable; launch with --gateway-key-stdin")?;
+   let lease=lease_for(shared,&worker_id)?;
    ensure!(lease.has_model_token(),"model token unavailable; launch with framed --gateway-key-stdin (key + token)");
    let document=super::project_work::ConfirmedDocument{version:1,sha256:encode_sha256(text.as_bytes()),text};
    let tasks=vec![super::project_work::WorkTask{id:"impl-page".into(),title:"实现设计静态页".into(),description:"按设计文档生成静态文件（index.html、css/style.css、js/data.js、js/app.js）".into(),acceptance:"产物包含设计文档要求的稳定选择器与交互；总大小 ≤16KB".into(),depends_on:vec![],review:"approved".into(),reason:None}];
    let work=super::project_work::ProjectWork{schema:"project-work/1".into(),project_id:"doc-project".into(),action_id:"a1".into(),stage:super::project_work::ProjectStage::Develop,document,tasks,target_task:Some("impl-page".into()),repair_reason:None,repair_round:0,test_spec:None,artifact:None,target_path:None,target_bytes:None,completed_files:vec![]};
-   let mut transport=factory.project_transport(manager.config().clone(),lease,shared.stop.clone())?;
-   let result=manager.dispatch_project_with_transport(&Actor::Local("direct-ssh-manager".into()),&work,&mut transport,clock())?;
-   let _=append_diag(&options.state_dir,"dispatch_result",&format!("run_id={} status={} project=doc-project",result.run_id,result.status));
-   // Materialize the admitted artifact package (if any) into the local state
-   // directory so the GUI can point at real files on disk.
-   let mut value=serde_json::to_value(result)?;
-   if value["status"]=="done" {
-    let run_id=value["run_id"].as_str().context("gateway result run id missing")?.to_owned();
-    let run=manager.run(&run_id)?;
-    if let Some(package)=run.detail.get("report").and_then(|report|report.get("artifact")) {
-     let target=options.state_dir.join("artifacts").join(&run_id);
-     match super::owner_project::materialize_artifact_package(package,&target) {
-      Ok(written)=>{manager.annotate_run(&run_id,"artifact_dir",json!(target.display().to_string()))?;value["artifact_dir"]=json!(target.display().to_string());value["artifact_files"]=json!(written);let _=append_diag(&options.state_dir,"artifact_materialized",&format!("run_id={} files={}",run_id,written.len()));}
-      Err(error)=>{let _=append_diag(&options.state_dir,"artifact_error",&format!("run_id={} error={}",run_id,error.root_cause()));value["artifact_error"]=json!(format!("{error:#}"));}
+   let action_id=work.action_id.clone();
+   match wait_outcome(pool,&worker_id,live_buffers,shared,&options.state_dir,deferred,super::gateway_pool::GatewayCmd::DispatchProject{actor:Actor::Local("direct-ssh-manager".into()),work,lease,now:clock()})? {
+    super::gateway_pool::GatewayPayload::ExecDone{run:Some(run),result:Ok(()),..}=>{
+     let entry=gateways.get(&worker_id).context("explicit SSH worker configuration required")?;
+     let released=entry.slot_held(&run).unwrap_or(true);
+     let mut value=json!({"run_id":run.id,"status":run.status,"reason":run.detail["reason"],"slot_reserved":released});
+     let _=append_diag(&options.state_dir,"dispatch_result",&format!("run_id={} status={} project=doc-project",run.id,run.status));
+     if value["status"]=="done" {
+      if let Some(package)=run.detail.get("report").and_then(|report|report.get("artifact")) {
+       let target=options.state_dir.join("artifacts").join(&run.id);
+       match super::owner_project::materialize_artifact_package(package,&target) {
+        Ok(written)=>{annotate_via_handle(entry,&run.id,["artifact_files","artifact_dir"],&json!({"artifact_dir":target.display().to_string(),"artifact_files":written}));value["artifact_dir"]=json!(target.display().to_string());value["artifact_files"]=json!(written);let _=append_diag(&options.state_dir,"artifact_materialized",&format!("run_id={} files={}",run.id,written.len()));}
+        Err(error)=>{let _=append_diag(&options.state_dir,"artifact_error",&format!("run_id={} error={}",run.id,error.root_cause()));value["artifact_error"]=json!(format!("{error:#}"));}
+       }
+      }
      }
+     let _=action_id;
+     Ok(value)
     }
+    super::gateway_pool::GatewayPayload::ExecDone{result:Err(error),..}=>anyhow::bail!("{error}"),
+    super::gateway_pool::GatewayPayload::Failed{message}=>anyhow::bail!("{message}"),
+    _=>anyhow::bail!("unexpected project dispatch outcome"),
    }
-   Ok(value)
   }
   _=>anyhow::bail!("not a gateway command"),
  }
@@ -1457,22 +1606,20 @@ fn provisioning_file_facts(output_dir:&std::path::Path,config:&super::ssh_gatewa
  files
 }
 
-struct DispatchRegistration<'a>(&'a Shared);
-impl Drop for DispatchRegistration<'_> {
- fn drop(&mut self){ if let Ok(mut slot)=self.0.dispatch_cancel.lock(){*slot=None;} }
-}
-
 fn publish_files(state:&Path, projects:&mut super::projects::Projects, project_id:&str,
- progress:&mut super::direct_work::Progress, manager:Option<&mut super::ssh_manager::SshManager>) -> Result<Value> {
+ progress:&mut super::direct_work::Progress) -> Result<Value> {
  let saved=progress.materialize(projects,state,project_id).inspect_err(|e|{
   let _=append_diag(state,"artifact_error",&format!("project={project_id} error={}",e.root_cause()));
  }).context("已准入，产物尚未物化；可从本机恢复")?;
- let run_id=saved["run_id"].as_str().context("missing completed run")?;
- if let Some(manager)=manager.filter(|m|m.run(run_id).is_ok()) {
-  for key in ["artifact_files","artifact_dir"] {manager.annotate_run(run_id,key,saved[key].clone())?;}
- }
- let _=append_diag(state,"artifact_materialized",&format!("run_id={run_id} files={}",progress.artifact_files.len()));
+ let _=saved["run_id"].as_str().context("missing completed run")?;
+ let _=append_diag(state,"artifact_materialized",&format!("run_id={} files={}",saved["run_id"].as_str().unwrap_or("?"),progress.artifact_files.len()));
  Ok(saved)
+}
+
+/// Fire-and-forget ledger annotation on the worker thread that owns the
+/// manager (B5): the service side never writes the worker ledger directly.
+fn annotate_via_handle(entry:&WorkerGateway,run_id:&str,keys:[&str;2],saved:&serde_json::Value) {
+ for key in keys { let _=entry.handle.send(super::gateway_pool::GatewayCmd::Annotate{run_id:run_id.to_owned(),key:key.into(),value:saved[key].clone()}); }
 }
 
 fn reconcile_direct(projects:&mut super::projects::Projects,run:&Run,released:bool)->Result<()> {
@@ -1526,55 +1673,415 @@ fn auto_retry_allowed(progress:&super::direct_work::Progress,run:&Run)->bool{
   super::child_failure::RetryClass::Retryable)
 }
 
+/// B5: how the current dispatch came about. Fresh submissions and queue starts
+/// allow the one automatic §6.3-A retry; explicit Retry commands and the
+/// automatic retry itself do not — a retry chain must stay bounded.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum DispatchKind { Fresh, Explicit, Chained }
+
+/// Push every buffered worker output into the shared live mailbox, routed by
+/// live_route (project → (request_id, worker)). The runner and wait_outcome
+/// both call this, so a buffer never holds more than one poll of events.
+fn drain_worker_live(shared:&Shared,state_dir:&Path,live_buffers:&std::collections::HashMap<String,Arc<Mutex<Vec<super::live_output::LiveOutput>>>>) {
+ let routes=shared.live_route.lock().ok().map(|route|route.iter().map(|(project,(request_id,worker))|(project.clone(),*request_id,worker.clone())).collect::<Vec<_>>()).unwrap_or_default();
+ for (worker_id,buffer) in live_buffers.iter() {
+  let drained:Vec<super::live_output::LiveOutput>=buffer.lock().map(|mut buffer|std::mem::take(&mut *buffer)).unwrap_or_default();
+  if drained.is_empty(){continue;}
+  let route=routes.iter().find(|(_,_,worker)|worker==worker_id);
+  let request_id=route.map(|(_,id,_)|*id).unwrap_or(0);
+  let project=route.map(|(project,_,_)|project.clone()).unwrap_or_default();
+  if let Ok(mut live)=shared.live.lock(){
+   for output in drained {
+    if let super::live_output::LiveOutput::Stage(stage)=&output {
+     if stage.stage!="heartbeat" {
+      let _=append_diag(state_dir,"project_stage",&format!("worker={worker_id} stage={} elapsed_ms={} detail={}",stage.stage,stage.elapsed_ms,stage.detail));
+     }
+    }
+    live.push(LiveOutputEvent{request_id,project_id:project.clone(),output,received_at:std::time::Instant::now(),received_bytes:0,truncated:false});
+   }
+  }
+ }
+}
+
+/// Deliver one asynchronous completion receipt. The receipt takes one extra
+/// credit so the BOUND outstanding-result invariant holds; a failed send
+/// releases it and stops the loop (the receiver is gone).
+fn send_result(tx:&SyncSender<CommandResult>,request_id:u64,value:Result<Value,ServiceError>,shared:&Shared) {
+ shared.credits.fetch_add(1,Ordering::AcqRel);
+ if tx.try_send(CommandResult{request_id,result:value}).is_err(){
+  shared.credits.fetch_sub(1,Ordering::AcqRel);
+  shared.stop.store(true,Ordering::Release);
+ }
+}
+
+/// Drop the routing state of a finished submission: future submits for the
+/// same project become possible, cancel routing stops, the queue entry (if
+/// any) is forgotten.
+fn retire_submission(project_id:&str,shared:&Shared,
+ dispatch_kind:&mut std::collections::HashMap<String,DispatchKind>,
+ pending_starts:&mut std::collections::HashMap<String,u64>) {
+ dispatch_kind.remove(project_id);
+ pending_starts.remove(project_id);
+ if let Ok(mut map)=shared.in_flight.lock(){map.remove(project_id);}
+ if let Ok(mut route)=shared.live_route.lock(){route.remove(project_id);}
+}
+
+/// Send one step dispatch to the worker thread (fire-and-forget) and register
+/// the routing state the runner needs for the completion receipt. The worker
+/// thread owns the whole exchange from here on; this function returns once the
+/// command is queued, not when the step finishes. The pin is persisted here so
+/// a service restart routes the project back to the same machine.
+#[allow(clippy::too_many_arguments)]
+fn launch_step(shared:&Shared,entry:&WorkerGateway,
+ projects:&mut super::projects::Projects,project_id:&str,
+ document:&super::project_work::ConfirmedDocument,
+ mut progress:super::direct_work::Progress,request_id:u64,counts_as_retry:bool,
+ kind:DispatchKind,dispatch_kind:&mut std::collections::HashMap<String,DispatchKind>,
+ now:&dyn Fn()->u64,
+)->Result<super::direct_work::Progress> {
+ let worker_id=entry.config.worker_id.clone();
+ let work=progress.work(projects,project_id,document.clone())?;
+ progress.begin_step(counts_as_retry)?;
+ progress.active=Some(work.action_id.clone());
+ progress.pinned_worker=Some(worker_id.clone());
+ // Old submit contract: a dispatch-lease failure names the remedy in the
+ // user's language (re-prepare the Worker), not the CLI stdin hint.
+ let lease=lease_for(shared,&worker_id).context("当前 Worker 凭据不可用；请重新准备 Worker 后继续")?;
+ ensure!(lease.has_model_token(),"当前 Worker 的模型凭据不可用；请重新准备 Worker");
+ projects.save_direct(project_id,progress.clone())?;
+ entry.handle.send(super::gateway_pool::GatewayCmd::DispatchProject{actor:Actor::Local("direct-ssh-manager".into()),work:work.clone(),lease,now:now()})
+  .map_err(|_|anyhow::anyhow!("Worker 线程已停止；请重新准备 Worker 后继续"))?;
+ if let Ok(mut route)=shared.live_route.lock(){route.insert(project_id.to_owned(),(request_id,worker_id));}
+ dispatch_kind.insert(project_id.to_owned(),kind);
+ if let Ok(mut live)=shared.live.lock(){
+  let index=progress.completed.len();
+  live.push(LiveOutputEvent{request_id,project_id:project_id.to_owned(),
+   output:super::live_output::LiveOutput::Stage(super::live_output::StageEvent{stage:"step_started".into(),elapsed_ms:0,
+    detail:format!("{}/{} {}",index+1,progress.plan.len(),progress.plan.get(index).map(|step|step.path.clone()).unwrap_or_default())}),
+   received_at:std::time::Instant::now(),received_bytes:0,truncated:false});
+ }
+ Ok(progress)
+}
+
+/// A queued project reached the head of the fleet queue on its pinned machine:
+/// start its first dispatch and keep the pin. One machine runs one project's
+/// steps serially; a queued project never jumps machines.
+#[allow(clippy::too_many_arguments)]
+fn start_queued_project(shared:&Shared,entry:&WorkerGateway,
+ fleet:&mut super::fleet::FleetState,projects:&mut super::projects::Projects,
+ project_id:&str,dispatch_kind:&mut std::collections::HashMap<String,DispatchKind>,
+ pending_starts:&mut std::collections::HashMap<String,u64>,now:&dyn Fn()->u64,
+)->Result<()> {
+ let Some(request_id)=pending_starts.remove(project_id) else {anyhow::bail!("排队项目 {project_id} 没有等待中的请求")};
+ ensure!(entry.preflight_passed,"当前会话尚未完成 Worker 自动准备；配置 Worker 不等于可提交");
+ let confirmed=projects.confirmed_document(project_id)?;
+ let progress=super::direct_work::Progress::load(projects,project_id,&confirmed)?;
+ let document=progress.document.clone().unwrap_or(confirmed);
+ launch_step(shared,entry,projects,project_id,&document,progress,request_id,false,DispatchKind::Fresh,dispatch_kind,now)?;
+ fleet.claim_pinned(project_id,&entry.config.worker_id);
+ if let Ok(mut map)=shared.in_flight.lock(){map.insert(project_id.to_owned(),entry.config.worker_id.clone());}
+ Ok(())
+}
+
+/// Launch every start the fleet granted. A failed start fails the waiting
+/// request deterministically, frees the slot and lets the queue move on; the
+/// loop bounds pathological cascades.
+#[allow(clippy::too_many_arguments)]
+fn run_queue_starts(shared:&Shared,
+ gateways:&std::collections::BTreeMap<String,WorkerGateway>,
+ fleet:&mut super::fleet::FleetState,projects:&mut super::projects::Projects,
+ dispatch_kind:&mut std::collections::HashMap<String,DispatchKind>,
+ pending_starts:&mut std::collections::HashMap<String,u64>,
+ tx:&SyncSender<CommandResult>,starts:Vec<super::fleet::Start>,now:&dyn Fn()->u64) {
+ let mut granted=starts;
+ let mut guard=0;
+ while !granted.is_empty() && guard<16 {
+  guard+=1;
+  for start in std::mem::take(&mut granted) {
+   let Some(entry)=gateways.get(&start.worker_id) else {
+    // The worker vanished between the fleet decision and now: fail the
+    // waiting request; the next submit re-places it.
+    if let Some(request_id)=pending_starts.remove(&start.project_id) {
+     send_result(tx,request_id,Err(error("queued_start_failed",&format!("排队启动失败：Worker {} 不存在；重新准备后再提交",start.worker_id),"重新准备该 Worker 后重新提交项目")),shared);
+     retire_submission(&start.project_id,shared,dispatch_kind,pending_starts);
+    }
+    continue;
+   };
+   match start_queued_project(shared,entry,fleet,projects,&start.project_id,dispatch_kind,pending_starts,now) {
+    Ok(())=>{},
+    Err(e)=>{
+     send_result(tx,pending_starts.remove(&start.project_id).unwrap_or(0),Err(error("queued_start_failed",&format!("排队启动失败：{e:#}"),"核对 Worker 与项目状态后重新提交")),shared);
+     retire_submission(&start.project_id,shared,dispatch_kind,pending_starts);
+     granted.extend(fleet.slot_released(&start.worker_id));
+    },
+   }
+  }
+ }
+}
+
+/// The runner's per-outcome state machine: reconcile the run into project
+/// progress, publish materializations, continue the chain (next step or the
+/// one automatic retry for fresh dispatches), release fleet slots, and deliver
+/// the completion receipt on the submitting request id.
+#[allow(clippy::too_many_arguments)]
+fn handle_outcome(options:&ServiceOptions,shared:&Shared,now:&dyn Fn()->u64,
+ gateways:&mut std::collections::BTreeMap<String,WorkerGateway>,
+ fleet:&mut super::fleet::FleetState,
+ dispatch_kind:&mut std::collections::HashMap<String,DispatchKind>,
+ pending_starts:&mut std::collections::HashMap<String,u64>,
+ cancel_sent:&mut std::collections::HashSet<String>,
+ tx:&SyncSender<CommandResult>,snapshot:&mut AppSnapshot,
+ projects:&mut Option<super::projects::Projects>,
+ outcome:super::gateway_pool::GatewayOutcome) {
+ let state_dir=&options.state_dir;
+ let worker_id=outcome.worker_id.clone();
+ let (run,cancelled)=match outcome.payload {
+  super::gateway_pool::GatewayPayload::ExecDone{run,result,cancelled,..}=>match run {
+   Some(run)=>(run,cancelled),
+   None=>{
+    // StartupReconcile answers with run:None + Ok; a dispatch that failed
+    // before any run row existed answers with run:None + Err. At most one
+    // dispatch is outstanding per worker thread, so the live route
+    // identifies the waiting project deterministically.
+    if let Err(e)=result {
+     let target=shared.live_route.lock().ok().and_then(|route|route.iter().find(|entry|entry.1.1==worker_id).map(|(project,(request_id,_))|(project.clone(),*request_id)));
+     if let Some((project,request_id))=target {
+      if let Some(projects)=projects.as_mut() {
+       if let Ok(confirmed)=projects.confirmed_document(&project) {
+        if let Ok(mut progress)=super::direct_work::Progress::load(projects,&project,&confirmed){
+         progress.active=None;
+         let _=projects.save_direct(&project,progress);
+        }
+       }
+      }
+      send_result(tx,request_id,Err(error("worker_exchange_failed",&format!("Worker 执行异常：{e:#}"),"核对 Worker 状态与诊断日志；exchange 未写入运行行，可重新提交")),shared);
+      retire_submission(&project,shared,dispatch_kind,pending_starts);
+     }else{
+      let _=append_diag(state_dir,"worker_outcome_error",&format!("worker={worker_id} error={e:#}"));
+     }
+    }
+    return;
+   },
+  },
+  super::gateway_pool::GatewayPayload::Failed{message}=>{let _=append_diag(state_dir,"worker_outcome_failed",&format!("worker={worker_id} error={message}"));return;},
+  _=>{return;},
+ };
+ let Some(project)=run.detail["project_work"]["project_id"].as_str().map(str::to_owned) else {
+  let _=append_diag(state_dir,"worker_outcome_unrouted",&format!("worker={worker_id} run_id={} status={}",run.id,run.status));return;
+ };
+ let request_id=shared.live_route.lock().ok().and_then(|route|route.get(&project).map(|(request_id,_)|*request_id));
+ let request_id=request_id.or_else(||pending_starts.get(&project).copied());
+ let kind=dispatch_kind.get(&project).copied();
+ let Some(entry)=gateways.get(&worker_id) else {
+  let _=append_diag(state_dir,"worker_outcome_unrouted",&format!("worker={worker_id} run_id={} status={}",run.id,run.status));return;
+ };
+ let held=entry.slot_held(&run).unwrap_or(true);
+ let released=!held;
+ if let Some(projects)=projects.as_mut(){
+  if reconcile_direct(projects,&run,released).is_err(){
+   let _=append_diag(state_dir,"reconcile_failed",&format!("worker={worker_id} run_id={} status={}",run.id,run.status));
+  }
+ }
+ // A cancelled exchange with no exit evidence: send the user cancel (a new
+ // exchange) once, and keep the routing until its cancelled run arrives.
+ if run.status=="unknown" && cancelled {
+  if cancel_sent.insert(worker_id.clone()) {
+   let _=entry.handle.send(super::gateway_pool::GatewayCmd::UserCancel{actor:Actor::Local("direct-ssh-manager".into()),run_id:run.id.clone(),reason:"用户请求取消：远端退出证据未取得".into(),now:now()});
+  }
+  return;
+ }
+ let Some(mut projects)=projects.as_mut() else {return;};
+ let Some(request_id)=request_id else {
+  let _=append_diag(state_dir,"worker_outcome_unrouted",&format!("worker={worker_id} project={project} run_id={} status={}",run.id,run.status));return;
+ };
+ let mut value=json!({"run_id":run.id,"status":run.status,"reason":run.detail["reason"],
+  "slot_reserved":held,"project_id":project,
+  "document_version":run.detail["project_work"]["document"]["version"],
+  "document_sha256":run.detail["project_work"]["document"]["sha256"]});
+ if run.status=="done" {
+  if let Some(mut progress)=projects.snapshots().into_iter().find(|p|p.id==project).and_then(|p|p.direct)
+   && progress.pending_save.as_ref().is_some_and(|step|step.run_id==run.id) {
+   match publish_files(state_dir,projects,&project,&mut progress) {
+    Ok(saved)=>{value=saved;
+     annotate_via_handle(entry,&run.id,["artifact_files","artifact_dir"],&value);}
+    Err(e)=>{
+     // Old submit contract: a publish failure after the machine reported done
+     // is a terminal `project_work_blocked` receipt — the ledger stays `done`
+     // with the slot released, nothing auto-retries, and the user re-submits
+     // to publish from the local admission. Chaining onward would silently
+     // paper over evidence the user must reconcile first.
+     let _=append_diag(state_dir,"artifact_error",&format!("project={project} error={}",e.root_cause()));
+     send_result(tx,request_id,Err(error("project_work_blocked",&format!("{e:#}"),"检查本机产物目录和磁盘空间，恢复产物即可，无需重跑模型")),shared);
+     retire_submission(&project,shared,dispatch_kind,pending_starts);
+     cancel_sent.remove(&worker_id);
+     if released {
+      let starts=fleet.slot_released(&worker_id);
+      run_queue_starts(shared,gateways,fleet,&mut projects,dispatch_kind,pending_starts,tx,starts,now);
+     }
+     return;
+    }
+   }
+  }
+  let finished=projects.snapshots().into_iter().find(|p|p.id==project).and_then(|p|p.direct).is_some_and(|p|p.finished());
+  if !finished {
+   // Chain: dispatch the next step on the same machine; the fleet slot stays
+   // claimed until the project itself finishes.
+   let chained=if let Ok(confirmed)=projects.confirmed_document(&project)
+    && let Ok(progress)=super::direct_work::Progress::load(projects,&project,&confirmed){
+    let document=progress.document.clone().unwrap_or(confirmed);
+    launch_step(shared,entry,projects,&project,&document,progress,request_id,false,DispatchKind::Chained,dispatch_kind,now).is_ok()
+   }else{false};
+   if chained {snapshot.projects=projects.snapshots();publish_snapshot(shared,snapshot);return;}
+   value["status"]=json!("failed");
+   value["reason"]=json!("下一步派工失败；保留已完成步骤，重新提交本版即可继续");
+  }
+  send_result(tx,request_id,Ok(value),shared);
+  retire_submission(&project,shared,dispatch_kind,pending_starts);
+  cancel_sent.remove(&worker_id);
+  let starts=fleet.retire(&project);
+  run_queue_starts(shared,gateways,fleet,&mut projects,dispatch_kind,pending_starts,tx,starts,now);
+  return;
+ }
+ // failed: the one automatic §6.3-A retry, for fresh dispatches only, on a
+ // proven retryable failure that still has an attempt budget.
+ if run.status=="failed" && released && kind==Some(DispatchKind::Fresh) && run.detail["retry_safe"]==true {
+  let retryable=projects.snapshots().into_iter().find(|p|p.id==project).and_then(|p|p.direct)
+   .is_some_and(|progress|auto_retry_allowed(&progress,&run));
+  if retryable && let Ok(confirmed)=projects.confirmed_document(&project)
+   && let Ok(progress)=super::direct_work::Progress::load(projects,&project,&confirmed) {
+   let document=progress.document.clone().unwrap_or(confirmed);
+   let step=progress.completed.len()+1;
+   let code=progress.failed.as_ref().and_then(|failure|failure.code.clone()).unwrap_or_else(||"internal".into());
+   if launch_step(shared,entry,projects,&project,&document,progress,request_id,false,DispatchKind::Chained,dispatch_kind,now).is_ok(){
+    if let Ok(mut live)=shared.live.lock(){live.push(LiveOutputEvent{request_id,project_id:project.clone(),
+     output:super::live_output::LiveOutput::Stage(super::live_output::StageEvent{stage:"step_retry".into(),elapsed_ms:0,
+      detail:format!("第 {step} 步失败（{code}），自动重试一次")}),
+     received_at:std::time::Instant::now(),received_bytes:0,truncated:false});}
+    snapshot.projects=projects.snapshots();publish_snapshot(shared,snapshot);
+    return;
+   }
+  }
+ }
+ send_result(tx,request_id,Ok(value),shared);
+ retire_submission(&project,shared,dispatch_kind,pending_starts);
+ cancel_sent.remove(&worker_id);
+ if released {
+  let starts=fleet.slot_released(&worker_id);
+  run_queue_starts(shared,gateways,fleet,&mut projects,dispatch_kind,pending_starts,tx,starts,now);
+ }
+}
+
+/// B5 two-phase submission: at most one dispatch or one queue position per
+/// project, answered immediately with a placement receipt (`dispatched` or
+/// `queued`). The runner delivers the completion receipt later on the same
+/// request id, when the project reaches a terminal step outcome. All ledger
+/// guards read the service-side ledger copy; every write routes through the
+/// worker thread.
+#[allow(clippy::too_many_arguments)]
 fn submit_confirmed_project_work(
  options:&mut ServiceOptions,
  shared:&Shared,
- gateways:&mut std::collections::BTreeMap<String,WorkerGateway>,
+ gateways:&std::collections::BTreeMap<String,WorkerGateway>,
+ fleet:&mut super::fleet::FleetState,
+ pending_starts:&mut std::collections::HashMap<String,u64>,
+ dispatch_kind:&mut std::collections::HashMap<String,DispatchKind>,
  snapshot:&mut AppSnapshot,
  projects:&mut super::projects::Projects,
  project_id:&str,
  request_id:u64,
- factory:&dyn GatewayTransportFactory,
- emit:&mut dyn FnMut(super::live_output::LiveOutput),
- now:&dyn Fn()->u64,
  retry:Option<(String,u32)>,
+ tx:&SyncSender<CommandResult>,
+ now:&dyn Fn()->u64,
 )->Result<Value> {
- use super::live_output::{LiveOutput,StageEvent};
  ensure!(options.mode==Mode::Real,"真实模式才支持直接提交项目");
+ if let Ok(map)=shared.in_flight.lock(){ensure!(!map.contains_key(project_id),"本项目已有提交在执行或排队；等它的完成回执");}
+ // The fleet claim is a service-side mirror of the machine's ledger slot; the
+ // ledger is the ground truth. A claim whose machine holds no unreleased
+ // assignment is stale debris (§6.4 case 5: the run has no assignment record,
+ // so no start frame ever left this controller; or a dispatch that failed
+ // before any run row existed). Release it so the project redispatches
+ // instead of queueing behind its own dead claim forever.
+ for (claim_holder,entry) in gateways.iter() {
+  if fleet.used_of(claim_holder)>0 && entry.used_slots().unwrap_or(1)==0 {
+   let starts=fleet.slot_released(claim_holder);
+   run_queue_starts(shared,gateways,fleet,projects,dispatch_kind,pending_starts,tx,starts,now);
+  }
+ }
  let confirmed=projects.confirmed_document(project_id)?;
  let mut progress=super::direct_work::Progress::load(projects,project_id,&confirmed)?;
  // §6.4 文档中途被改: an unfinished submission dispatches, waits and reports
  // on its pinned document version, not the currently confirmed one.
  let document=progress.document.clone().unwrap_or(confirmed);
  let state=&options.state_dir;
+ // Resume/publish: an unfinished dispatch resumes via its checkpoint; a
+ // finished one publishes files. Neither dispatches again.
+ // An explicit Retry is answered by the retry validation below, never by the
+ // publish/resume shortcut: a finished or pending-publish project has no
+ // retryable step, and swallowing the command here would ack a rejected retry.
  if retry.is_none() && (progress.pending_save.is_some() || progress.finished()) {
-  let manager=route_worker(gateways,progress.pinned_worker.as_deref()).ok().map(|(_,entry)|&mut entry.manager);
-  return publish_files(state,projects,project_id,&mut progress,manager);
+  return publish_files(state,projects,project_id,&mut progress);
  }
- let (routed,entry)=route_worker(gateways,progress.pinned_worker.as_deref()).map_err(|_|anyhow::anyhow!("当前没有活动 Worker；先完成 Worker 自动准备"))?;
- let worker_id=routed.to_owned();
+ // Durable pin first: a persisted pin names the exact worker and never falls
+ // back to another machine.
+ let pinned=progress.pinned_worker.clone().or_else(||fleet.pin_of(project_id).map(str::to_owned));
+ let (worker_id,entry)=match pinned {
+  Some(worker_id)=>match gateways.get(&worker_id) {
+   Some(entry)=>{
+    if fleet.used_of(&worker_id)>0 {
+     // The pinned machine claims another project (or this one restarted):
+     // queue behind it — a pinned project never jumps machines.
+     fleet.enqueue_pinned(project_id,&worker_id);
+     pending_starts.insert(project_id.to_owned(),request_id);
+     if let Ok(mut map)=shared.in_flight.lock(){map.insert(project_id.to_owned(),worker_id.clone());}
+     // The placement decision is durable: even a queued project keeps its
+     // machine across a restart (a queued project never jumps machines).
+     progress.pinned_worker=Some(worker_id.clone());
+     projects.save_direct(project_id,progress)?;
+     let _=append_diag(state,"project_queued",&format!("project={project_id} worker={worker_id} pinned=1 request={request_id}"));
+     return Ok(json!({"status":"queued","project_id":project_id,"worker_id":worker_id}));
+    }
+    (worker_id,entry)
+   },
+   None=>anyhow::bail!("项目已钉定在 Worker {worker_id}，但该 Worker 当前不存在；重新准备同一 Worker 后继续，不会换机执行"),
+  },
+  None=>{
+   match fleet.place(project_id) {
+    super::fleet::PlaceDecision::Assigned(w)|super::fleet::PlaceDecision::Pinned(w)=>match gateways.get(&w) {
+     Some(entry)=>(w.clone(),entry),
+     None=>{let _=fleet.retire(project_id);anyhow::bail!("机群选中的 Worker 不存在；重新准备后再提交")},
+    },
+    super::fleet::PlaceDecision::NoWorker=>anyhow::bail!("机群没有已准备 Worker；先完成 Worker 自动准备再提交项目"),
+    super::fleet::PlaceDecision::Queued=>{
+     pending_starts.insert(project_id.to_owned(),request_id);
+     if let Ok(mut map)=shared.in_flight.lock(){map.insert(project_id.to_owned(),String::new());}
+     let _=append_diag(state,"project_queued",&format!("project={project_id} request={request_id}"));
+     return Ok(json!({"status":"queued","project_id":project_id}));
+    },
+   }
+  },
+ };
  ensure!(entry.preflight_passed,"当前会话尚未完成 Worker 自动准备；配置 Worker 不等于可提交");
- let manager=&mut entry.manager;
- ensure!(manager.used_slots()?==0,"configured worker has no available slot；请先查询或处理占位任务");
+ // Ledger guards: the service reads the worker's ledger copy (§6.4 case 5
+ // debris, failed steps, §6.6 wait) exactly as before.
  if let Some(action)=progress.active.as_deref() {
-  match manager.action_run(action)? {
+  match entry.action_run(action)? {
    // §6.4 case 5: the ledger holds no record of this dispatch at all (crash
    // between saving `active` and inserting the run row) → redispatch.
    None=>{
     progress.active=None;
     projects.save_direct(project_id,progress.clone())?;
    },
-   Some(run)=>if manager.assignment_record(&run)?.is_none() {
+   Some(run)=>if entry.ledger.assignment(&run.id,run.attempt)?.is_none() {
     // §6.4 case 5: the run row exists but its assignment record is missing;
     // a start requires the assignment, so no start ever left this controller.
     // Clear the cursor and redispatch instead of blocking on the debris.
     progress.active=None;
     projects.save_direct(project_id,progress.clone())?;
    } else {
-    reconcile_direct(projects,&run,!manager.slot_held(&run)?)?;
+    reconcile_direct(projects,&run,!entry.slot_held(&run)?)?;
     progress=super::direct_work::Progress::load(projects,project_id,&document)?;
-    if progress.pending_save.is_some(){return publish_files(state,projects,project_id,&mut progress,Some(manager));}
-   }
+    if progress.pending_save.is_some(){return publish_files(state,projects,project_id,&mut progress);}
+   },
   }
  }
  ensure!(!progress.finished() && progress.pending_save.is_none() && progress.active.is_none(),"请先核实上一任务，未重新派工");
@@ -1582,12 +2089,12 @@ fn submit_confirmed_project_work(
  // block before the first step, instead of failing at step k on dispatch.
  progress.preflight(projects,project_id,&document)?;
  let mut latest:Option<Run>=None;
- for run in manager.runs()? {
+ for run in entry.runs()? {
   let w=&run.detail["project_work"];
   if w["project_id"]!=project_id || w["document"]["version"]!=document.version || w["document"]["sha256"]!=document.sha256 {continue;}
   // §6.4 case 5: a run without its assignment record never reached the
   // worker; it holds no slot and must not block redispatch.
-  if manager.assignment_record(&run)?.is_none() {continue;}
+  if entry.ledger.assignment(&run.id,run.attempt)?.is_none() {continue;}
   // `runs()` is newest-first by ledger sequence; on equal second-resolution
   // timestamps (two attempts in one second) keep the newest dispatch.
   let key=|run:&Run| run.detail["assigned_at"].as_u64().or_else(||run.detail["created_at"].as_u64()).unwrap_or(0);
@@ -1604,7 +2111,7 @@ fn submit_confirmed_project_work(
  if let Some((run_id,attempt))=&retry {
   let run=latest.as_ref().context("不是本版当前任务")?;
   ensure!(run.id==*run_id && run.attempt==*attempt && run.detail["project_work"]["target_task"]==format!("step-{}",progress.completed.len()+1)
-   && run.detail["retry_safe"]==true && run.status=="failed" && !manager.slot_held(run)?,"仅可重试当前版本中有退出证明的失败步骤");
+   && run.detail["retry_safe"]==true && run.status=="failed" && !entry.slot_held(run)?,"仅可重试当前版本中有退出证明的失败步骤");
   let action=run.detail["project_work"]["action_id"].as_str();
   if let Some(failure)=&progress.failed {
    ensure!(failure.run_id==*run_id && Some(failure.action_id.as_str())==action,
@@ -1617,12 +2124,11 @@ fn submit_confirmed_project_work(
   match run.status.as_str() {
    "failed"=>anyhow::bail!("请点击重试本步，不会自动重跑失败任务"),
    "abandoned"|"cancelled"=>{
-    ensure!(!manager.slot_held(&run)?,"旧任务名额尚未释放；先查询或放弃");
+    ensure!(!entry.slot_held(&run)?,"旧任务名额尚未释放；先查询或放弃");
     // §6.6: abandoning is only a local decision; the Worker child may still
     // hold the runner lock. Wait gateway timeout + 30s from the old run's
-    // assigned_at (gateway timeout + 30s; 750s with the P3-L 660s window)
-    // before dispatching a new run.
-    let wait=manager.config().timeout_secs.saturating_add(30);
+    // assigned_at (750s with the P3-L 660s window) before dispatching anew.
+    let wait=entry.config.timeout_secs.saturating_add(30);
     if let Some(assigned)=run.detail["assigned_at"].as_u64() {
      let elapsed=now().saturating_sub(assigned);
      ensure!(elapsed>=wait,"等待 Worker 上的旧任务结束（最多 {} 秒）",wait.saturating_sub(elapsed));
@@ -1635,87 +2141,18 @@ fn submit_confirmed_project_work(
  }
  (shared.before_work_registration)();
  let _in_flight=InFlightGuard::try_new(shared)?;
- let cancel=Arc::new(AtomicBool::new(false));
- *shared.dispatch_cancel.lock().map_err(|_|anyhow::anyhow!("取消通道不可用"))?=Some((project_id.to_owned(),request_id,Arc::clone(&cancel)));
- let _registration=DispatchRegistration(shared);
- let actor=Actor::Local("direct-ssh-manager".into());
- loop {
-  ensure!(!shared.stop.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire),"队列已停止，已保存此前成果");
-  // Re-route every step to the chosen worker; the pin (or the worker picked
-  // above) keeps the whole submission on one machine.
-  let entry=route_worker(gateways,Some(&worker_id))?.1;
-  let manager=&mut entry.manager;
-  let lease={
-   let mut credentials=shared.credentials.lock().map_err(|_|anyhow::anyhow!("session credentials unavailable"))?;
-   credentials.clear_if_expired(now());
-   credentials.take_for_dispatch_for(&worker_id).context("当前 Worker 凭据不可用；请重新准备 Worker 后继续")?
-  };
-  ensure!(lease.has_model_token(),"当前 Worker 的模型凭据不可用；请重新准备 Worker");
-  // §6.3/§6.9: a retry is a new run (new run_id, attempt 1, new action_id).
-  // The Worker's Retry primitive requires the previous attempt to be finished
-  // in its ledger, which a failed execution never is.
-  let work=progress.work(projects,project_id,document.clone())?;
-  let mut transport=factory.project_transport(manager.config().clone(),lease,Arc::clone(&cancel))?;
-  ensure!(!shared.stop.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire),"队列已停止，未派工");
-  progress.begin_step(retry.is_some() || fresh_failure)?;
-  progress.active=Some(work.action_id.clone());
-  projects.save_direct(project_id,progress.clone())?;
-  snapshot.projects=projects.snapshots();
-  publish_snapshot(shared,snapshot);
-  let index=progress.completed.len();
-  emit(LiveOutput::Stage(StageEvent{stage:"step_started".into(),elapsed_ms:0,detail:format!("{}/{} {}",index+1,progress.plan.len(),progress.plan[index].path)}));
-  let outcome=manager.dispatch_project_stream(&actor,&work,&mut transport,now(),emit);
-  let result=match outcome {
-   Ok(result)=>result,
-   Err(e)=>{
-    match manager.action_run(&work.action_id)? {
-     Some(run) if run.status=="failed" && run.detail["retry_safe"]==true => reconcile_direct(projects,&run,true)?,
-     Some(run) if run.status!="queued" => {},
-     _=>{
-      progress.active=None;
-      projects.save_direct(project_id,progress)?;
-     }
-    }
-    return Err(e);
-   }
-  };
-  let stopped=cancel.load(Ordering::Acquire);
-  let mut value=serde_json::to_value(&result)?;
-  let run=if stopped && result.status=="unknown" {
-   let run=manager.user_cancel(&result.run_id,"用户请求取消：Manager 已停止本次传输；远端退出证据未取得",now())?;
-   value["cancel"]=json!(true);value["slot_reserved"]=json!(false);value["status"]=json!(run.status);
-   emit(LiveOutput::Stage(StageEvent{stage:"cancelled".into(),elapsed_ms:0,detail:"已取消传输；未取得远端退出证据".into()}));
-   run
-  } else {manager.run(&result.run_id)?};
-  value["project_id"]=json!(project_id);value["document_version"]=json!(document.version);value["document_sha256"]=json!(document.sha256);
-  let _=append_diag(state,if retry.is_some(){"retry_result"}else{"dispatch_result"},&format!("run_id={} status={} project={project_id}",run.id,run.status));
-  reconcile_direct(projects,&run,!manager.slot_held(&run)?)?;
-  if run.status!="done" {
-   // §6.3-A: one non-human retry for proven, retryable failures. A new run
-   // carries a new action_id; the step's attempt counter bounds the chain.
-   if run.status=="failed" && run.detail["retry_safe"]==true && retry.is_none() {
-    let failed=super::direct_work::Progress::load(projects,project_id,&document)?;
-    if auto_retry_allowed(&failed,&run) {
-     let step=failed.completed.len()+1;
-     let code=failed.failed.as_ref().and_then(|failure|failure.code.as_deref()).unwrap_or("internal");
-     emit(LiveOutput::Stage(StageEvent{stage:"step_retry".into(),elapsed_ms:0,
-      detail:format!("第 {step} 步失败（{code}），自动重试一次")}));
-     progress=failed;
-     continue;
-    }
-   }
-   return Ok(value);
-  }
-  progress=super::direct_work::Progress::load(projects,project_id,&document)?;
-  ensure!(progress.pending_save.as_ref().is_some_and(|s|s.run_id==run.id),"未取得相符的步骤产物");
-  let saved=publish_files(state,projects,project_id,&mut progress,Some(manager))?;
-  value["artifact_dir"]=saved["artifact_dir"].clone();value["artifact_files"]=saved["artifact_files"].clone();
-  value["steps_completed"]=json!(progress.completed.len());value["steps_total"]=json!(progress.plan.len());
-  emit(LiveOutput::Stage(StageEvent{stage:"step_saved".into(),elapsed_ms:0,detail:format!("{}/{}",progress.completed.len(),progress.plan.len())}));
-  if progress.finished() || stopped || shared.stop.load(Ordering::Acquire) || retry.is_some(){return Ok(value);}
-  let available=|worker:&str|shared.credentials.lock().map(|credentials|credentials.is_available_for(worker)).unwrap_or(false);
-  project_gateways(gateways,snapshot,&available)?;
- }
+ // Claim: in_flight + durable pin + fleet slot. From here the runner owns the
+ // dispatch; this function only reports the placement.
+ if let Ok(mut map)=shared.in_flight.lock(){map.insert(project_id.to_owned(),worker_id.clone());}
+ let counts_as_retry=retry.is_some() || fresh_failure;
+ let kind=if retry.is_some(){DispatchKind::Explicit}else{DispatchKind::Fresh};
+ progress=launch_step(shared,entry,projects,project_id,&document,progress,request_id,counts_as_retry,kind,dispatch_kind,now)?;
+ fleet.claim_pinned(project_id,&worker_id);
+ snapshot.projects=projects.snapshots();
+ publish_snapshot(shared,snapshot);
+ let index=progress.completed.len();
+ Ok(json!({"status":"dispatched","project_id":project_id,"worker_id":worker_id,
+  "action_id":progress.active.clone().unwrap_or_default(),"step":index+1,"steps_total":progress.plan.len()}))
 }
 
 /// Project every prepared worker into the snapshot. `snapshot.gateways` is the
@@ -1728,17 +2165,17 @@ fn project_gateways(gateways:&std::collections::BTreeMap<String,WorkerGateway>,s
  let mut used_total:u32=0;
  snapshot.gateways=Vec::new();
  for (worker_id,entry) in gateways.iter() {
-  let config=entry.manager.config();
-  let used=entry.manager.used_slots()?;
+  let config=&entry.config;
+  let used=entry.used_slots()?;
   used_total+=used;
   snapshot.gateways.push(GatewayView{worker_id:config.worker_id.clone(),host:config.host.clone(),remote_verified:false,preflight_passed:entry.preflight_passed,credentials_available:available(worker_id),used_slots:used,artifact_sha256:config.artifact_sha256.clone()});
   let credentials_available=available(worker_id);
-  runs.extend(entry.manager.runs()?.into_iter().map(|run|{
+  runs.extend(entry.runs()?.into_iter().map(|run|{
    let terminal=super::store::is_terminal_status(&run.status);
    let retry_safe=run.detail.get("retry_safe")==Some(&json!(true));
    let can_query=credentials_available&&!terminal&&!matches!(run.status.as_str(),"queued"|"accepted");
    let can_takeover=can_query && (matches!(run.status.as_str(),"unknown"|"cancel_pending") || run.detail["reattach"]["generation"].as_u64().unwrap_or(0)>0);
-   let can_abandon=matches!(run.status.as_str(),"unknown"|"cancel_pending")||(matches!(run.status.as_str(),"failed"|"cancelled")&&!retry_safe&&entry.manager.slot_held(&run).unwrap_or(false));
+   let can_abandon=matches!(run.status.as_str(),"unknown"|"cancel_pending")||(matches!(run.status.as_str(),"failed"|"cancelled")&&!retry_safe&&entry.slot_held(&run).unwrap_or(false));
    let can_retry=credentials_available&&matches!(run.status.as_str(),"failed")&&retry_safe&&run.detail.get("project_work").is_some();
    RunView{run:redacted_run(run),read_only:true,can_status:false,can_approvals:false,can_decide:false,can_report:false,can_retry,can_cancel:false,
      can_query,can_takeover,can_abandon,

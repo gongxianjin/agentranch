@@ -99,6 +99,40 @@ impl SshManager {
         Ok(Self{config,store,_controller_lock:controller_lock,_identity_lock:identity_lock})
     }
 
+    /// A lock-free, read-mostly ledger copy for the service side (B5): same
+    /// open recipe as [`Self::open`] minus the two `ServiceLock`s and the
+    /// readiness invalidation, which stay exclusive to the manager-owned store
+    /// inside its worker thread. `Store::open` is idempotent WAL, so a second
+    /// connection on the same file is safe while the manager holds the locks.
+    pub fn read_ledger(gateway_path: &Path) -> Result<(SshGatewayConfig, Store)> {
+        let config=SshGatewayConfig::load(gateway_path)?;
+        let gateway_base=gateway_path.parent().context("gateway config parent missing")?;
+        let controller_path=if config.controller_config.is_absolute() {config.controller_config.clone()} else {gateway_base.join(&config.controller_config)};
+        let controller=load_config(&controller_path)?;
+        ensure!(controller.role=="controller"&&controller.deployment==config.deployment,"controller/gateway identity mismatch");
+        let controller_base=controller_path.parent().context("controller config parent missing")?;
+        let nodes=controller.load_nodes(controller_base)?;
+        let worker=nodes.iter().find(|node|node.id==config.worker_id).context("configured worker is not pinned")?;
+        ensure!(worker.templates.iter().any(|template|template=="sum-v1"),"configured worker lacks sum-v1 capability");
+        // prepare_state acquires the identity lock the manager already holds,
+        // so the copy verifies the existing state dir and its identity pin
+        // read-only instead of re-preparing.
+        let state=controller_base.join(&controller.state_dir);
+        ensure!(state.is_dir(),"gateway state missing; open the worker once before reading its ledger");
+        let pin=state.join("native-identity.json");
+        let expected=serde_json::json!({"schema":"ao-reason-state/1","mode":controller.mode,"deployment":controller.deployment});
+        let actual:serde_json::Value=serde_json::from_slice(&std::fs::read(&pin).context("state identity pin missing")?)?;
+        anyhow::ensure!(actual==expected,"state mode/deployment changed; do not reuse another ledger");
+        let store=Store::open(&state.join("controller.sqlite"),&config.deployment,&nodes)?;
+        Ok((config,store))
+    }
+
+    /// Startup reconciliation on the worker thread (B5): every non-terminal run
+    /// left by a previous service process becomes `unknown`, slot held.
+    pub fn mark_interrupted(&mut self, reason: &str) -> Result<usize> {
+        self.store.mark_interrupted_unknown(reason)
+    }
+
     pub fn dispatch_with_transport<T:WorkerTransport>(&mut self,actor:&Actor,transport:&mut T,now:u64)->Result<GatewayResult> {
         let run=self.store.dispatch(actor,"sum-v1",now)?;
         self.store.assign_run_with_worker_artifact(now,&run.id,&self.config.worker_id,self.config.artifact_sha256.clone())?.context("configured worker has no available slot")?;

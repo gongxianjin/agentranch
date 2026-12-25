@@ -41,6 +41,21 @@ fn config_to_gateway_uses_real_ledger_and_retains_unknown_reservation() {
     assert!(root.path().join("state/controller.sqlite").is_file());
     assert!(SshManager::open(&path).is_err(),"second controller must not open same ledger");
 }
+
+#[test]
+fn read_ledger_opens_a_lock_free_copy_of_the_worker_ledger() {
+    let (root, path) = fixture();
+    let mut manager=SshManager::open(&path).unwrap();
+    let (config,ledger)=SshManager::read_ledger(&path).unwrap();
+    assert_eq!(config.worker_id,manager.config().worker_id.clone());
+    assert_eq!(config.host,manager.config().host.clone());
+    let mut wire=NoRemote{calls:0};
+    let result=manager.dispatch_with_transport(&Actor::Local("manager".into()),&mut wire,100).unwrap();
+    let run=ledger.run(&result.run_id).unwrap();
+    assert_eq!(run.status,"unknown","the copy reads the same WAL ledger the manager writes");
+    assert_eq!(ledger.used_slots_of(&config.worker_id).unwrap(),1,"unreleased assignment visible through the copy");
+    let _=root;
+}
 #[test]
 fn existing_queued_run_is_not_assigned_in_place_of_current_dispatch() {
     use agentranch::{config::{Config,NodeSpec},core::store::Store};

@@ -108,3 +108,613 @@ impl WorkerTransport for CaptureTransport {
         Ok(TransportOutput{stdout:Vec::new(),stderr:Vec::new(),exit_code:Some(0),failure:None})
     }
 }
+
+// ===== B5: outcome-driven project runner — service level, two fake workers =====
+// Only the external transport is synthetic. Manager, Store, Service, FleetState
+// and the provisioning activation chain stay real: worker-a/worker-b come from
+// the same ProvisionWorker path the GUI drives, so placement, pinning, restart
+// recovery and queue advancement run against genuinely registered workers.
+// (Self-contained module: the tests above this line are Store/gateway level.)
+mod b5_fleet_runner {
+    use agentranch::config::Mode;
+    use agentranch::core::{
+        owner_producer::{CleanupFacts, LaunchFacts, OwnedProcessPort, OwnerLaunchPlan, StreamReadOutcome, TerminalFacts, produce_owner_evidence},
+        projects::Projects,
+        protocol::{Envelope, PROTOCOL, canonical},
+        service::{CommandResult, GatewayTransportFactory, ProvisionRequest, ServiceHandle, ServiceOptions, UiCommand},
+        ssh_gateway::{SshGatewayConfig, TransportOutput, WorkerTransport},
+        store::ExitProof,
+        worker_owner::{OwnerEvidenceReference, OwnerVerification, owner_binding_sha256, owner_bundle_sha256, owner_report_sha256},
+    };
+    use anyhow::Result;
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+    use std::{
+        collections::BTreeMap,
+        path::{Path, PathBuf},
+        sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}},
+        time::{Duration, Instant},
+    };
+
+    fn sha(bytes: &[u8]) -> String { hex::encode(Sha256::digest(bytes)) }
+
+    // ---------- fixtures ----------
+
+    fn fleet_bundle(root: &Path) -> PathBuf {
+        let bundle = root.join("fleet-bundle");
+        std::fs::create_dir_all(&bundle).unwrap();
+        for (name, content) in [
+            ("aw-cli", b"worker".as_slice()),
+            ("libsqlite3.so.0", b"loader".as_slice()),
+            ("known_hosts", b"synthetic-host-key\n".as_slice()),
+            ("model.pem", b"-----BEGIN CERTIFICATE-----\nsynthetic\n-----END CERTIFICATE-----\n".as_slice()),
+        ] {
+            std::fs::write(bundle.join(name), content).unwrap();
+        }
+        let write = |name: &str, value: Value| std::fs::write(bundle.join(name), serde_json::to_vec(&value).unwrap()).unwrap();
+        write("assets.json", json!({"schema":"worker-provision-assets/1","version":env!("CARGO_PKG_VERSION"),
+            "worker":{"path":"aw-cli","bytes":6,"sha256":sha(b"worker")},"loader":{"path":"libsqlite3.so.0","bytes":6,"sha256":sha(b"loader")}}));
+        write("provisioning-prerequisites.json", json!({"schema":"worker-provision-prerequisites/1","asset_manifest":"assets.json",
+            "asset_version":env!("CARGO_PKG_VERSION"),"known_hosts":"known_hosts","tls_certificate":"model.pem"}));
+        bundle
+    }
+
+    /// One validated worker per distinct request host: worker-a / worker-b.
+    struct FleetProvisioner { bundle: PathBuf }
+    impl agentranch::core::provision::Provisioner for FleetProvisioner {
+        fn provision(&self, _: &ProvisionRequest) -> std::result::Result<agentranch::core::provision::ProvisionResult, agentranch::core::provision::ProvisionFailure> { panic!("Manager context required") }
+        fn prerequisites_root(&self) -> std::result::Result<PathBuf, agentranch::core::provision::ProvisionFailure> { Ok(self.bundle.clone()) }
+        fn provision_with_context(&self, request: &ProvisionRequest, context: &agentranch::core::provision::ProvisioningContext) -> std::result::Result<agentranch::core::provision::ProvisionResult, agentranch::core::provision::ProvisionFailure> {
+            let worker_id = match request.host.as_str() {
+                "192.0.2.10" => "worker-a".to_string(),
+                "192.0.2.20" => "worker-b".to_string(),
+                other => format!("worker-{}", other.replace('.', "-")),
+            };
+            let output = context.output_dir();
+            std::fs::create_dir_all(&output).unwrap();
+            // The protocol key must match the frame signer below ([7u8;32]).
+            std::fs::write(output.join("protocol.key"), format!("{}\n", "07".repeat(32))).unwrap();
+            let controller = json!({"schema":"ao-reason-config/1","mode":"real","role":"controller","deployment":"fleet-runner-fixture",
+                "state_dir":output.join("controller-state"),"nodes":[{"id":worker_id,"address":format!("{}:22", request.host),"key_file":output.join("protocol.key"),
+                "slots":1,"templates":["sum-v1","control-v1","project-work-v1"],"admitted":true,"healthy":false,"draining":false}]});
+            let gateway = json!({"schema":"native-ssh-gateway/1","deployment":"fleet-runner-fixture","worker_id":worker_id,"host":request.host,
+                "port":22,"user":"operator","known_hosts":self.bundle.join("known_hosts"),"identity_file":output.join("ordinary-user-rsa"),
+                "controller_config":output.join("controller.json"),"key_file":output.join("protocol.key"),"state_dir":output.join("gateway-state"),
+                "remote_worker":"/home/operator/cross-runtime-fleet/aw-cli","remote_config":"/home/operator/cross-runtime-fleet/worker.json",
+                "artifact_sha256":sha(b"worker"),"artifact_bytes":6,"timeout_secs":720,"launch_mode":"delegated-user-service",
+                "expected_worker_timeout_secs":690,"remote_library_path":"/home/operator/cross-runtime-fleet/lib",
+                "remote_library_sha256":sha(b"loader"),"remote_library_bytes":6});
+            let worker = json!({"schema":"native-worker-config/1","deployment":"fleet-runner-fixture","worker_id":worker_id,"key_file":"protocol.key",
+                "cgroup_root":"/sys/fs/cgroup/user.slice/user-1007.slice/user@1007.service","cgroup_root_mode":"current-unit",
+                "artifact_sha256":sha(b"worker"),"timeout_secs":690});
+            let endpoint = json!({"schema":"model-endpoint/1","base_url":"https://model.example","model":"fixture-model",
+                "certificate_pem":"-----BEGIN CERTIFICATE-----\nsynthetic\n-----END CERTIFICATE-----\n","timeout_secs":660});
+            for (name, value) in [("controller.json", controller), ("gateway.json", gateway), ("worker.json", worker), ("model-endpoint.json", endpoint)] {
+                std::fs::write(output.join(name), serde_json::to_vec(&value).unwrap()).unwrap();
+            }
+            let result = json!({"schema":"worker-provision/1","status":"PASS_WORKER_PROVISION","preflight":true,
+                "gateway_path":output.join("gateway.json"),"host":request.host,"worker_id":worker_id,
+                "artifact_sha256":sha(b"worker"),"artifact_bytes":6,"attempt_id":context.attempt_id()});
+            let raw = serde_json::to_vec(&result).unwrap();
+            let key = b"synthetic-private-key";
+            let mut frame = b"AW-WORKER-PROVISION-RESULT/1\n".to_vec();
+            frame.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+            frame.extend_from_slice(&raw);
+            frame.extend_from_slice(&(key.len() as u32).to_be_bytes());
+            frame.extend_from_slice(key);
+            agentranch::core::provision::decode_result_frame_in_dir_with_attempt(&frame, &request.root_password, &request.model_token, context)
+                .map_err(|_| agentranch::core::provision::ProvisionFailure::new("fixture_invalid"))
+        }
+    }
+
+    /// Per-worker transport behavior, selected by the gateway config's worker_id.
+    #[derive(Clone)]
+    enum Behavior {
+        /// Completes every step with valid owner-evidence frames.
+        Done,
+        /// Empty stdout: the exchange leaves the run unknown.
+        Eof,
+        /// First transport call on the worker fails retryably, later calls complete.
+        FailOnce,
+        /// Blocks every exchange until the shared flag flips, then completes.
+        Blocked(Arc<AtomicBool>),
+    }
+
+    fn signed_event(start: &Envelope, payload: Value) -> Envelope {
+        let mut event = Envelope {
+            schema: PROTOCOL.into(), message_id: uuid::Uuid::new_v4().to_string(),
+            deployment: start.deployment.clone(), from: start.to.clone(), to: "A".into(),
+            run_id: start.run_id.clone(), attempt: start.attempt, epoch: start.epoch.clone(),
+            kind: "report".into(), sent_at: start.expires_at,
+            expires_at: start.expires_at.saturating_add(300), payload, mac: String::new(),
+        };
+        event.sign(&[7; 32]).unwrap();
+        event
+    }
+
+    struct Port(Option<Value>);
+    impl OwnedProcessPort for Port {
+        fn owner_identity(&self) -> Result<agentranch::core::worker_owner::OwnerProcessIdentity> {
+            Ok(agentranch::core::worker_owner::OwnerProcessIdentity { pid: 100, start_ticks: 1000 })
+        }
+        fn launch(&mut self, _: &OwnerLaunchPlan) -> Result<LaunchFacts> { Ok(LaunchFacts { child_pid: 200, child_start_ticks: 2000, pgid: 200 }) }
+        fn wait_terminal(&mut self) -> Result<TerminalFacts> {
+            let stream = StreamReadOutcome { prefix: vec![], total_read_bytes: 0, eof: true, error: None };
+            Ok(TerminalFacts {
+                wait_completed: true, wait_method: "child_wait".into(),
+                raw_wait_status: if self.0.is_some() { 2 << 8 } else { 0 },
+                stdout: if let Some(error) = &self.0 {
+                    let prefix = serde_json::to_vec(error)?;
+                    StreamReadOutcome { total_read_bytes: prefix.len() as u64, prefix, eof: true, error: None }
+                } else { stream.clone() },
+                stderr: stream,
+                cleanup: CleanupFacts { proc_scan_complete: true, process_group_scan_complete: true, cgroup_scan_complete: true, process_group_members: 0, cgroup_members: 0, error: None },
+            })
+        }
+    }
+
+    struct FleetTransport { behavior: Behavior, calls: Arc<AtomicUsize> }
+    impl WorkerTransport for FleetTransport {
+        fn exchange(&mut self, request: &[u8], _: u64) -> Result<TransportOutput> { self.drive(request) }
+        fn exchange_stream(&mut self, request: &[u8], _: u64, emit: &mut dyn FnMut(agentranch::core::live_output::LiveOutput)) -> Result<TransportOutput> {
+            use agentranch::core::live_output::LiveOutput;
+            emit(LiveOutput::Connected);
+            self.drive(request)
+        }
+    }
+    impl FleetTransport {
+        fn drive(&mut self, request: &[u8]) -> Result<TransportOutput> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            let start: Envelope = serde_json::from_slice(request.strip_suffix(b"\n").unwrap()).unwrap();
+            let work = start.payload["project_work"].clone();
+            if let Behavior::Blocked(release) = &self.behavior {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !release.load(Ordering::Acquire) {
+                    assert!(Instant::now() < deadline, "fixture release timed out");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            if matches!(self.behavior, Behavior::Eof) {
+                return Ok(TransportOutput { stdout: vec![], stderr: vec![], exit_code: Some(0), failure: None });
+            }
+            let identity = start.execution_identity().unwrap();
+            let session = format!("native-{}", start.message_id);
+            let mut expected_identity = identity.clone();
+            expected_identity.session = Some(session.clone());
+            let plan = OwnerLaunchPlan {
+                execution: expected_identity.clone(), node_id: start.to.clone(),
+                instance_id: "123e4567-e89b-42d3-a456-426614174000".into(),
+                boot_id: "123e4567-e89b-12d3-a456-426614174001".into(),
+                request_bytes: canonical(&start.payload).unwrap(),
+            };
+            let failure = if matches!(self.behavior, Behavior::FailOnce) && call == 0 {
+                Some(json!({"schema":"native-project-failure/1","template":"project-work-v1","code":"model_stream","detail":"model stream idle timeout after 120s"}))
+            } else { None };
+            let production = produce_owner_evidence(&mut Port(failure.clone()), &plan).unwrap();
+            let artifact = b"fixture artifact";
+            // Single-file steps: answer with the step's planned target path.
+            let path = work["target_path"].as_str().map(str::to_owned).unwrap_or_else(|| "index.html".into());
+            let report = json!({"project_result":{"schema":"project-result/1","project_id":work["project_id"],"action_id":work["action_id"],"stage":"develop","document_version":work["document"]["version"],"document_sha256":work["document"]["sha256"]},"artifact":{"schema":"project-artifact-package/1","project_id":work["project_id"],"action_id":work["action_id"],"document_version":work["document"]["version"],"document_sha256":work["document"]["sha256"],"files":[{"path":path,"size":artifact.len(),"sha256":sha(artifact),"content_hex":hex::encode(artifact)}]}});
+            let passed = failure.is_none();
+            let report = failure.unwrap_or(report);
+            let verification = OwnerVerification { passed, state: if passed { "verified" } else { "failed" }.into(), details: json!({"meaning":"LOCAL synthetic fixture only; not real SSH/model"}) };
+            let reference = OwnerEvidenceReference {
+                schema: "owner-evidence-reference/1".into(),
+                binding_sha256: owner_binding_sha256(&production.binding).unwrap(),
+                bundle_sha256: owner_bundle_sha256(&production.bundle).unwrap(),
+                record_sha256: production.bundle.record_sha256.clone(),
+                report_sha256: owner_report_sha256(&expected_identity, &report, &verification).unwrap(),
+            };
+            let launch = signed_event(&start, json!({"schema":"owner-evidence-launch/1","phase":"launch","session":session,"binding":production.binding}));
+            let proof = ExitProof {
+                run_id: start.run_id.clone(), attempt: start.attempt, epoch: start.epoch.clone(),
+                session: Some(session.clone()), empty: true, observer_alive: true, not_started: false,
+                owner_evidence: Some(reference.clone()),
+            };
+            let terminal = signed_event(&start, json!({"schema":"owner-evidence-report/1","phase":"terminal","session":session,"report":report,"verification":verification,"owner_evidence":{"reference":reference,"bundle_json":String::from_utf8(production.bundle_bytes().to_vec()).unwrap()},"exit_proof":proof}));
+            let mut stdout = serde_json::to_vec(&launch).unwrap();
+            stdout.push(b'\n');
+            stdout.extend(serde_json::to_vec(&terminal).unwrap());
+            stdout.push(b'\n');
+            Ok(TransportOutput { stdout, stderr: vec![], exit_code: Some(0), failure: None })
+        }
+    }
+
+    /// Routes each worker's transports by its own behavior; the per-worker call
+    /// counter is shared across all transports ever created for that worker.
+    struct FleetFactory {
+        behaviors: Arc<Mutex<BTreeMap<String, Behavior>>>,
+        calls: Arc<Mutex<BTreeMap<String, Arc<AtomicUsize>>>>,
+    }
+    impl FleetFactory {
+        fn counter(&self, worker_id: &str) -> Arc<AtomicUsize> {
+            self.calls.lock().unwrap().entry(worker_id.to_owned()).or_default().clone()
+        }
+    }
+    impl GatewayTransportFactory for FleetFactory {
+        fn sum_transport(&self, _: SshGatewayConfig, _: agentranch::core::session_credentials::CredentialLease, _: Arc<AtomicBool>) -> Result<Box<dyn WorkerTransport>> { anyhow::bail!("sum transport not used") }
+        fn project_transport(&self, config: SshGatewayConfig, _: agentranch::core::session_credentials::CredentialLease, _: Arc<AtomicBool>) -> Result<Box<dyn WorkerTransport>> {
+            let behavior = self.behaviors.lock().unwrap().get(&config.worker_id).cloned().unwrap_or(Behavior::Done);
+            Ok(Box::new(FleetTransport { behavior, calls: self.counter(&config.worker_id) }))
+        }
+    }
+
+    // ---------- harness ----------
+
+    /// Three-step design: index.html → css/style.css → js/app.js.
+    fn three_step_design() -> &'static str {
+        "# Library\n\n| 文件 | 职责 |\n| --- | --- |\n| index.html | 页面 |\n| css/style.css | 样式 |\n| js/app.js | 逻辑 |\n"
+    }
+
+    fn provision_request(host: &str) -> ProvisionRequest {
+        ProvisionRequest {
+            host: host.into(), root_user: "root".into(), root_password: b"root-secret".to_vec(),
+            model_base_url: "https://model.example".into(), model_token: b"model-token".to_vec(), model: "fixture-model".into(),
+        }
+    }
+
+    // Draining the results channel is destructive, so replies are pooled on the
+    // test thread: one request's wait must never swallow another request's
+    // placement receipt (a queued project's `queued` receipt arrives while the
+    // test is still waiting on a different request's terminal result).
+    thread_local! {
+        static RECEIPTS: std::cell::RefCell<Vec<CommandResult>> = std::cell::RefCell::new(Vec::new());
+    }
+    fn pool(service: &mut ServiceHandle) {
+        RECEIPTS.with(|cell| cell.borrow_mut().extend(service.drain_results()));
+    }
+    fn take_matching(request: u64, terminal_only: bool) -> Option<CommandResult> {
+        RECEIPTS.with(|cell| {
+            let mut receipts = cell.borrow_mut();
+            let position = receipts.iter().position(|reply| reply.request_id == request && {
+                reply.result.as_ref().map_or(true, |value| {
+                    !terminal_only || !matches!(value["status"].as_str().unwrap_or(""), "dispatched" | "queued")
+                })
+            })?;
+            Some(receipts.remove(position))
+        })
+    }
+
+    /// First reply for the request: the placement receipt (or an immediate error).
+    fn wait_receipt(service: &mut ServiceHandle, request: u64) -> CommandResult {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            pool(service);
+            if let Some(reply) = take_matching(request, false) { return reply; }
+            assert!(Instant::now() < deadline, "receipt timed out for request {request}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Terminal reply for the request: keeps polling past the placement receipt
+    /// until the terminal result (any status other than the receipt
+    /// placeholders, or an immediate error) arrives.
+    fn wait_terminal(service: &mut ServiceHandle, request: u64) -> CommandResult {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            pool(service);
+            if let Some(reply) = take_matching(request, true) { return reply; }
+            assert!(Instant::now() < deadline, "terminal result timed out for request {request}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Two workers provisioned through the real activation chain; per-worker
+    /// transport behaviors are controlled through the shared behavior map.
+    fn fleet_service(root: &Path, behaviors: BTreeMap<String, Behavior>) -> (ServiceHandle, Arc<FleetFactory>) {
+        let bundle = fleet_bundle(root);
+        let factory = Arc::new(FleetFactory {
+            behaviors: Arc::new(Mutex::new(behaviors)),
+            calls: Arc::new(Mutex::new(BTreeMap::new())),
+        });
+        let service = ServiceHandle::spawn_with_test_work_registration_hook(
+            ServiceOptions { mode: Mode::Real, state_dir: root.join("fleet-ui"), worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None, remote_sessions: None },
+            Arc::new(|| {}),
+            Box::new(FleetProvisioner { bundle }),
+            factory.clone(),
+            Arc::new(|| {}),
+        ).unwrap();
+        (service, factory)
+    }
+
+    fn fleet_provision(service: &mut ServiceHandle, host: &str) {
+        let request = service.try_submit(UiCommand::ProvisionWorker { request: provision_request(host) }).unwrap();
+        let reply = wait_receipt(service, request);
+        assert!(reply.result.is_ok(), "provision {host} failed: {:?}", reply.result.as_ref().err());
+    }
+
+    /// Creates, imports and confirms a project in the service's state dir.
+    /// Call before spawning the service (the ledger must hold it at startup).
+    fn fleet_project(state: &Path, name: &str, text: &str) -> String {
+        let mut projects = Projects::open(state).unwrap();
+        let id = projects.command(UiCommand::ProjectCreate { name: name.into() }).unwrap()["id"].as_str().unwrap().to_owned();
+        let doc = std::env::temp_dir().join(format!("b5-{}-{name}.md", std::process::id()));
+        std::fs::write(&doc, text).unwrap();
+        projects.command(UiCommand::ProjectImport { project_id: id.clone(), path: doc }).unwrap();
+        let document = projects.snapshots().into_iter().find(|project| project.id == id).unwrap().document.unwrap();
+        projects.command(UiCommand::ProjectConfirm { project_id: id.clone(), version: document.version, sha256: document.sha256.clone() }).unwrap();
+        id
+    }
+
+    fn fleet_submit(service: &mut ServiceHandle, project_id: &str) -> u64 {
+        service.try_submit(UiCommand::ProjectWorkSubmit { project_id: project_id.into() }).unwrap()
+    }
+
+    /// Abandons a run the way the project page does after the run surfaced as
+    /// unknown (the only abondonable state) and asserts the receipt names the
+    /// project it releases.
+    fn abandon_run(service: &mut ServiceHandle, run_id: &str) {
+        let request = service.try_submit(UiCommand::RunAbandon {
+            run_id: run_id.into(), reason: "b5 fixture abandon".into(), force: true, query_message_id: None,
+        }).unwrap();
+        let reply = wait_terminal(service, request);
+        let run = reply.result.unwrap();
+        assert_eq!(run["status"], "abandoned");
+        assert!(run["detail"]["project_work"]["project_id"].is_string(), "an abandon receipt must name the project it releases: {run}");
+    }
+
+    /// After a restart, the killed in-flight run must surface as unknown —
+    /// the state from which a novice is told to release the slot.
+    fn wait_stale_unknown(service: &mut ServiceHandle) -> String {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let snapshot = service.snapshot();
+            if let Some(view) = snapshot.runs.iter().find(|view| view.run.status == "unknown") {
+                return view.run.id.clone();
+            }
+            assert!(Instant::now() < deadline, "stale run did not surface as unknown after restart");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    // ---------- tests ----------
+
+    #[test]
+    fn submit_places_project_on_free_worker_and_returns_immediately() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("fleet-ui");
+        let release = Arc::new(AtomicBool::new(false));
+        let mut behaviors = BTreeMap::new();
+        behaviors.insert("worker-a".into(), Behavior::Blocked(release.clone()));
+        let blocking = fleet_project(&state, "blocking", three_step_design());
+        let second = fleet_project(&state, "second", "# Build a library");
+        let (mut service, _factory) = fleet_service(root.path(), behaviors);
+        fleet_provision(&mut service, "192.0.2.10");
+        let request = fleet_submit(&mut service, &blocking);
+        // The receipt returns while the transport is still blocked: the command
+        // loop is free, and a second submit gets its own receipt right away.
+        let receipt = wait_receipt(&mut service, request).result.unwrap();
+        assert_eq!(receipt["status"], "dispatched");
+        assert_eq!(receipt["project_id"], blocking.as_str());
+        assert_eq!(receipt["worker_id"], "worker-a");
+        assert_eq!(receipt["steps_total"], 3);
+        let second_request = fleet_submit(&mut service, &second);
+        let second_receipt = wait_receipt(&mut service, second_request).result.unwrap();
+        assert_eq!(second_receipt["status"], "queued", "one busy worker must queue the second project");
+        release.store(true, Ordering::Release);
+        let done = wait_terminal(&mut service, request).result.unwrap();
+        assert_eq!(done["status"], "done", "completion reply carries the old blocking value shape");
+        assert_eq!(done["slot_reserved"], false);
+        let dir = PathBuf::from(done["artifact_dir"].as_str().unwrap());
+        for name in ["index.html", "css/style.css", "js/app.js"] {
+            assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"fixture artifact");
+        }
+        let second_done = wait_terminal(&mut service, second_request).result.unwrap();
+        assert_eq!(second_done["status"], "done", "queued project auto-starts after the slot releases");
+        service.stop();
+    }
+
+    #[test]
+    fn two_projects_run_simultaneously_on_two_workers() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("fleet-ui");
+        let alpha = fleet_project(&state, "alpha", three_step_design());
+        let beta = fleet_project(&state, "beta", three_step_design());
+        let (mut service, factory) = fleet_service(root.path(), BTreeMap::new());
+        fleet_provision(&mut service, "192.0.2.10");
+        fleet_provision(&mut service, "192.0.2.20");
+        let alpha_request = fleet_submit(&mut service, &alpha);
+        let beta_request = fleet_submit(&mut service, &beta);
+        let alpha_receipt = wait_receipt(&mut service, alpha_request).result.unwrap();
+        let beta_receipt = wait_receipt(&mut service, beta_request).result.unwrap();
+        assert_eq!(alpha_receipt["status"], "dispatched");
+        assert_eq!(beta_receipt["status"], "dispatched");
+        assert_ne!(alpha_receipt["worker_id"], beta_receipt["worker_id"], "two free workers must take one project each");
+        let workers = [alpha_receipt["worker_id"].as_str().unwrap(), beta_receipt["worker_id"].as_str().unwrap()];
+        let alpha_done = wait_terminal(&mut service, alpha_request).result.unwrap();
+        let beta_done = wait_terminal(&mut service, beta_request).result.unwrap();
+        assert_eq!(alpha_done["status"], "done");
+        assert_eq!(beta_done["status"], "done");
+        assert_eq!(alpha_done["steps_completed"], 3);
+        assert_eq!(beta_done["steps_completed"], 3);
+        for worker in workers {
+            assert_eq!(factory.counter(worker).load(Ordering::SeqCst), 3, "every step of a project runs on its own pinned worker {worker}");
+        }
+        service.stop();
+    }
+
+    #[test]
+    fn full_fleet_queues_third_project_and_auto_starts_on_release() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("fleet-ui");
+        let one = fleet_project(&state, "one", "# Build a library");
+        let two = fleet_project(&state, "two", "# Build a library");
+        let three = fleet_project(&state, "three", "# Build a library");
+        let (mut service, _factory) = fleet_service(root.path(), BTreeMap::new());
+        fleet_provision(&mut service, "192.0.2.10");
+        fleet_provision(&mut service, "192.0.2.20");
+        let one_request = fleet_submit(&mut service, &one);
+        let two_request = fleet_submit(&mut service, &two);
+        let three_request = fleet_submit(&mut service, &three);
+        assert_eq!(wait_receipt(&mut service, one_request).result.unwrap()["status"], "dispatched");
+        assert_eq!(wait_receipt(&mut service, two_request).result.unwrap()["status"], "dispatched");
+        let third_receipt = wait_receipt(&mut service, three_request).result.unwrap();
+        assert_eq!(third_receipt["status"], "queued");
+        assert_eq!(third_receipt["project_id"], three.as_str());
+        let one_done = wait_terminal(&mut service, one_request).result.unwrap();
+        assert_eq!(one_done["status"], "done");
+        let three_done = wait_terminal(&mut service, three_request).result.unwrap();
+        assert_eq!(three_done["status"], "done", "the queued head project starts when any slot releases");
+        let two_done = wait_terminal(&mut service, two_request).result.unwrap();
+        assert_eq!(two_done["status"], "done");
+        service.stop();
+    }
+
+    #[test]
+    fn pin_survives_service_restart_and_refuses_missing_worker() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("fleet-ui");
+        // Block 1: worker-a (lexicographically first free worker) takes the
+        // occupier; its EOF exchange leaves the run unknown with the slot
+        // retained — the recoverable state a restart resumes from. Both
+        // machines stay registered for the restart.
+        let mut behaviors = BTreeMap::new();
+        behaviors.insert("worker-a".into(), Behavior::Eof);
+        let occupier = fleet_project(&state, "occupier", "# Build a library");
+        let pinned = fleet_project(&state, "pinned", three_step_design());
+        {
+            let (mut service, _factory) = fleet_service(root.path(), behaviors);
+            fleet_provision(&mut service, "192.0.2.10");
+            fleet_provision(&mut service, "192.0.2.20");
+            let request = fleet_submit(&mut service, &occupier);
+            let receipt = wait_receipt(&mut service, request).result.unwrap();
+            assert_eq!(receipt["status"], "dispatched");
+            assert_eq!(receipt["worker_id"], "worker-a");
+            service.stop();
+        }
+        // Block 2: restart. The stale run surfaces as unknown; abandoning it
+        // releases the slot. A recovered worker is config-only until
+        // re-provisioned (no preflight, no session credentials), so worker-a is
+        // re-prepared in place. The un-pinned project takes the free machine;
+        // the occupier rides its PERSISTED pin — its queued receipt names
+        // worker-a, proving the pin survived the restart and the project never
+        // re-routes to another machine.
+        {
+            let mut behaviors = BTreeMap::new();
+            behaviors.insert("worker-a".into(), Behavior::Eof);
+            let (mut service, _factory) = fleet_service(root.path(), behaviors);
+            let stale = wait_stale_unknown(&mut service);
+            abandon_run(&mut service, &stale);
+            fleet_provision(&mut service, "192.0.2.10");
+            let pinned_request = fleet_submit(&mut service, &pinned);
+            let pinned_receipt = wait_receipt(&mut service, pinned_request).result.unwrap();
+            assert_eq!(pinned_receipt["status"], "dispatched", "the un-pinned project takes the free machine");
+            assert_eq!(pinned_receipt["worker_id"], "worker-a");
+            let request = fleet_submit(&mut service, &occupier);
+            let receipt = wait_receipt(&mut service, request).result.unwrap();
+            assert_eq!(receipt["status"], "queued", "a pinned project waits for its own worker");
+            assert_eq!(receipt["worker_id"], "worker-a", "the queued receipt names the persisted pin, never another machine");
+            service.stop();
+        }
+        // Block 3: registry entry for the pinned worker removed. The project
+        // that carries the durable pin from its own dispatch must refuse by
+        // naming worker-a — never fall back to the still-registered worker-b
+        // with the generic no-worker message.
+        std::fs::remove_file(state.join("workers").join("worker-a.json")).unwrap();
+        {
+            let (mut service, _factory) = fleet_service(root.path(), BTreeMap::new());
+            let request = fleet_submit(&mut service, &pinned);
+            let error = wait_receipt(&mut service, request).result.unwrap_err();
+            assert!(error.message.contains("worker-a"), "a missing pinned worker must be named: {:?}", error.message);
+            assert!(!error.message.contains("先完成 Worker 自动准备"), "a missing pin is not a no-worker case: {:?}", error.message);
+            service.stop();
+        }
+    }
+
+    #[test]
+    fn worker_disconnect_marks_only_its_project_unknown() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("fleet-ui");
+        let mut behaviors = BTreeMap::new();
+        behaviors.insert("worker-a".into(), Behavior::Eof);
+        let broken = fleet_project(&state, "broken", three_step_design());
+        let healthy = fleet_project(&state, "healthy", three_step_design());
+        let (mut service, _factory) = fleet_service(root.path(), behaviors);
+        fleet_provision(&mut service, "192.0.2.10");
+        fleet_provision(&mut service, "192.0.2.20");
+        let broken_request = fleet_submit(&mut service, &broken);
+        let healthy_request = fleet_submit(&mut service, &healthy);
+        // Placement receipts precede the runs' outcomes: both projects are on
+        // machines immediately, before either exchange settles.
+        assert_eq!(wait_receipt(&mut service, broken_request).result.unwrap()["status"], "dispatched");
+        assert_eq!(wait_receipt(&mut service, healthy_request).result.unwrap()["status"], "dispatched");
+        let broken_done = wait_terminal(&mut service, broken_request).result.unwrap();
+        assert_eq!(broken_done["status"], "unknown", "EOF transport leaves the run unknown");
+        assert_eq!(broken_done["slot_reserved"], true);
+        let healthy_done = wait_terminal(&mut service, healthy_request).result.unwrap();
+        assert_eq!(healthy_done["status"], "done", "the other machine is unaffected");
+        assert_eq!(healthy_done["steps_completed"], 3);
+        service.stop();
+    }
+
+    #[test]
+    fn step_failure_auto_retries_on_pinned_worker_within_bounded_attempts() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("fleet-ui");
+        let mut behaviors = BTreeMap::new();
+        behaviors.insert("worker-a".into(), Behavior::FailOnce);
+        let id = fleet_project(&state, "retrying", three_step_design());
+        let (mut service, factory) = fleet_service(root.path(), behaviors);
+        fleet_provision(&mut service, "192.0.2.10");
+        let request = fleet_submit(&mut service, &id);
+        let receipt = wait_receipt(&mut service, request).result.unwrap();
+        assert_eq!(receipt["worker_id"], "worker-a");
+        let done = wait_terminal(&mut service, request).result.unwrap();
+        assert_eq!(done["status"], "done", "a proven retryable failure retries on the same pinned worker");
+        assert_eq!(done["steps_completed"], 3);
+        assert_eq!(factory.counter("worker-a").load(Ordering::SeqCst), 4, "one retry on step 1, then three clean steps");
+        service.stop();
+    }
+
+    #[test]
+    fn final_step_admission_auto_publishes_and_releases_slot_to_queue() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("fleet-ui");
+        let long = fleet_project(&state, "long", three_step_design());
+        let waiting = fleet_project(&state, "waiting", "# Build a library");
+        let (mut service, _factory) = fleet_service(root.path(), BTreeMap::new());
+        fleet_provision(&mut service, "192.0.2.10");
+        let long_request = fleet_submit(&mut service, &long);
+        let waiting_request = fleet_submit(&mut service, &waiting);
+        assert_eq!(wait_receipt(&mut service, long_request).result.unwrap()["status"], "dispatched");
+        assert_eq!(wait_receipt(&mut service, waiting_request).result.unwrap()["status"], "queued");
+        let long_done = wait_terminal(&mut service, long_request).result.unwrap();
+        assert_eq!(long_done["status"], "done");
+        let dir = PathBuf::from(long_done["artifact_dir"].as_str().unwrap());
+        for name in ["index.html", "css/style.css", "js/app.js"] {
+            assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"fixture artifact");
+        }
+        let waiting_done = wait_terminal(&mut service, waiting_request).result.unwrap();
+        assert_eq!(waiting_done["status"], "done", "final admission releases the slot to the queue");
+        service.stop();
+    }
+
+    #[test]
+    fn abandon_uses_pinned_worker_and_advances_queue() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("fleet-ui");
+        let mut behaviors = BTreeMap::new();
+        behaviors.insert("worker-a".into(), Behavior::Eof);
+        let stuck = fleet_project(&state, "stuck", three_step_design());
+        let waiting = fleet_project(&state, "waiting", "# Build a library");
+        let (mut service, factory) = fleet_service(root.path(), behaviors);
+        fleet_provision(&mut service, "192.0.2.10");
+        let stuck_request = fleet_submit(&mut service, &stuck);
+        let stuck_receipt = wait_receipt(&mut service, stuck_request).result.unwrap();
+        assert_eq!(stuck_receipt["worker_id"], "worker-a");
+        let stuck_done = wait_terminal(&mut service, stuck_request).result.unwrap();
+        assert_eq!(stuck_done["status"], "unknown");
+        let waiting_request = fleet_submit(&mut service, &waiting);
+        assert_eq!(wait_receipt(&mut service, waiting_request).result.unwrap()["status"], "queued");
+        let run_id = stuck_done["run_id"].as_str().unwrap().to_owned();
+        // Release the pinned worker's behavior before the abandon: the runner
+        // starts the queued project inside the abandon handling, before the
+        // abandon receipt is even delivered — its transports must already be
+        // set to complete.
+        factory.behaviors.lock().unwrap().insert("worker-a".into(), Behavior::Done);
+        abandon_run(&mut service, &run_id);
+        let waiting_done = wait_terminal(&mut service, waiting_request).result.unwrap();
+        assert_eq!(waiting_done["status"], "done", "abandon releases the pinned worker's slot to the queue");
+        service.stop();
+    }
+}

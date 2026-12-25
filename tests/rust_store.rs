@@ -22,3 +22,7 @@ fn unassigned_cancel_is_safe_and_retry_uses_a_new_attempt(){let(_tmp,mut s)=setu
 fn user_cancel_is_terminal_and_cannot_repeat(){let(_tmp,mut s)=setup();let r=s.dispatch(&owner(),"sum-native-v1",100).unwrap();let cancelled=s.user_cancel(&owner(),&r.id,"用户取消",110).unwrap();assert_eq!(cancelled.status,"cancelled");assert_eq!(cancelled.detail["cancel"]["reason"],"用户取消");assert!(s.user_cancel(&owner(),&r.id,"再次取消",120).is_err());}
 #[test]
 fn unknown_template_and_model_supplied_paths_are_refused(){let(_tmp,mut s)=setup();assert!(s.dispatch(&owner(),"arbitrary-shell",100).is_err());assert!(s.dispatch(&owner(),"../sum-native-v1",100).is_err());}
+#[test]
+fn used_slots_of_counts_unreleased_assignments_for_one_node(){let(_tmp,mut s)=setup();let r=s.dispatch(&owner(),"sum-native-v1",100).unwrap();assert_eq!(s.used_slots_of("B").unwrap(),0);s.assign_next(101).unwrap();assert_eq!(s.used_slots_of("B").unwrap(),1);assert_eq!(s.used_slots_of("missing").unwrap(),0);}
+#[test]
+fn mark_interrupted_unknown_flags_nonterminal_runs_and_keeps_slot(){let(_tmp,mut s)=setup();let r=s.dispatch(&owner(),"sum-native-v1",100).unwrap();s.assign_next(101).unwrap();let marked=s.mark_interrupted_unknown("service stopped").unwrap();assert_eq!(marked,1);let run=s.run(&r.id).unwrap();assert_eq!(run.status,"unknown");assert_eq!(run.detail["failure"],"service stopped");assert!(!s.assignment(&r.id,1).unwrap().unwrap().released,"interrupted run keeps its slot until abandoned");assert_eq!(s.mark_interrupted_unknown("again").unwrap(),0,"already-unknown runs are not re-marked");}

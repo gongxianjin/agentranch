@@ -20,13 +20,52 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering}}, time::{Duration, Instant}};
 
+// Draining the results channel is destructive, so replies are pooled on the
+// test thread: one request's wait must never swallow another request's receipt
+// (B5 placement receipts `dispatched`/`queued` precede the terminal result on
+// the same request id, and other requests' receipts interleave).
+thread_local! {
+    static RECEIPTS: std::cell::RefCell<Vec<agentranch::core::service::CommandResult>> = std::cell::RefCell::new(Vec::new());
+}
+fn pool_receipts(service: &mut ServiceHandle) {
+    RECEIPTS.with(|cell| cell.borrow_mut().extend(service.drain_results()));
+}
+fn take_receipt(request: u64, terminal_only: bool) -> Option<agentranch::core::service::CommandResult> {
+    RECEIPTS.with(|cell| {
+        let mut receipts = cell.borrow_mut();
+        let position = receipts.iter().position(|reply| reply.request_id == request && {
+            reply.result.as_ref().map_or(true, |value| {
+                !terminal_only || !matches!(value["status"].as_str().unwrap_or(""), "dispatched" | "queued")
+            })
+        })?;
+        Some(receipts.remove(position))
+    })
+}
+
+/// Terminal reply for the request: skips past the B5 placement receipts
+/// (`dispatched`/`queued`) until the terminal result or an immediate error.
 fn wait_for(service: &mut ServiceHandle, request: u64) -> agentranch::core::service::CommandResult {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        if let Some(result) = service.drain_results().into_iter().find(|item| item.request_id == request) {
+        pool_receipts(service);
+        if let Some(result) = take_receipt(request, true) {
             return result;
         }
         assert!(Instant::now() < deadline, "service request timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The placement receipt itself (`dispatched` or `queued`), before any terminal
+/// result — the B5 two-phase submission contract.
+fn wait_for_placement(service: &mut ServiceHandle, request: u64) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        pool_receipts(service);
+        if let Some(result) = take_receipt(request, false) {
+            return result.result.expect("placement receipt must succeed");
+        }
+        assert!(Instant::now() < deadline, "placement receipt timed out for request {request}");
         std::thread::sleep(Duration::from_millis(5));
     }
 }
@@ -2516,5 +2555,45 @@ fn abandoning_the_unknown_run_lets_the_worker_be_reprepared_in_the_same_session(
     assert_eq!(again["status"], "unknown", "control: the unchanged fixture still yields no terminal evidence");
     assert_ne!(again["run_id"], run_id, "the project must dispatch as a new run");
     assert_eq!(calls.load(Ordering::SeqCst), 2, "the project must reach transport again");
+    service.stop();
+}
+
+
+#[test]
+fn probe_resume_flow_dump() {
+    let root = std::path::PathBuf::from("C:/Temp/ar-probe-resume");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let mut projects = Projects::open(&root.join("ui")).unwrap();
+    let id = create_project(&mut projects);
+    import_and_confirm(&mut projects, &id,
+        "# Library\n\n| 文件 | 职责 |\n| --- | --- |\n| index.html | 页面 |\n| css/style.css | 样式 |\n| js/app.js | 逻辑 |\n");
+    drop(projects);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let factory = Arc::new(FixtureFactory { captured: Arc::new(Mutex::new(None)), calls: calls.clone(), outcome: FixtureOutcome::DisconnectSecond });
+    let submit = || UiCommand::ProjectWorkSubmit { project_id: id.clone() };
+    let mut service = direct_service(&root, factory.clone());
+    activate_direct(&mut service);
+    let request_id = service.try_submit(submit()).unwrap();
+    let interrupted = wait_for(&mut service, request_id).result.unwrap();
+    eprintln!("PROBE interrupted: {}", interrupted);
+    let run_id = interrupted["run_id"].as_str().unwrap().to_string();
+    service.stop();
+    drop(service);
+    let mut service = direct_service(&root, factory);
+    let prepare = service.try_submit(UiCommand::ProvisionWorker { request: request() }).unwrap();
+    let refused = wait_for(&mut service, prepare);
+    eprintln!("PROBE first provision: {:?}", refused.result.as_ref().map(|v| v.to_string()).map_err(|e| format!("{:?}", e)));
+    abandon_unknown_run(&mut service, &run_id);
+    let snapshot = service.snapshot();
+    eprintln!("PROBE runs: {:?}", snapshot.runs.iter().map(|v| (v.run.id.clone(), v.run.status.clone(), v.can_abandon)).collect::<Vec<_>>());
+    eprintln!("PROBE direct: {:?}", snapshot.projects.iter().map(|p| (p.id.clone(), p.direct.as_ref().map(|d| serde_json::to_string(&serde_json::json!({"active": d.active, "completed": d.completed.len(), "pending_save": d.pending_save.is_some(), "failed": d.failed.is_some(), "pinned": d.pinned_worker})).unwrap_or_default()))).collect::<Vec<_>>());
+    eprintln!("PROBE unfinished: {}", snapshot.unfinished);
+    let activate = service.try_submit(UiCommand::ProvisionWorker { request: request() }).unwrap();
+    let r = wait_for(&mut service, activate);
+    eprintln!("PROBE second provision: {:?}", r.result.as_ref().map(|v| v.to_string()).map_err(|e| format!("{:?}", e)));
+    if let Ok(log) = std::fs::read_to_string(root.join("ui").join("manager-diag.log")) {
+        for line in log.lines().filter(|l| l.contains("provision_refused") || l.contains("run_abandon") || l.contains("worker_outcome")) { eprintln!("DIAG {line}"); }
+    } else { eprintln!("DIAG: no manager-diag.log at {:?}", root.join("ui").join("manager-diag.log")); }
     service.stop();
 }

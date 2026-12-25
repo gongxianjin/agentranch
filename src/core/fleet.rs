@@ -119,11 +119,44 @@ impl FleetState {
         }
     }
 
-    /// 单一队列推进点：FIFO 取队首，绑定字典序最小的空闲机器，直至无空闲或队列空。
+    /// 重启恢复：把持久钉定（progress.pinned_worker）灌回内存并钉定入队——
+    /// 机器忙时该项目只等自己的机器（B5 红线：钉定项目不跳机）。
+    pub fn enqueue_pinned(&mut self, project_id: &str, worker_id: &str) {
+        self.pins.insert(project_id.to_owned(), worker_id.to_owned());
+        self.enqueue(project_id);
+    }
+
+    /// 重启恢复：持久钉定指向空闲机器时认领其名额，供服务层立即派发；
+    /// 名额与 place 的 Assigned 语义一致（钉定 + 占用）。
+    pub fn claim_pinned(&mut self, project_id: &str, worker_id: &str) {
+        self.pins.insert(project_id.to_owned(), worker_id.to_owned());
+        self.slots.insert(worker_id.to_owned(), 1);
+        self.queue.retain(|queued| queued != project_id);
+    }
+
+    /// 幂等入队（服务层对“已钉定但忙”的项目手动入队；place 的全满路径除外）。
+    pub fn enqueue(&mut self, project_id: &str) {
+        if !self.queue.iter().any(|queued| queued == project_id) {
+            self.queue.push(project_id.to_owned());
+        }
+    }
+
+    /// 单一队列推进点：FIFO 取队首，直至无空闲机器或队首无法启动。
+    /// 已钉定的队首只能在自己的机器上启动（B5 红线：钉定项目不跳机）；
+    /// 未钉定的队首绑定字典序最小的空闲机器并在启动时钉定。
     fn advance_queue(&mut self) -> Vec<Start> {
         let mut starts = Vec::new();
         while let Some(head) = self.queue.first().cloned() {
-            let Some(worker) = self.free_worker() else { break };
+            let worker = match self.pins.get(&head) {
+                Some(pinned) => {
+                    if self.used_of(pinned) > 0 {
+                        break;
+                    }
+                    Some(pinned.clone())
+                }
+                None => self.free_worker(),
+            };
+            let Some(worker) = worker else { break };
             self.queue.remove(0);
             self.pins.insert(head.clone(), worker.clone());
             self.slots.insert(worker.clone(), 1);
@@ -157,5 +190,56 @@ mod tests {
         assert_eq!(starts, vec![Start { project_id: "p3".into(), worker_id: "w9".into() }]);
         let starts = fleet.retire("p1"); // w1 释放
         assert_eq!(starts, vec![Start { project_id: "p4".into(), worker_id: "w1".into() }]);
+    }
+
+    #[test]
+    fn pinned_queued_project_starts_only_on_its_pin() {
+        let mut fleet = FleetState::new();
+        fleet.register("w1");
+        fleet.register("w2");
+        // p3 先钉定到 w1；名额释放但项目未退役 → 钉定保留、名额空闲。
+        assert_eq!(fleet.place("p3"), PlaceDecision::Assigned("w1".into()));
+        assert!(fleet.slot_released("w1").is_empty());
+        // p1/p2 再次占满两台机器。
+        assert_eq!(fleet.place("p1"), PlaceDecision::Assigned("w1".into()));
+        assert_eq!(fleet.place("p2"), PlaceDecision::Assigned("w2".into()));
+        // 已钉定但忙 → 入队等待自己的机器。
+        fleet.enqueue("p3");
+        // w2 空出：钉定在 w1 的 p3 不得跳机。
+        let starts = fleet.retire("p2");
+        assert!(starts.is_empty(), "pinned queue head must not jump to another worker");
+        // w1 空出：p3 在自己的钉定机器上启动。
+        let starts = fleet.retire("p1");
+        assert_eq!(starts, vec![Start { project_id: "p3".into(), worker_id: "w1".into() }]);
+    }
+
+    #[test]
+    fn enqueue_is_idempotent() {
+        let mut fleet = FleetState::new();
+        fleet.register("w1");
+        fleet.place("p1"); // w1 忙
+        fleet.enqueue("p2");
+        fleet.enqueue("p2");
+        let starts = fleet.retire("p1");
+        assert_eq!(starts.len(), 1, "duplicate enqueue must not double-start");
+        assert_eq!(starts[0].project_id, "p2");
+    }
+
+    #[test]
+    fn durable_pin_resumes_on_its_worker_or_queues_when_busy() {
+        let mut fleet = FleetState::new();
+        fleet.register("w1");
+        // 重启恢复路径：持久钉定指向忙机器 → 钉定入队等待自己的机器，绝不跳机。
+        fleet.place("p1"); // w1 忙
+        fleet.enqueue_pinned("p2", "w1");
+        let starts = fleet.retire("p1");
+        assert_eq!(starts, vec![Start { project_id: "p2".into(), worker_id: "w1".into() }]);
+        // 持久钉定指向空闲机器 → 认领名额供立即派发；此后 place 保持钉定语义。
+        fleet.retire("p2");
+        fleet.claim_pinned("p3", "w1");
+        assert_eq!(fleet.used_of("w1"), 1, "claim occupies the slot like place does");
+        assert_eq!(fleet.place("p3"), PlaceDecision::Pinned("w1".into()));
+        fleet.place("p4");
+        assert_eq!(fleet.place("p5"), PlaceDecision::Queued);
     }
 }

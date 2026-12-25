@@ -508,6 +508,11 @@ impl Workbench {
         let (live, results) = self.service.drain_updates();
         for event in live { self.projects.apply_live(event); }
         for result in results {
+            // B5 two-phase: `dispatched`/`queued` are placement acknowledgements,
+            // not task results. They must not close the pending wait, close the
+            // live stream, or enter the operation-receipt list; the completion
+            // receipt (same request id) does all three.
+            if matches!(&result.result, Ok(value) if value["status"]=="dispatched"||value["status"]=="queued") { continue; }
             self.projects.finish_live(result.request_id, &result.result);
             // An accepted abandon is the ledger's word that the slot is free. It
             // also reopens that project's session-local submit barrier, which

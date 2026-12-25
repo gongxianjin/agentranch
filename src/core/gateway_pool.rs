@@ -29,6 +29,7 @@ use crate::core::session_credentials::CredentialLease;
 use crate::core::ssh_manager::SshManager;
 use crate::core::store::Run;
 use anyhow::Result;
+use serde_json::json;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -43,6 +44,18 @@ pub enum GatewayCmd {
     Abandon { actor: Actor, run_id: String, reason: String, force: bool, query_message_id: Option<String>, now: u64 },
     UserCancel { actor: Actor, run_id: String, reason: String, now: u64 },
     Annotate { run_id: String, key: String, value: serde_json::Value },
+    /// Read-only run query (B5): a short new exchange with the worker
+    /// credential; never writes the run row or enqueues anything.
+    Query { run_id: String, lease: CredentialLease, now: u64 },
+    /// Query + adopt (B5): fetches the worker's own frames and replays them
+    /// through the live admission path. Never constructs a `start`.
+    Takeover { run_id: String, query_message_id: String, lease: CredentialLease, now: u64 },
+    /// Legacy sum-v1 dispatch (B5): the direct-SSH demo path, run on the
+    /// worker thread like every other exchange.
+    SumDispatch { lease: CredentialLease, now: u64 },
+    /// Startup reconciliation (B5): every non-terminal run left by a previous
+    /// service process becomes `unknown`, slot held, until abandoned/retried.
+    StartupReconcile { reason: String },
     Shutdown,
 }
 
@@ -55,8 +68,11 @@ pub enum GatewayCmd {
 /// row exists to reconcile.
 #[derive(Debug)]
 pub enum GatewayPayload {
-    ExecDone { run: Option<Run>, result: Result<(), String>, outputs: Vec<LiveOutput> },
+    ExecDone { run: Option<Run>, result: Result<(), String>, outputs: Vec<LiveOutput>, cancelled: bool },
     Failed { message: String },
+    /// A value reply for read-only/one-shot commands (Query, SumDispatch):
+    /// the exact JSON the service hands back as its command receipt.
+    Queried { report: serde_json::Value },
 }
 
 #[derive(Debug)]
@@ -74,14 +90,22 @@ impl GatewayHandle {
 pub struct GatewayPool {
     rx: Receiver<GatewayOutcome>,
     handles: Vec<GatewayHandle>,
-    threads: Vec<std::thread::JoinHandle<()>>,
+    threads: Vec<(String, std::thread::JoinHandle<()>)>,
     /// worker_id -> cancel flag of the dispatch currently in flight.
     cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
 }
 
 impl GatewayPool {
     pub fn new(rx: Receiver<GatewayOutcome>) -> Self {
-        Self { rx, handles: Vec::new(), threads: Vec::new(), cancels: Arc::new(Mutex::new(HashMap::new())) }
+        Self::with_cancels(rx, Arc::new(Mutex::new(HashMap::new())))
+    }
+
+    /// Pool whose cancel registry is shared with the service: cancel requests
+    /// arrive from other threads (GUI/API) that cannot reach the pool handle,
+    /// so both sides hold the same map (`request_cancel` semantics unchanged).
+    pub fn with_cancels(rx: Receiver<GatewayOutcome>,
+                        cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>) -> Self {
+        Self { rx, handles: Vec::new(), threads: Vec::new(), cancels }
     }
 
     /// Spawn the dedicated thread for one worker machine. The thread takes
@@ -98,7 +122,7 @@ impl GatewayPool {
             .expect("gateway worker thread spawn");
         let handle = GatewayHandle { worker_id: worker_id.to_owned(), cmd_tx };
         self.handles.push(handle.clone());
-        self.threads.push(thread);
+        self.threads.push((worker_id.to_owned(), thread));
         handle
     }
 
@@ -123,11 +147,23 @@ impl GatewayPool {
         }
     }
 
+    /// Remove one worker thread: queue `Shutdown`, then join it so the worker's
+    /// ServiceLock is released before any replacement manager is opened.
+    /// Returns whether a thread existed for this worker.
+    pub fn remove(&mut self, worker_id: &str) -> bool {
+        let Some(index) = self.threads.iter().position(|(id, _)| id == worker_id) else { return false };
+        let _ = self.handle(worker_id).map(|handle| handle.cmd_tx.send(GatewayCmd::Shutdown));
+        let (_, thread) = self.threads.remove(index);
+        let _ = thread.join();
+        self.handles.retain(|handle| handle.worker_id != worker_id);
+        true
+    }
+
     /// Stop every worker thread: queue `Shutdown`, then join so a later
     /// `handle.send` deterministically fails after this returns.
     pub fn shutdown(&mut self) {
         for handle in &self.handles { let _ = handle.cmd_tx.send(GatewayCmd::Shutdown); }
-        for thread in self.threads.drain(..) { let _ = thread.join(); }
+        for (_, thread) in self.threads.drain(..) { let _ = thread.join(); }
         self.handles.clear();
     }
 }
@@ -149,21 +185,56 @@ fn worker_loop(worker_id: String, cmd_rx: Receiver<GatewayCmd>, outcomes: Sender
             GatewayCmd::Abandon { run_id, reason, force, query_message_id, now, .. } => Some(GatewayOutcome {
                 worker_id: worker_id.clone(),
                 payload: match manager.abandon(&run_id, &reason, force, query_message_id.as_deref(), now) {
-                    Ok(run) => GatewayPayload::ExecDone { run: Some(run), result: Ok(()), outputs: Vec::new() },
-                    Err(error) => GatewayPayload::ExecDone { run: None, result: Err(format!("{error:#}")), outputs: Vec::new() },
+                    Ok(run) => GatewayPayload::ExecDone { run: Some(run), result: Ok(()), outputs: Vec::new(), cancelled: false },
+                    Err(error) => GatewayPayload::ExecDone { run: None, result: Err(format!("{error:#}")), outputs: Vec::new(), cancelled: false },
                 },
             }),
             GatewayCmd::UserCancel { run_id, reason, now, .. } => Some(GatewayOutcome {
                 worker_id: worker_id.clone(),
                 payload: match manager.user_cancel(&run_id, &reason, now) {
-                    Ok(run) => GatewayPayload::ExecDone { run: Some(run), result: Ok(()), outputs: Vec::new() },
-                    Err(error) => GatewayPayload::ExecDone { run: None, result: Err(format!("{error:#}")), outputs: Vec::new() },
+                    Ok(run) => GatewayPayload::ExecDone { run: Some(run), result: Ok(()), outputs: Vec::new(), cancelled: false },
+                    Err(error) => GatewayPayload::ExecDone { run: None, result: Err(format!("{error:#}")), outputs: Vec::new(), cancelled: false },
                 },
             }),
             GatewayCmd::Annotate { run_id, key, value } => {
                 let _ = manager.annotate_run(&run_id, &key, value);
                 None
             }
+            GatewayCmd::Query { run_id, lease, now } => Some(GatewayOutcome {
+                worker_id: worker_id.clone(),
+                payload: match factory.sum_transport(manager.config().clone(), lease, Arc::new(AtomicBool::new(false)))
+                    .and_then(|mut transport| manager.query_run_with_transport(&run_id, &mut transport, now)) {
+                    Ok(outcome) => GatewayPayload::Queried { report: json!({"run_id": run_id, "query": {
+                        "outcome": format!("{:?}", outcome.outcome), "session": outcome.session,
+                        "epoch": outcome.epoch, "artifact_sha256": outcome.artifact_sha256,
+                        "outbox": outcome.outbox, "truncated": outcome.truncated }}) },
+                    Err(error) => GatewayPayload::Failed { message: format!("{error:#}") },
+                },
+            }),
+            GatewayCmd::Takeover { run_id, query_message_id, lease, now } => Some(GatewayOutcome {
+                worker_id: worker_id.clone(),
+                payload: match factory.sum_transport(manager.config().clone(), lease, Arc::new(AtomicBool::new(false)))
+                    .and_then(|mut transport| manager.reattach_query_with_transport(&run_id, &query_message_id, &mut transport, now))
+                    .and_then(|query| manager.takeover(&run_id, &query, now)) {
+                    Ok(run) => GatewayPayload::ExecDone { run: Some(run), result: Ok(()), outputs: Vec::new(), cancelled: false },
+                    Err(error) => GatewayPayload::Failed { message: format!("{error:#}") },
+                },
+            }),
+            GatewayCmd::SumDispatch { lease, now } => Some(GatewayOutcome {
+                worker_id: worker_id.clone(),
+                payload: match factory.sum_transport(manager.config().clone(), lease, Arc::new(AtomicBool::new(false)))
+                    .and_then(|mut transport| manager.dispatch_with_transport(&Actor::Local("direct-ssh-manager".into()), &mut transport, now)) {
+                    Ok(result) => GatewayPayload::Queried { report: serde_json::to_value(result).unwrap_or_default() },
+                    Err(error) => GatewayPayload::Failed { message: format!("{error:#}") },
+                },
+            }),
+            GatewayCmd::StartupReconcile { reason } => Some(GatewayOutcome {
+                worker_id: worker_id.clone(),
+                payload: match manager.mark_interrupted(&reason) {
+                    Ok(_) => GatewayPayload::ExecDone { run: None, result: Ok(()), outputs: Vec::new(), cancelled: false },
+                    Err(error) => GatewayPayload::Failed { message: format!("{error:#}") },
+                },
+            }),
         };
         // Rule 6: the receiver is gone — stop instead of leaking the thread.
         if let Some(outcome) = outcome {
@@ -207,7 +278,7 @@ fn run_dispatch(worker_id: &str, manager: &mut SshManager, factory: &dyn Gateway
             None => manager.dispatch_project_stream(&actor, work, &mut transport, now, &mut emit),
         };
         match dispatched {
-            Ok(result) => break 'dispatch GatewayPayload::ExecDone { run: find_run(manager, &result.run_id), result: Ok(()), outputs },
+            Ok(result) => break 'dispatch GatewayPayload::ExecDone { run: find_run(manager, &result.run_id), result: Ok(()), outputs, cancelled: cancel.load(Ordering::Acquire) },
             Err(error) => {
                 // The run row may exist even when the exchange failed (it was
                 // queued before the transport ran); find it for reconciliation.
@@ -215,7 +286,7 @@ fn run_dispatch(worker_id: &str, manager: &mut SshManager, factory: &dyn Gateway
                     Some((run_id, _)) => find_run(manager, run_id),
                     None => manager.action_run(&work.action_id).ok().flatten(),
                 };
-                break 'dispatch GatewayPayload::ExecDone { run, result: Err(format!("{error:#}")), outputs }
+                break 'dispatch GatewayPayload::ExecDone { run, result: Err(format!("{error:#}")), outputs, cancelled: cancel.load(Ordering::Acquire) }
             }
         }
     };

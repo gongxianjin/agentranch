@@ -919,6 +919,28 @@ impl Store {
             save_run(&tx,&r)?;
         }tx.commit()?;Ok(count)
     }
+    /// Count this node's unreleased assignments (gateway ledger projection of
+    /// the fleet slot; same SQL as the local-pipeline `used_slots` at :860).
+    pub fn used_slots_of(&self,node:&str)->Result<u32>{
+        let count:i64=self.db.query_row("SELECT count(*) FROM assignments WHERE node=?1 AND released=0",[node],|row|row.get(0))?;
+        Ok(u32::try_from(count)?)
+    }
+    /// Startup reconciliation for the gateway ledger: every non-terminal run
+    /// left behind by a previous service process becomes `unknown` with its
+    /// slot held (`released=0` untouched), so the user must explicitly abandon
+    /// or retry it. Remote-session templates are driven by their own state
+    /// machine and are skipped, matching `expire` at :898.
+    pub fn mark_interrupted_unknown(&mut self,reason:&str)->Result<usize>{
+        let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ids:Vec<String>={let mut stmt=tx.prepare("SELECT id FROM runs WHERE status NOT IN ('done','failed','cancelled','abandoned','unknown')")?;stmt.query_map([],|r|r.get(0))?.collect::<std::result::Result<_,_>>()?};
+        let mut count=0;for id in ids {let mut r=read_run(&tx,&id)?;
+            if is_remote_template(&r.template){continue}
+            r.status="unknown".into();
+            r.detail["failure"]=json!(reason);
+            save_run(&tx,&r)?;
+            count+=1;
+        }tx.commit()?;Ok(count)
+    }
     pub fn dispatch(&mut self,actor:&Actor,template:&str,now:u64)->Result<Run>{
         let actor_id=match actor{Actor::Local(s)|Actor::AoSession(s)=>s};ensure!(crate::config::valid_id(actor_id),"invalid actor");
         ensure!(matches!(template,"sum-native-v1"|"control-native-v1"|"sum-v1"|"control-v1"),"unknown fixed template");

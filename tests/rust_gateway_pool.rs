@@ -132,7 +132,7 @@ fn wait_outcome(pool: &mut GatewayPool, timeout_ms: u64, context: &str) -> Gatew
 
 fn expect_exec_done(outcome: GatewayOutcome, context: &str) -> (Option<agentranch::core::store::Run>, Result<(), String>, Vec<LiveOutput>) {
     match outcome.payload {
-        GatewayPayload::ExecDone { run, result, outputs } => (run, result, outputs),
+        GatewayPayload::ExecDone { run, result, outputs, cancelled: _ } => (run, result, outputs),
         other => panic!("expected ExecDone {context}, got {other:?}"),
     }
 }
