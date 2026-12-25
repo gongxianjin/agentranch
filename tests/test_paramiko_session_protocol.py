@@ -179,6 +179,80 @@ class StdinRelayTests(unittest.TestCase):
         relay.join(2.0)
         self.assertFalse(relay.is_alive())
 
+    def test_wrap_mode_input_held_until_first_channel_output(self):
+        """Wrap-mode input typed during the startup window must be held.
+
+        The tmux wrap (`new-session -d ... ; attach`) leaves a sub-second
+        window where the channel's tty is a bare shell: keystrokes sent then
+        are echoed by the line discipline and then discarded when the attach
+        client takes over — real-worker evidence: the ledger recorded the
+        echoed bytes but the pane never saw them. The wrap-mode relay
+        therefore holds input until the channel's first output (the attach's
+        initial screen draw), then forwards; the bytes wait in the local
+        pipe and nothing is lost.
+        """
+        helper = load_helper()
+        raw = self.BlockingPipe()
+        channel = self.RecordingChannel()
+        gate = threading.Event()
+        relay = threading.Thread(
+            target=helper.relay_stdin_to_channel,
+            args=(io.BufferedReader(raw), channel),
+            kwargs={"gate": gate},
+            daemon=True,
+        )
+        relay.start()
+
+        # Input arrives before the remote side is ready (gate still closed).
+        raw.push(b"echo fast-MARK\n")
+        time.sleep(0.4)
+        self.assertEqual(
+            channel.sent, [],
+            "wrap-mode input must be held until the first channel output; "
+            f"forwarded too early: {channel.sent!r}",
+        )
+
+        # The attach's initial screen draw arrives: the gate opens and the
+        # held keystrokes must go out promptly.
+        gate.set()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not channel.sent:
+            time.sleep(0.02)
+        self.assertEqual(
+            channel.sent, [b"echo fast-MARK\n"],
+            f"held input must be forwarded once the gate opens; sent: {channel.sent!r}",
+        )
+
+        raw.close_writer()
+        relay.join(2.0)
+        self.assertFalse(relay.is_alive(), "relay must end at stdin EOF")
+        self.assertTrue(channel.shutdown, "stdin EOF must shutdown_write the channel")
+
+    def test_direct_mode_input_forwards_without_gate_or_output(self):
+        """attach/direct-exec mode has no pre-attach window: with no gate the
+        relay must forward immediately even though the channel has produced
+        no output — a quiet remote command must not deadlock input."""
+        helper = load_helper()
+        raw = self.BlockingPipe()
+        channel = self.RecordingChannel()
+        relay = threading.Thread(
+            target=helper.relay_stdin_to_channel,
+            args=(io.BufferedReader(raw), channel),
+            daemon=True,
+        )
+        relay.start()
+        raw.push(b"echo direct-quiet-MARK\n")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not channel.sent:
+            time.sleep(0.02)
+        self.assertEqual(
+            channel.sent, [b"echo direct-quiet-MARK\n"],
+            f"input must forward with no gate even without remote output; sent: {channel.sent!r}",
+        )
+        raw.close_writer()
+        relay.join(2.0)
+        self.assertFalse(relay.is_alive())
+
 
 class TmuxWrapTests(unittest.TestCase):
     def test_build_tmux_wrap_executes_original_once(self):

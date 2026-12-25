@@ -231,14 +231,24 @@ def _os_exit(code: int) -> None:
     os._exit(code)
 
 
-def relay_stdin_to_channel(stdin, channel) -> None:
+def relay_stdin_to_channel(stdin, channel, gate=None) -> None:
     """Forward local keystrokes to the remote PTY as they arrive.
 
     read1 is load-bearing: BufferedReader.read(n) blocks until n bytes or
     EOF, so interactive keystrokes (tens of bytes each) would sit in the
     buffer, unforwarded, until 4KiB accumulated — the session looks alive
     (output streams fine) but never hears input.
+
+    gate, when given (tmux-wrap mode), holds input until the channel's
+    first output — the attach client's initial screen draw. The wrap
+    command's pre-attach window would otherwise echo the keystrokes on a
+    bare tty and discard them once the attach client takes over: input
+    typed quickly after session start silently vanished (real-worker
+    evidence: the echoed bytes reached the output log but never the pane).
+    Bytes typed early stay in the local pipe and go out when the gate opens.
     """
+    if gate is not None:
+        gate.wait()
     while True:
         data = stdin.read1(4096)
         if not data:
@@ -253,13 +263,17 @@ def relay_stdin_to_channel(stdin, channel) -> None:
             return
 
 
-def _relay_pty(client, command: str, cols: int, rows: int, watch_session: str | None = None) -> None:
+def _relay_pty(client, command: str, cols: int, rows: int, watch_session: str | None = None,
+               hold_input_until_output: bool = False) -> None:
     if watch_session:
         _arm_pane_watcher(client, watch_session)
     channel = client.get_transport().open_session()
     channel.get_pty(term="xterm-256color", width=cols, height=rows)
     channel.exec_command(command)
     channel.set_combine_stderr(True)
+    # Wrap mode only: the pre-attach window swallows early keystrokes, so the
+    # input relay waits for the attach's first output before forwarding.
+    input_gate = threading.Event() if hold_input_until_output else None
 
     def pump_out() -> None:
         status = 0
@@ -269,6 +283,8 @@ def _relay_pty(client, command: str, cols: int, rows: int, watch_session: str | 
                     chunk = channel.recv(65536)
                     if not chunk:
                         break
+                    if input_gate is not None:
+                        input_gate.set()
                     sys.stdout.buffer.write(chunk)
                     sys.stdout.buffer.flush()
                     continue
@@ -277,6 +293,8 @@ def _relay_pty(client, command: str, cols: int, rows: int, watch_session: str | 
                         chunk = channel.recv(65536)
                         if not chunk:
                             break
+                        if input_gate is not None:
+                            input_gate.set()
                         sys.stdout.buffer.write(chunk)
                     sys.stdout.buffer.flush()
                     status = channel.recv_exit_status()
@@ -296,7 +314,7 @@ def _relay_pty(client, command: str, cols: int, rows: int, watch_session: str | 
     reader = threading.Thread(target=pump_out, daemon=True)
     reader.start()
     try:
-        relay_stdin_to_channel(sys.stdin.buffer, channel)
+        relay_stdin_to_channel(sys.stdin.buffer, channel, gate=input_gate)
     except Exception:
         pass
     # Channel closed while stdin still open: the reader thread owns exit.
@@ -374,7 +392,8 @@ def main() -> int:
 
         if _tmux_available(client):
             _write_hello(session_id, "tmux")
-            _relay_pty(client, build_tmux_wrap(session_id, command), cols, rows, session_id)
+            _relay_pty(client, build_tmux_wrap(session_id, command), cols, rows, session_id,
+                       hold_input_until_output=True)
         else:
             _write_hello(session_id, "none")
             _relay_pty(client, command, cols, rows)
