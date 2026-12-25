@@ -9,6 +9,7 @@ pub mod mcp;
 pub mod runtime;
 pub mod projects;
 pub mod direct_work;
+pub mod fleet;
 pub mod project_work;
 pub mod relay;
 pub mod relay_runtime;
