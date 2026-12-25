@@ -277,7 +277,7 @@ impl LiveMailbox {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)] pub struct OfferedDecision{pub id:String,pub kind:DecisionKind,pub label:String}
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)] pub struct ApprovalView{pub run_id:String,pub attempt:u32,pub session:String,pub request_id:String,pub generation:u64,pub scope_hash:String,pub expires_at:u64,pub offered:Vec<OfferedDecision>,pub summary:String,pub simulated:bool,pub can_decide:bool}
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)] pub struct GatewayView { pub worker_id:String,pub host:String,pub remote_verified:bool,pub preflight_passed:bool,pub credentials_available:bool,pub used_slots:u32,pub artifact_sha256:String }
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)] pub struct AppSnapshot{pub mode:Mode,pub role:String,pub readiness:Readiness,pub actor:Option<Actor>,pub observed_at:u64,pub running:bool,pub dependencies:Vec<DependencyView>,pub runs:Vec<RunView>,pub nodes:Vec<NodeView>,pub approvals:Vec<ApprovalView>,pub errors:Vec<ServiceError>,pub unfinished:usize,pub projects:Vec<ProjectSnapshot>,pub gateway:Option<GatewayView>,pub provision_ledger:Option<ProvisionLedger>,#[serde(default)] pub remote_sessions:Vec<super::remote_ledger::RemoteSessionView>}
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)] pub struct AppSnapshot{pub mode:Mode,pub role:String,pub readiness:Readiness,pub actor:Option<Actor>,pub observed_at:u64,pub running:bool,pub dependencies:Vec<DependencyView>,pub runs:Vec<RunView>,pub nodes:Vec<NodeView>,pub approvals:Vec<ApprovalView>,pub errors:Vec<ServiceError>,pub unfinished:usize,pub projects:Vec<ProjectSnapshot>,#[serde(default)] pub gateways:Vec<GatewayView>,pub gateway:Option<GatewayView>,pub provision_ledger:Option<ProvisionLedger>,#[serde(default)] pub remote_sessions:Vec<super::remote_ledger::RemoteSessionView>}
 /// Snapshot/SSE boundary. Skill instruction bodies are needed only to build
 /// the worker's signed frame, which the store reads directly; what leaves this
 /// process is the identity of each injected skill, never the private text of
@@ -405,7 +405,7 @@ fn error(code:&str,message:&str,next:&str)->ServiceError {ServiceError{code:code
 fn stopped()->ServiceError {error("stopped","后台服务已停止；此请求未执行","重新打开服务；关闭窗口不代表取消任务")}
 fn initial(mode:Mode)->AppSnapshot {
  let real=mode==Mode::Real;
- AppSnapshot{mode,role:"controller + local fixture runner".into(),readiness:if real{Readiness::NotReady}else{Readiness::NotStarted},actor:None,observed_at:clock(),running:true,dependencies:vec![DependencyView{id:if real{"real-ports"}else{"local-fixture"}.into(),state:if real{"not_ready"}else{"not_started"}.into(),detail:if real{"真实 AO/Reason/模型尚未接通；不自动回退本地"}else{"本地体验未启动；无真实 AO/Reason/模型"}.into(),source:"explicit configured mode; no external probe".into(),observed_at:0}],runs:vec![],nodes:vec![],approvals:vec![],errors:vec![],unfinished:0,projects:vec![],gateway:None,provision_ledger:None,remote_sessions:vec![]}
+ AppSnapshot{mode,role:"controller + local fixture runner".into(),readiness:if real{Readiness::NotReady}else{Readiness::NotStarted},actor:None,observed_at:clock(),running:true,dependencies:vec![DependencyView{id:if real{"real-ports"}else{"local-fixture"}.into(),state:if real{"not_ready"}else{"not_started"}.into(),detail:if real{"真实 AO/Reason/模型尚未接通；不自动回退本地"}else{"本地体验未启动；无真实 AO/Reason/模型"}.into(),source:"explicit configured mode; no external probe".into(),observed_at:0}],runs:vec![],nodes:vec![],approvals:vec![],errors:vec![],unfinished:0,projects:vec![],gateways:vec![],gateway:None,provision_ledger:None,remote_sessions:vec![]}
 }
 impl ServiceHandle {
  pub fn spawn(options:ServiceOptions,repaint:Arc<dyn Fn()+Send+Sync>)->Result<Self> { Self::spawn_with_provisioner(options,repaint,Box::new(super::provision::BundledProvisioner)) }
@@ -677,6 +677,40 @@ fn abandon_history(state:&Path,snapshot:&AppSnapshot,id:&str,reason:&str,force:b
  store.abandon_interrupted(&run,reason,force,message,now)
 }
 
+/// One prepared worker's live runtime: its manager plus this session's
+/// preflight verdict. Replaces the single-gateway slot; B5 routes pinned
+/// projects through these entries.
+struct WorkerGateway{manager:super::ssh_manager::SshManager,preflight_passed:bool}
+impl WorkerGateway {
+ /// Conservative busy test: a store read failure counts as busy so a broken
+ /// manager is never silently replaced while tasks may still hold slots.
+ fn busy(&self)->bool {
+  self.manager.used_slots().map_or(true,|used|used>0)
+   || self.manager.runs().map_or(true,|runs|runs.iter().any(|run|!super::store::is_terminal_status(&run.status)))
+ }
+}
+/// The worker whose store already holds this run id, across every prepared
+/// worker; first match wins (run ids are UUIDs, collisions are not a thing).
+fn manager_for_run<'a>(gateways:&'a mut std::collections::BTreeMap<String,WorkerGateway>,run_id:&str)->Result<(&'a str,&'a mut WorkerGateway)> {
+ gateways.iter_mut().find(|(_,entry)|entry.manager.run(run_id).is_ok())
+  .map(|(worker_id,entry)|(worker_id.as_str(),entry)).context("上次会话没有相符的任务")
+}
+/// Pick the worker a project submission routes to: the durable pin when one
+/// exists, otherwise the least-loaded preflight-passed worker (same rule the
+/// snapshot alias uses, so the UI shows the machine a submit will hit).
+fn route_worker<'a>(gateways:&'a mut std::collections::BTreeMap<String,WorkerGateway>,pinned:Option<&str>)->Result<(&'a str,&'a mut WorkerGateway)> {
+ if let Some(worker_id)=pinned {
+  // Return the map's own key so the result never keeps the caller's borrow
+  // of the pin source (e.g. a project progress) alive.
+  return gateways.iter_mut().find(|(key,_)|key.as_str()==worker_id)
+   .map(|(key,entry)|(key.as_str(),entry))
+   .with_context(||format!("钉定的 Worker {worker_id} 未在本会话准备；请重新准备该 Worker"));
+ }
+ gateways.iter_mut().filter(|(_,entry)|entry.preflight_passed)
+  .min_by_key(|(worker_id,entry)|(entry.manager.used_slots().unwrap_or(u32::MAX),worker_id.as_str()))
+  .map(|(worker_id,entry)|(worker_id.as_str(),entry))
+  .context("当前没有活动 Worker；先完成 Worker 自动准备")
+}
 fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx:SyncSender<CommandResult>,repaint:Arc<dyn Fn()+Send+Sync>,provisioner:Box<dyn super::provision::Provisioner>,clock:Arc<dyn Fn()->u64+Send+Sync>,factory:Arc<dyn GatewayTransportFactory>){
  if let Ok(cleanup)=shared.cleanup.0.lock(){
   if !cleanup.closing&&!shared.stop.load(Ordering::Acquire) {
@@ -694,7 +728,7 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
  };
  let mut recovery_blocked=recovery.is_some();
  if let Some(ledger_error) = recovery { push_error(&mut snapshot, error("ledger_recovery", &ledger_error.to_string(), "修复或移除无效的本地 provisioning 账本后重新认证；未恢复 Gateway")); }
- let mut runtime:Option<LocalRuntime>=None;let mut gateway:Option<super::ssh_manager::SshManager>=None;let mut preflight_passed=false;let mut projects:Option<super::projects::Projects>=None;let mut last=String::new();
+ let mut runtime:Option<LocalRuntime>=None;let mut gateways:std::collections::BTreeMap<String,WorkerGateway>=std::collections::BTreeMap::new();let mut projects:Option<super::projects::Projects>=None;let mut last=String::new();
  if options.state_dir.join("project-workflow/controller.sqlite").is_file(){match super::projects::Projects::open(&options.state_dir){Ok(p)=>{snapshot.projects=p.snapshots();snapshot.unfinished=p.unfinished();projects=Some(p)},Err(_)=>push_error(&mut snapshot,error("project_state_unavailable","已有项目账本读取失败；未创建新项目或覆盖旧状态","保留状态目录并检查访问权限及数据库版本"))}}
  if options.mode==Mode::Real && !recovery_blocked {
   if let Err(e)=restore_direct_history(&mut snapshot,projects.as_mut()) {
@@ -702,12 +736,28 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
    push_error(&mut snapshot,error("ledger_recovery",&format!("{e:#}"),"保留上一次运行账本，检查本机文件及是否已打开另一工作台；未恢复连接"));
   }
  }
+ // Startup recovery: every registered worker gets one open attempt; a broken
+ // one records a diagnostic and never blocks the others. Recovered workers
+ // carry preflight_passed=false (config-only until re-provisioned) and hold
+ // no session credentials.
+ if options.mode==Mode::Real && !recovery_blocked && options.state_dir.join("workers").is_dir() {
+  for registered in super::worker_registry::ids(&options.state_dir) {
+   let opened=(||->Result<super::ssh_manager::SshManager>{
+    let registration=super::worker_registry::load(&options.state_dir,&registered)?;
+    super::ssh_manager::SshManager::open(&registration.gateway_config_path)
+   })();
+   match opened {
+    Ok(manager)=>{let worker_id=manager.config().worker_id.clone();gateways.insert(worker_id,WorkerGateway{manager,preflight_passed:false});},
+    Err(e)=>push_error(&mut snapshot,error("worker_recovery",&format!("{registered}: {e:#}"),"该已注册 Worker 未恢复；重新准备它即可重建连接，不影响其他 Worker")),
+   }
+  }
+ }
  loop {
   if shared.stop.load(Ordering::Acquire){
    // Serialize closure with try_submit, so no accepted command can arrive after this drain.
    if let Ok(mut gate)=shared.gate.lock(){gate.closed=true;}
    for request in rx.try_iter(){let _=tx.try_send(CommandResult{request_id:request.id,result:Err(stopped())});}
-   if let Ok(mut credentials)=shared.credentials.lock(){credentials.clear();}drop(gateway.take());drop(runtime.take());snapshot.running=false;snapshot.readiness=Readiness::Stopped;
+   if let Ok(mut credentials)=shared.credentials.lock(){credentials.clear();}drop(gateways);drop(runtime.take());snapshot.running=false;snapshot.readiness=Readiness::Stopped;
    for r in &mut snapshot.runs {r.can_status=false;r.can_approvals=false;r.can_decide=false;r.can_report=false;r.can_retry=false;r.can_cancel=false;r.can_query=false;r.can_takeover=false;r.can_abandon=false;r.disabled_reason=Some("服务已停止；关闭不等于任务已取消".into());}
    for a in &mut snapshot.approvals{a.can_decide=false;}
    publish(&shared,&snapshot,&repaint,&mut last);repaint_safely(&repaint);return
@@ -722,29 +772,53 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
      // Provisioning is not dispatch. Reject replacement before any remote side effect.
      if options.mode!=Mode::Real {Err(error("blocked","Worker 自动准备只适用于真实模式；未启动 Helper","切换真实模式后重新提交六项输入"))}
      else {
-      let credentials_available=shared.credentials.lock().is_ok_and(|mut credentials|{credentials.clear_if_expired(clock()); credentials.is_available()});
-      let session_expired=gateway.is_some() && preflight_passed && !credentials_available;
       let project_idle=projects.as_ref().is_none_or(|p|p.unfinished()==0 && !p.snapshots().iter().any(|p|p.direct.as_ref().is_some_and(|d|d.active.is_some())));
-      let ledger_idle=project_idle && snapshot.runs.iter().all(|view|super::store::is_terminal_status(&view.run.status) && !view.can_abandon)
-       && gateway.as_ref().is_none_or(|m|matches!(m.used_slots(),Ok(0)));
-      if ledger_idle && preflight_passed && (session_expired || !snapshot.runs.is_empty()) {
-       drop(gateway.take());
-       if let Ok(mut credentials)=shared.credentials.lock(){credentials.clear();}
-       preflight_passed=false;
-       snapshot.gateway=None;
-       let _=append_diag(&options.state_dir,"gateway_replaced",&format!("session_expired={session_expired} ledger_idle={ledger_idle}"));
+      let known_worker=super::worker_registry::ids(&options.state_dir).into_iter().find(|registered|
+       super::worker_registry::load(&options.state_dir,registered).is_ok_and(|registration|registration.host==request.host));
+      let pinned_unfinished=known_worker.as_ref().is_some_and(|worker_id|
+       projects.as_ref().is_some_and(|p|p.snapshots().iter().any(|card|card.direct.as_ref().is_some_and(|d|d.pinned_worker.as_deref()==Some(worker_id.as_str())&&d.unfinished_submission()))));
+      let credentials_available_for=|worker_id:&str|shared.credentials.lock().is_ok_and(|mut credentials|{credentials.clear_if_expired(clock()); credentials.is_available_for(worker_id)});
+      // Per-worker replacement: an idle registered worker whose credentials
+      // expired or whose ledger already carries run history is re-prepared in
+      // place; a fresh, ready worker with no history stays protected (its
+      // credentials are still valid and it holds nothing to clean up).
+      let mut session_expired=false;
+      if let Some(worker_id)=known_worker.as_ref() {
+       let expired=!credentials_available_for(worker_id);
+       let busy=gateways.get(worker_id).is_some_and(|entry|entry.busy()) || pinned_unfinished;
+       let has_history=gateways.get(worker_id).is_some_and(|entry|entry.manager.runs().map(|runs|!runs.is_empty()).unwrap_or(false));
+       if project_idle && !busy && (expired || has_history) {
+        if let Ok(mut credentials)=shared.credentials.lock(){credentials.clear_worker(worker_id);}
+        if let Some(entry)=gateways.remove(worker_id){drop(entry.manager);}
+        snapshot.gateway=None;
+        let _=append_diag(&options.state_dir,"gateway_replaced",&format!("worker={worker_id} session_expired={expired} ledger_idle=true"));
+       }
+       session_expired=expired;
       }
-      if recovery_blocked {
-       Err(error("provision_error","上次 Worker 账本未能完整读取；未替换现有连接","保留原账本，检查本地文件和其他工作台后重新打开"))
-      } else if ledger_idle && gateway.is_some() {
-       Err(error("provision_error",if preflight_passed{"当前 Worker 已准备，可直接提交项目"}else{"已有显式 Worker 配置；未替换当前连接"},if preflight_passed{"在项目页继续，无需重复准备"}else{"请关闭显式配置会话，再使用自动准备"}))
-      } else if !ledger_idle {
+      let used_total=gateways.values().map(|entry|entry.manager.used_slots().unwrap_or(0)).sum::<u32>();
+      let busy_refusal=|snapshot:&AppSnapshot|->ServiceError {
        // A refused replacement is Manager-local and used to leave no trace, so
        // the log could not tell "refused, a slot is held" from "never asked".
        let held:Vec<String>=snapshot.runs.iter().filter(|view|!super::store::is_terminal_status(&view.run.status))
         .map(|view|format!("{}:{}",view.run.id.chars().take(8).collect::<String>(),view.run.status)).collect();
-       let _=append_diag(&options.state_dir,"provision_refused",&format!("unfinished={} used_slots={} held={} session_expired={session_expired} ledger_idle={ledger_idle}",snapshot.unfinished,snapshot.gateway.as_ref().map_or(0,|gateway|gateway.used_slots),held.join(",")));
-       Err(error("provision_error","当前 Worker 仍占用任务名额；未替换现有连接","先在项目页取消或放弃占用名额的任务，再重新准备 Worker；无需重启工作台"))
+       let ledger_idle=project_idle && snapshot.runs.iter().all(|view|super::store::is_terminal_status(&view.run.status) && !view.can_abandon) && used_total==0;
+       let _=append_diag(&options.state_dir,"provision_refused",&format!("unfinished={} used_slots={} held={} session_expired={session_expired} ledger_idle={ledger_idle}",snapshot.unfinished,used_total,held.join(",")));
+       error("provision_error","当前 Worker 仍占用任务名额；未替换现有连接","先在项目页取消或放弃占用名额的任务，再重新准备 Worker；无需重启工作台")
+      };
+      if recovery_blocked {
+       Err(error("provision_error","上次 Worker 账本未能完整读取；未替换现有连接","保留原账本，检查本地文件和其他工作台后重新打开"))
+      } else if known_worker.is_none() && super::worker_registry::count(&options.state_dir)>=super::worker_registry::MAX_WORKERS {
+       Err(error("provision_error",&format!("机群最多准备 {} 台 Worker；已达上限，未开始准备新机",super::worker_registry::MAX_WORKERS),"在已有 Worker 上完成或释放项目，或清理不再使用的状态目录注册后再准备新机"))
+      } else if let Some(worker_id)=known_worker.as_ref().filter(|id|gateways.contains_key(*id)) {
+       if !project_idle || gateways.get(worker_id).is_some_and(|entry|entry.busy()) || pinned_unfinished {
+        Err(busy_refusal(&snapshot))
+       } else if gateways.get(worker_id).is_some_and(|entry|entry.preflight_passed) {
+        Err(error("provision_error","当前 Worker 已准备，可直接提交项目","在项目页继续，无需重复准备"))
+       } else {
+        Err(error("provision_error","已有显式 Worker 配置；未替换当前连接","请关闭显式配置会话，再使用自动准备"))
+       }
+      } else if !project_idle {
+       Err(busy_refusal(&snapshot))
       }
       else if validate_provision_input(request).is_err(){
        if options.state_dir.is_dir() { let _ = ProvisionLedger::write_new(&options.state_dir, ProvisionLedgerFacts::failure("input_invalid", clock(), clock(), None)); }
@@ -761,36 +835,57 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
         match provisioner.provision_with_context(request, &context) {
         Ok(result) if result.metadata["status"]=="PASS_WORKER_PROVISION"=>{
          let activated=(||->Result<Value>{
-          let install_root=provisioner.prerequisites_root().map_err(|_|anyhow::anyhow!("installed prerequisites unavailable"))?;
-          let path=super::provision_activation::validate_generated(&result,request,&context,&install_root)?;
-          let manager=super::ssh_manager::SshManager::open(&path)?;
-          let mut projected=snapshot.clone();project_gateway(&manager,&mut projected,true,true)?;
-          let config=manager.config();
-          let mut facts=ProvisionLedgerFacts::preflight_with_attempt(path.parent().context("gateway output parent missing")?.to_path_buf(),path.clone(),config.worker_id.clone(),config.host.clone(),config.artifact_sha256.clone(),config.artifact_bytes,clock(),Some(context.attempt_id().to_owned()));
-          if let Some(progress)=super::provision::read_progress(context.output_dir()) {
-           facts.remote_root=progress.remote_root.clone();
-           if facts.remote_root.is_some(){facts.remote_side_effects=Some("present".into());}
-           facts.progress=Some(ProgressFact{
-            stage:progress.stage,file:progress.file,bytes:progress.bytes,total:progress.total,
-            elapsed_ms:progress.elapsed_ms,remote_root:progress.remote_root,
-           });
+          let mut activated_worker:Option<String>=None;
+          let outcome=(||->Result<Value>{
+           let install_root=provisioner.prerequisites_root().map_err(|_|anyhow::anyhow!("installed prerequisites unavailable"))?;
+           let path=super::provision_activation::validate_generated(&result,request,&context,&install_root)?;
+           let manager=super::ssh_manager::SshManager::open(&path)?;
+           let config=manager.config().clone();
+           activated_worker=Some(config.worker_id.clone());
+           let mut facts=ProvisionLedgerFacts::preflight_with_attempt(path.parent().context("gateway output parent missing")?.to_path_buf(),path.clone(),config.worker_id.clone(),config.host.clone(),config.artifact_sha256.clone(),config.artifact_bytes,clock(),Some(context.attempt_id().to_owned()));
+           if let Some(progress)=super::provision::read_progress(context.output_dir()) {
+            facts.remote_root=progress.remote_root.clone();
+            if facts.remote_root.is_some(){facts.remote_side_effects=Some("present".into());}
+            facts.progress=Some(ProgressFact{
+             stage:progress.stage,file:progress.file,bytes:progress.bytes,total:progress.total,
+             elapsed_ms:progress.elapsed_ms,remote_root:progress.remote_root,
+            });
+           }
+           facts.files=Some(provisioning_file_facts(context.output_dir(),&config));
+           (shared.before_publication)();
+           let publication=PublicationGuard::try_new(&shared)?;
+           ProvisionLedger::write_new(&options.state_dir,facts).map_err(|error|anyhow::anyhow!("ledger write failed: {error}"))?;
+           let ledger=ProvisionLedger::load(&options.state_dir).map_err(|error|anyhow::anyhow!("ledger reload failed: {error}"))?;
+           super::worker_registry::register(&options.state_dir,&config.worker_id,&super::worker_registry::WorkerRegistration{gateway_config_path:path.clone(),artifact_sha256:config.artifact_sha256.clone(),host:config.host.clone(),registered_at:clock()})
+            .map_err(|error|anyhow::anyhow!("worker registry write failed: {error}"))?;
+           append_diag(&options.state_dir,"gateway_configured",&format!("worker={} artifact={} source=provision",config.worker_id,&config.artifact_sha256[..8]))
+            .map_err(|error| anyhow::anyhow!("activation diagnostic write failed: {error}"))?;
+           let key=result.take_private_key();
+           {
+            // Scope the guard: project_gateways' availability probe locks the
+            // same mutex again; a held guard here would deadlock the worker.
+            let mut credentials=shared.credentials.lock().map_err(|_|anyhow::anyhow!("session credentials unavailable"))?;
+            credentials.clear_worker(&config.worker_id);
+            credentials.set_worker_key_for_at(&config.worker_id,key,clock());
+            credentials.set_model_token_for_at(&config.worker_id,&request.model_token,clock());
+           }
+           gateways.insert(config.worker_id.clone(),WorkerGateway{manager,preflight_passed:true});
+           let available=|worker_id:&str|shared.credentials.lock().map(|credentials|credentials.is_available_for(worker_id)).unwrap_or(false);
+           let mut projected=snapshot.clone();project_gateways(&gateways,&mut projected,&available)?;
+           let receipt=json!({"state":"worker_preflight","remote_verified":false,"preflight":true,
+            "worker_id":config.worker_id,"gateway_path":path});
+           snapshot=projected.clone();snapshot.provision_ledger=ledger;
+           publish_snapshot(&shared,&projected);drop(publication);Ok(receipt)
+          })();
+          if outcome.is_err() {
+           // A failed activation must never leave a half-activated worker in
+           // the pool or its credentials in the session map.
+           if let Some(worker_id)=activated_worker {
+            gateways.remove(&worker_id);
+            if let Ok(mut credentials)=shared.credentials.lock(){credentials.clear_worker(&worker_id);}
+           }
           }
-          facts.files=Some(provisioning_file_facts(context.output_dir(),config));
-          (shared.before_publication)();
-          let publication=PublicationGuard::try_new(&shared)?;
-          ProvisionLedger::write_new(&options.state_dir,facts).map_err(|error|anyhow::anyhow!("ledger write failed: {error}"))?;
-          let ledger=ProvisionLedger::load(&options.state_dir).map_err(|error|anyhow::anyhow!("ledger reload failed: {error}"))?;
-          append_diag(&options.state_dir,"gateway_configured",&format!("worker={} artifact={} source=provision",config.worker_id,&config.artifact_sha256[..8]))
-           .map_err(|error| anyhow::anyhow!("activation diagnostic write failed: {error}"))?;
-          let key=result.take_private_key();
-          let mut credentials=shared.credentials.lock().map_err(|_|anyhow::anyhow!("session credentials unavailable"))?;
-          credentials.clear();
-          credentials.set_worker_key_at(key,clock());
-          credentials.set_model_token_at(&request.model_token,clock());
-          let receipt=json!({"state":"worker_preflight","remote_verified":false,"preflight":true,
-           "worker_id":config.worker_id,"gateway_path":path});
-          preflight_passed=true;gateway=Some(manager);snapshot=projected.clone();snapshot.provision_ledger=ledger;
-          publish_snapshot(&shared,&projected);drop(publication);Ok(receipt)
+          outcome
          })();
          match activated {
           Ok(receipt) => Ok(receipt),
@@ -906,9 +1001,11 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
     }else if matches!(&request.command,UiCommand::GatewayConfigure{..}|UiCommand::GatewayDispatch{..}|UiCommand::GatewayDispatchProject{..}|UiCommand::RunQuery{..}|UiCommand::RunTakeover{..}) {
      if let Ok(mut credentials)=shared.credentials.lock(){credentials.clear_if_expired(clock());}
      let takeover=matches!(request.command,UiCommand::RunTakeover{..});
-     let configured=gateway_command(&mut options,&shared,&mut gateway,&mut snapshot,request.command,&*factory).and_then(|mut value|{
-      if takeover && let (Some(p),Some(m))=(projects.as_mut(),gateway.as_mut()) {
-       let run=m.run(value["id"].as_str().context("missing recovered run")?)?;
+     let configured=gateway_command(&mut options,&shared,&mut gateways,&mut snapshot,request.command,&*factory).and_then(|mut value|{
+      if takeover && let Some(p)=projects.as_mut() {
+       let run_id=value["id"].as_str().context("missing recovered run")?.to_owned();
+       let m=&mut manager_for_run(&mut gateways,&run_id)?.1.manager;
+       let run=m.run(&run_id)?;
        reconcile_direct(p,&run,!m.slot_held(&run)?)?;
        if run.status=="done" && let Some(id)=run.detail["project_work"]["project_id"].as_str()
         && let Some(mut progress)=p.snapshots().into_iter().find(|p|p.id==id).and_then(|p|p.direct)
@@ -923,7 +1020,8 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
      // is delivered: the UI polls the snapshot right after draining the
      // result, and the loop-tail projection can lag by up to one iteration.
      if configured.is_ok()&&is_configure {
-      if let Some(manager)=gateway.as_ref(){if let Err(e)=project_gateway(manager,&mut snapshot,preflight_passed,shared.credentials.lock().map(|credentials| credentials.is_available()).unwrap_or(false)){push_error(&mut snapshot,error("gateway_snapshot_failed",&e.to_string(),"保留账本并检查实际执行证据"));}}
+      let available=|worker_id:&str|shared.credentials.lock().map(|credentials|credentials.is_available_for(worker_id)).unwrap_or(false);
+      if let Err(e)=project_gateways(&gateways,&mut snapshot,&available){push_error(&mut snapshot,error("gateway_snapshot_failed",&e.to_string(),"保留账本并检查实际执行证据"));}
      }
      configured.map_err(|e|error("ssh_gateway_rejected",&format!("{e:#}"),"核对显式Worker配置及保留名额；UNKNOWN不自动重跑，配置成功不表示远端验证"))
     }else if matches!(&request.command,UiCommand::RunAbandon{..}) {
@@ -931,8 +1029,8 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
      // without exit proof, keep every piece of evidence. No transport.
      let action=(||->Result<Value>{
       let UiCommand::RunAbandon{run_id,reason,force,query_message_id}=request.command else {unreachable!()};
-      let run=if let Some(manager)=gateway.as_mut(){
-       manager.abandon(&run_id,&reason,force,query_message_id.as_deref(),clock())?
+      let run=if let Ok((_,entry))=manager_for_run(&mut gateways,&run_id){
+       entry.manager.abandon(&run_id,&reason,force,query_message_id.as_deref(),clock())?
       }else{
        let run=abandon_history(&options.state_dir,&snapshot,&run_id,&reason,force,query_message_id.as_deref(),clock())?;
        if let Some(view)=snapshot.runs.iter_mut().find(|view|view.run.id==run.id){view.run=redacted_run(run.clone());view.can_abandon=false;}
@@ -951,7 +1049,7 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
       let (project_id,retry)=match request.command {
        UiCommand::ProjectWorkSubmit{project_id}=>(project_id,None),
        UiCommand::Retry{run_id,attempt}=>{
-        let run=gateway.as_ref().context("重新准备 Worker 后在原项目继续开发")?.run(&run_id)?;
+        let run=manager_for_run(&mut gateways,&run_id).map_err(|_|anyhow::anyhow!("重新准备 Worker 后在原项目继续开发"))?.1.manager.run(&run_id)?;
         let id=run.detail["project_work"]["project_id"].as_str().context("not a direct project")?.to_owned();
         (id,Some((run_id,attempt)))
        },_=>unreachable!()
@@ -969,7 +1067,7 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
        if let Ok(mut live)=shared.live.lock(){live.push(LiveOutputEvent{request_id:request.id,project_id:project_id.clone(),output,received_at:std::time::Instant::now(),received_bytes:0,truncated:false});}
        repaint_safely(&repaint);
       };
-      let result=submit_confirmed_project_work(&mut options,&shared,&mut gateway,&mut snapshot,&mut preflight_passed,projects,&project_id,request.id,&*factory,&mut emit,&*clock,retry);
+      let result=submit_confirmed_project_work(&mut options,&shared,&mut gateways,&mut snapshot,projects,&project_id,request.id,&*factory,&mut emit,&*clock,retry);
       match &result {
        Ok(value) if value["status"]=="failed"=>emit(super::live_output::LiveOutput::Error(format!("已确认本步失败，名额已释放；可重试本步。{}",value["reason"].as_str().unwrap_or_default()))),
        Ok(value) if value["status"]=="unknown"=>emit(super::live_output::LiveOutput::Error("任务尚无可准入的终态；保留已有输出，不会自动重跑。".into())),
@@ -995,7 +1093,8 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
         && (!super::store::is_terminal_status(&view.run.status)||view.can_abandon))
         .map(|view|(view.run.id.clone(),view.can_abandon,super::store::is_terminal_status(&view.run.status))).collect();
        for (run_id,can_abandon,terminal) in unresolved {
-        let paused=if let Some(manager)=gateway.as_mut(){
+        let paused=if let Ok((_,entry))=manager_for_run(&mut gateways,&run_id){
+         let manager=&mut entry.manager;
          if terminal { manager.abandon(&run_id,"删除项目前暂停任务",false,None,now) }
          else { manager.user_cancel(&run_id,"删除项目前暂停任务",now) }
         }else if can_abandon {
@@ -1048,9 +1147,9 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
     // deliberately stale published snapshot (rust_projects negative control).
     if project_receipt {
         if let Some(p)=projects.as_ref(){snapshot.projects=p.snapshots();}
-        if let Some(m)=gateway.as_ref(){
-            let available=shared.credentials.lock().is_ok_and(|c|c.is_available());
-            if let Err(e)=project_gateway(m,&mut snapshot,preflight_passed,available){push_error(&mut snapshot,error("gateway_snapshot_failed",&e.to_string(),"请核对本地账本"));}
+        if !gateways.is_empty(){
+            let available=|worker_id:&str|shared.credentials.lock().map(|c|c.is_available_for(worker_id)).unwrap_or(false);
+            if let Err(e)=project_gateways(&gateways,&mut snapshot,&available){push_error(&mut snapshot,error("gateway_snapshot_failed",&e.to_string(),"请核对本地账本"));}
         }
         publish(&shared,&snapshot,&repaint,&mut last);
     } else if is_configure && result.is_ok() {
@@ -1084,8 +1183,9 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
    }
    snapshot.projects=p.snapshots();if snapshot.readiness!=Readiness::Ready{for project in &mut snapshot.projects{let blocker="真实节点未通过当前签名 readiness probe/ready；配置有效不等于可派工";if !project.blockers.iter().any(|existing|existing==blocker){project.blockers.push(blocker.into());}project.can_split=false;project.can_start=false;project.can_test=false;project.can_repair=false;}}snapshot.unfinished=runtime.as_ref().map_or_else(||snapshot.runs.iter().filter(|r|r.can_abandon).count(),|_|snapshot.unfinished)+p.unfinished();
   }
-  if let Some(manager)=gateway.as_ref() {
-   if let Err(e)=project_gateway(manager,&mut snapshot,preflight_passed,shared.credentials.lock().map(|credentials| credentials.is_available()).unwrap_or(false)) {push_error(&mut snapshot,error("gateway_snapshot_failed",&e.to_string(),"保留账本并检查实际执行证据"));}
+  if !gateways.is_empty() {
+   let available=|worker_id:&str|shared.credentials.lock().map(|credentials|credentials.is_available_for(worker_id)).unwrap_or(false);
+   if let Err(e)=project_gateways(&gateways,&mut snapshot,&available) {push_error(&mut snapshot,error("gateway_snapshot_failed",&e.to_string(),"保留账本并检查实际执行证据"));}
   }
   // Remote sessions live in the GUI process; their ledger rows live in the
   // unified store. Reconcile both directions every tick: admit/stream/mirror
@@ -1246,27 +1346,31 @@ fn skill_command(state:&Path,projects:&mut Option<super::projects::Projects>,com
  }
 }
 
-fn gateway_command(options:&mut ServiceOptions,shared:&Shared,gateway:&mut Option<super::ssh_manager::SshManager>,snapshot:&mut AppSnapshot,command:UiCommand,factory:&dyn GatewayTransportFactory)->Result<Value> {
+fn gateway_command(options:&mut ServiceOptions,shared:&Shared,gateways:&mut std::collections::BTreeMap<String,WorkerGateway>,snapshot:&mut AppSnapshot,command:UiCommand,factory:&dyn GatewayTransportFactory)->Result<Value> {
  ensure!(options.mode==Mode::Real,"direct SSH requires explicit real mode");
  match command {
   UiCommand::GatewayConfigure{config_path}=>{
    ensure!(!snapshot.runs.iter().any(|v|v.can_abandon),"上次会话仍有占位任务");
-   ensure!(gateway.is_none(),"gateway already configured; restart before changing pinned configuration");
+   ensure!(gateways.is_empty(),"gateway already configured; restart before changing pinned configuration");
    let manager=super::ssh_manager::SshManager::open(&config_path)?;
+   let config=manager.config().clone();
+   let worker_id=config.worker_id.clone();
    (shared.before_publication)();
    let publication=PublicationGuard::try_new(shared)?;
+   gateways.insert(worker_id.clone(),WorkerGateway{manager,preflight_passed:false});
+   let available=|worker_id:&str|shared.credentials.lock().map(|credentials|credentials.is_available_for(worker_id)).unwrap_or(false);
    let mut projected=snapshot.clone();
-   project_gateway(&manager,&mut projected,false,shared.credentials.lock().map(|credentials| credentials.is_available()).unwrap_or(false))?;
-   let result=json!({"worker_id":manager.config().worker_id,"remote_verified":false,"state":"config_only"});
-   let _=append_diag(&options.state_dir,"gateway_configured",&format!("worker={} artifact={}",manager.config().worker_id,&manager.config().artifact_sha256[..8]));
-   *gateway=Some(manager);*snapshot=projected.clone();publish_snapshot(shared,&projected);drop(publication);Ok(result)
+   project_gateways(gateways,&mut projected,&available)?;
+   let result=json!({"worker_id":worker_id,"remote_verified":false,"state":"config_only"});
+   let _=append_diag(&options.state_dir,"gateway_configured",&format!("worker={} artifact={}",worker_id,&config.artifact_sha256[..8]));
+   *snapshot=projected.clone();publish_snapshot(shared,&projected);drop(publication);Ok(result)
   }
   UiCommand::GatewayDispatch{worker_id}=>{
-   let manager=gateway.as_mut().context("explicit SSH worker configuration required")?;
-   ensure!(manager.config().worker_id==worker_id,"selected worker differs from pinned config");
+   let entry=gateways.get_mut(&worker_id).context("explicit SSH worker configuration required")?;
+   let manager=&mut entry.manager;
    (shared.before_work_registration)();
    let _in_flight=InFlightGuard::try_new(shared)?;
-   let lease=shared.credentials.lock().map_err(|_|anyhow::anyhow!("session credentials unavailable"))?.take_for_dispatch().context("gateway credential unavailable; launch with --gateway-key-stdin")?;
+   let lease=shared.credentials.lock().map_err(|_|anyhow::anyhow!("session credentials unavailable"))?.take_for_dispatch_for(&worker_id).context("gateway credential unavailable; launch with --gateway-key-stdin")?;
    let mut transport=factory.sum_transport(manager.config().clone(),lease,shared.stop.clone())?;
    let result=manager.dispatch_with_transport(&Actor::Local("direct-ssh-manager".into()),&mut transport,clock())?;
    let _=append_diag(&options.state_dir,"dispatch_result",&format!("run_id={} status={}",result.run_id,result.status));
@@ -1275,8 +1379,9 @@ fn gateway_command(options:&mut ServiceOptions,shared:&Shared,gateway:&mut Optio
   UiCommand::RunQuery{run_id}=>{
    // Read-only: never writes the run or enqueues anything. Uses the same worker
    // credential the dispatch used; a query is a short new exchange.
-   let manager=gateway.as_mut().context("explicit SSH worker configuration required")?;
-   let lease=shared.credentials.lock().map_err(|_|anyhow::anyhow!("session credentials unavailable"))?.take_for_dispatch().context("gateway credential unavailable; launch with --gateway-key-stdin")?;
+   let (worker_id,entry)=manager_for_run(gateways,&run_id).map_err(|_|anyhow::anyhow!("explicit SSH worker configuration required"))?;
+   let manager=&mut entry.manager;
+   let lease=shared.credentials.lock().map_err(|_|anyhow::anyhow!("session credentials unavailable"))?.take_for_dispatch_for(worker_id).context("gateway credential unavailable; launch with --gateway-key-stdin")?;
    let mut transport=factory.sum_transport(manager.config().clone(),lease,shared.stop.clone())?;
    let outcome=manager.query_run_with_transport(&run_id,&mut transport,clock())?;
    let _=append_diag(&options.state_dir,"run_query",&format!("run_id={} outcome={:?}",run_id,outcome.outcome));
@@ -1289,8 +1394,9 @@ fn gateway_command(options:&mut ServiceOptions,shared:&Shared,gateway:&mut Optio
    // still its own words -- fetch those frames and replay them through the same
    // admission the live path uses. A running state is adopted with a bounded
    // lease. Never constructs a `start`.
-   let manager=gateway.as_mut().context("explicit SSH worker configuration required")?;
-   let lease=shared.credentials.lock().map_err(|_|anyhow::anyhow!("session credentials unavailable"))?.take_for_dispatch().context("gateway credential unavailable; launch with --gateway-key-stdin")?;
+   let (worker_id,entry)=manager_for_run(gateways,&run_id).map_err(|_|anyhow::anyhow!("explicit SSH worker configuration required"))?;
+   let manager=&mut entry.manager;
+   let lease=shared.credentials.lock().map_err(|_|anyhow::anyhow!("session credentials unavailable"))?.take_for_dispatch_for(worker_id).context("gateway credential unavailable; launch with --gateway-key-stdin")?;
    let mut transport=factory.sum_transport(manager.config().clone(),lease,shared.stop.clone())?;
    let query=manager.reattach_query_with_transport(&run_id,&query_message_id,&mut transport,clock())?;
    let run=manager.takeover(&run_id,&query,clock())?;
@@ -1299,8 +1405,8 @@ fn gateway_command(options:&mut ServiceOptions,shared:&Shared,gateway:&mut Optio
   }
   UiCommand::RunAbandon{..}=>anyhow::bail!("run_abandon is not a gateway transport command"),
   UiCommand::GatewayDispatchProject{worker_id,doc_path}=>{
-   let manager=gateway.as_mut().context("explicit SSH worker configuration required")?;
-   ensure!(manager.config().worker_id==worker_id,"selected worker differs from pinned config");
+   let entry=gateways.get_mut(&worker_id).context("explicit SSH worker configuration required")?;
+   let manager=&mut entry.manager;
    // Read the confirmed design document from an explicit operator path only.
    let raw=std::fs::read(&doc_path).with_context(||format!("文档读取失败: {}",doc_path.display()))?;
    ensure!(!raw.is_empty(),"文档为空；project-work 派工需要已确认的设计文档");
@@ -1308,7 +1414,7 @@ fn gateway_command(options:&mut ServiceOptions,shared:&Shared,gateway:&mut Optio
    let text=String::from_utf8(raw).context("文档必须为 UTF-8 文本")?;
    (shared.before_work_registration)();
    let _in_flight=InFlightGuard::try_new(shared)?;
-   let lease=shared.credentials.lock().map_err(|_|anyhow::anyhow!("session credentials unavailable"))?.take_for_dispatch().context("gateway credential unavailable; launch with --gateway-key-stdin")?;
+   let lease=shared.credentials.lock().map_err(|_|anyhow::anyhow!("session credentials unavailable"))?.take_for_dispatch_for(&worker_id).context("gateway credential unavailable; launch with --gateway-key-stdin")?;
    ensure!(lease.has_model_token(),"model token unavailable; launch with framed --gateway-key-stdin (key + token)");
    let document=super::project_work::ConfirmedDocument{version:1,sha256:encode_sha256(text.as_bytes()),text};
    let tasks=vec![super::project_work::WorkTask{id:"impl-page".into(),title:"实现设计静态页".into(),description:"按设计文档生成静态文件（index.html、css/style.css、js/data.js、js/app.js）".into(),acceptance:"产物包含设计文档要求的稳定选择器与交互；总大小 ≤16KB".into(),depends_on:vec![],review:"approved".into(),reason:None}];
@@ -1423,9 +1529,8 @@ fn auto_retry_allowed(progress:&super::direct_work::Progress,run:&Run)->bool{
 fn submit_confirmed_project_work(
  options:&mut ServiceOptions,
  shared:&Shared,
- gateway:&mut Option<super::ssh_manager::SshManager>,
+ gateways:&mut std::collections::BTreeMap<String,WorkerGateway>,
  snapshot:&mut AppSnapshot,
- preflight_passed:&mut bool,
  projects:&mut super::projects::Projects,
  project_id:&str,
  request_id:u64,
@@ -1443,11 +1548,13 @@ fn submit_confirmed_project_work(
  let document=progress.document.clone().unwrap_or(confirmed);
  let state=&options.state_dir;
  if retry.is_none() && (progress.pending_save.is_some() || progress.finished()) {
-  return publish_files(state,projects,project_id,&mut progress,gateway.as_mut());
+  let manager=route_worker(gateways,progress.pinned_worker.as_deref()).ok().map(|(_,entry)|&mut entry.manager);
+  return publish_files(state,projects,project_id,&mut progress,manager);
  }
- ensure!(*preflight_passed,"当前会话尚未完成 Worker 自动准备；配置 Worker 不等于可提交");
- let manager=gateway.as_mut().context("当前没有活动 Worker；先完成 Worker 自动准备")?;
- ensure!(snapshot.gateway.as_ref().is_some_and(|view|view.preflight_passed),"当前 Worker 尚未通过本会话准备门禁；请重新准备 Worker");
+ let (routed,entry)=route_worker(gateways,progress.pinned_worker.as_deref()).map_err(|_|anyhow::anyhow!("当前没有活动 Worker；先完成 Worker 自动准备"))?;
+ let worker_id=routed.to_owned();
+ ensure!(entry.preflight_passed,"当前会话尚未完成 Worker 自动准备；配置 Worker 不等于可提交");
+ let manager=&mut entry.manager;
  ensure!(manager.used_slots()?==0,"configured worker has no available slot；请先查询或处理占位任务");
  if let Some(action)=progress.active.as_deref() {
   match manager.action_run(action)? {
@@ -1534,10 +1641,14 @@ fn submit_confirmed_project_work(
  let actor=Actor::Local("direct-ssh-manager".into());
  loop {
   ensure!(!shared.stop.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire),"队列已停止，已保存此前成果");
+  // Re-route every step to the chosen worker; the pin (or the worker picked
+  // above) keeps the whole submission on one machine.
+  let entry=route_worker(gateways,Some(&worker_id))?.1;
+  let manager=&mut entry.manager;
   let lease={
    let mut credentials=shared.credentials.lock().map_err(|_|anyhow::anyhow!("session credentials unavailable"))?;
    credentials.clear_if_expired(now());
-   credentials.take_for_dispatch().context("当前 Worker 凭据不可用；请重新准备 Worker 后继续")?
+   credentials.take_for_dispatch_for(&worker_id).context("当前 Worker 凭据不可用；请重新准备 Worker 后继续")?
   };
   ensure!(lease.has_model_token(),"当前 Worker 的模型凭据不可用；请重新准备 Worker");
   // §6.3/§6.9: a retry is a new run (new run_id, attempt 1, new action_id).
@@ -1602,24 +1713,41 @@ fn submit_confirmed_project_work(
   value["steps_completed"]=json!(progress.completed.len());value["steps_total"]=json!(progress.plan.len());
   emit(LiveOutput::Stage(StageEvent{stage:"step_saved".into(),elapsed_ms:0,detail:format!("{}/{}",progress.completed.len(),progress.plan.len())}));
   if progress.finished() || stopped || shared.stop.load(Ordering::Acquire) || retry.is_some(){return Ok(value);}
-  project_gateway(manager,snapshot,*preflight_passed,true)?;
+  let available=|worker:&str|shared.credentials.lock().map(|credentials|credentials.is_available_for(worker)).unwrap_or(false);
+  project_gateways(gateways,snapshot,&available)?;
  }
 }
 
-fn project_gateway(manager:&super::ssh_manager::SshManager,snapshot:&mut AppSnapshot,preflight_passed:bool,credentials_available:bool)->Result<()> { let config=manager.config();let used=manager.used_slots()?;
- snapshot.gateway=Some(GatewayView{worker_id:config.worker_id.clone(),host:config.host.clone(),remote_verified:false,preflight_passed,credentials_available,used_slots:used,artifact_sha256:config.artifact_sha256.clone()});
- snapshot.role="direct SSH Manager; config-only, remote not verified".into();
- snapshot.runs=manager.runs()?.into_iter().map(|run|{
+/// Project every prepared worker into the snapshot. `snapshot.gateways` is the
+/// authoritative per-worker list; the legacy single `snapshot.gateway` alias
+/// stays the least-loaded ready worker (used_slots, then worker_id) so the
+/// existing UI and tests keep reading one view. Runs are merged across
+/// managers, each flagged by its own worker's availability.
+fn project_gateways(gateways:&std::collections::BTreeMap<String,WorkerGateway>,snapshot:&mut AppSnapshot,available:&dyn Fn(&str)->bool)->Result<()> {
+ let mut runs:Vec<RunView>=Vec::new();
+ let mut used_total:u32=0;
+ snapshot.gateways=Vec::new();
+ for (worker_id,entry) in gateways.iter() {
+  let config=entry.manager.config();
+  let used=entry.manager.used_slots()?;
+  used_total+=used;
+  snapshot.gateways.push(GatewayView{worker_id:config.worker_id.clone(),host:config.host.clone(),remote_verified:false,preflight_passed:entry.preflight_passed,credentials_available:available(worker_id),used_slots:used,artifact_sha256:config.artifact_sha256.clone()});
+  let credentials_available=available(worker_id);
+  runs.extend(entry.manager.runs()?.into_iter().map(|run|{
    let terminal=super::store::is_terminal_status(&run.status);
    let retry_safe=run.detail.get("retry_safe")==Some(&json!(true));
    let can_query=credentials_available&&!terminal&&!matches!(run.status.as_str(),"queued"|"accepted");
    let can_takeover=can_query && (matches!(run.status.as_str(),"unknown"|"cancel_pending") || run.detail["reattach"]["generation"].as_u64().unwrap_or(0)>0);
-   let can_abandon=matches!(run.status.as_str(),"unknown"|"cancel_pending")||(matches!(run.status.as_str(),"failed"|"cancelled")&&!retry_safe&&manager.slot_held(&run).unwrap_or(false));
+   let can_abandon=matches!(run.status.as_str(),"unknown"|"cancel_pending")||(matches!(run.status.as_str(),"failed"|"cancelled")&&!retry_safe&&entry.manager.slot_held(&run).unwrap_or(false));
    let can_retry=credentials_available&&matches!(run.status.as_str(),"failed")&&retry_safe&&run.detail.get("project_work").is_some();
    RunView{run:redacted_run(run),read_only:true,can_status:false,can_approvals:false,can_decide:false,can_report:false,can_retry,can_cancel:false,
      can_query,can_takeover,can_abandon,
      disabled_reason:Some("SSH执行证据来自同一账本；未确认终态保留名额，不自动重跑".into())}
- }).collect();
- snapshot.unfinished=snapshot.runs.iter().filter(|view|!super::store::is_terminal_status(&view.run.status)).count().max(used as usize);
+  }));
+ }
+ snapshot.gateway=snapshot.gateways.iter().min_by_key(|view|(view.used_slots,view.worker_id.clone())).cloned();
+ snapshot.role="direct SSH Manager; config-only, remote not verified".into();
+ snapshot.runs=runs;
+ snapshot.unfinished=snapshot.runs.iter().filter(|view|!super::store::is_terminal_status(&view.run.status)).count().max(used_total as usize);
  Ok(())
 }

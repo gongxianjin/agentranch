@@ -72,6 +72,7 @@ fn snapshot_with_projects(projects: &[Uuid]) -> AppSnapshot {
         errors: vec![],
         unfinished: 0,
         projects: projects.iter().copied().map(project_entry).collect(),
+        gateways: Vec::new(),
         gateway: None,
         provision_ledger: None,
         remote_sessions: Vec::new(),

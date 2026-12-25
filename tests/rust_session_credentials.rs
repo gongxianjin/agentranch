@@ -262,6 +262,48 @@ fn lease_constructor_failure_keeps_temporary_secrets_zeroized() {
 }
 
 #[test]
+fn session_credentials_stores_keys_per_worker_and_clears_each() {
+    let mut credentials = SessionCredentials::default();
+    credentials.set_worker_key_for_at("worker-a", SecretBytes::copy_from(KEY), 100);
+    credentials.set_model_token_for_at("worker-a", TOKEN, 100);
+    credentials.set_worker_key_for_at("worker-b", SecretBytes::copy_from(KEY), 2_000);
+    credentials.set_model_token_for_at("worker-b", TOKEN, 2_000);
+    assert!(credentials.is_available_for("worker-a"));
+    assert!(credentials.is_available_for("worker-b"));
+    assert!(credentials.take_for_dispatch_for("worker-a").is_some(), "each worker's bucket issues its own lease");
+    assert!(credentials.take_for_dispatch_for("worker-b").is_some());
+    assert!(credentials.take_for_dispatch_for("worker-c").is_none(), "an unprovisioned worker has no bucket");
+    // Per-bucket expiry: the bucket set at t=100 expires at 1900; the one set at
+    // t=2000 lives until 3800. Clearing the expired one must not touch the other.
+    assert!(credentials.clear_if_expired(2_000), "the expired bucket is cleared");
+    assert!(!credentials.is_available_for("worker-a"));
+    assert!(credentials.is_available_for("worker-b"), "one worker's expiry must not clear another worker's key");
+    assert!(credentials.take_for_dispatch_for("worker-b").is_some());
+    credentials.clear_worker("worker-b");
+    assert!(!credentials.is_available_for("worker-b"));
+    assert!(credentials.take_for_dispatch_for("worker-b").is_none(), "clear_worker removes exactly that bucket");
+
+    // The legacy single-slot API keeps working against the session-level bucket.
+    let mut legacy = SessionCredentials::default();
+    legacy.set_worker_key(SecretBytes::copy_from(KEY));
+    legacy.set_model_token(TOKEN);
+    assert!(legacy.is_available());
+    assert!(legacy.take_for_dispatch().is_some());
+    assert!(legacy.take_for_dispatch_for("worker-x").is_some(),
+        "a session-level key (startup --gateway-key-stdin) serves a worker with no own bucket");
+    legacy.clear();
+    assert!(legacy.take_for_dispatch().is_none());
+    assert!(legacy.take_for_dispatch_for("worker-x").is_none());
+
+    // Redaction must cover named buckets too.
+    credentials.set_worker_key_for("worker-a", SecretBytes::copy_from(KEY));
+    credentials.set_model_token_for("worker-a", TOKEN);
+    let debug = format!("{credentials:?}");
+    assert!(!debug.contains("PRIVATE-KEY-SYNTHETIC"), "debug must redact per-worker keys: {debug}");
+    assert!(!debug.contains("MODEL-TOKEN-SYNTHETIC"), "debug must redact per-worker tokens: {debug}");
+}
+
+#[test]
 fn closing_or_timeout_clears_credentials() {    let mut credentials = SessionCredentials::default();
     credentials.set_worker_key(SecretBytes::copy_from(KEY));
     credentials.set_model_token(TOKEN);

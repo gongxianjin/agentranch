@@ -1948,7 +1948,7 @@ fn offline_recovery_rebuilds_only_the_admitted_files_and_rejects_a_changed_packa
     let mut service = direct_service(root.path(), factory);
     let req = service.try_submit(submit()).unwrap();
     let first = wait_for(&mut service, req).result.unwrap();
-    assert!(service.snapshot().gateway.is_none());
+    assert!(service.snapshot().gateway.as_ref().is_none_or(|view| !view.preflight_passed), "restart must not restore a submit-ready gateway");
     let dir = Path::new(first["artifact_dir"].as_str().unwrap());
     assert_eq!(std::fs::read(dir.join("index.html")).unwrap(), b"fixture artifact");
     std::fs::write(dir.join("index.html"), b"user edit").unwrap();
@@ -1999,7 +1999,7 @@ fn resume_remaining_steps_after_disconnect_restart_and_explicit_abandonment() {
     let mut service = direct_service(root.path(), factory);
     let prepare = service.try_submit(UiCommand::ProvisionWorker { request: request() }).unwrap();
     assert!(wait_for(&mut service, prepare).result.is_err(), "restart must not bypass a held slot");
-    assert!(service.snapshot().gateway.is_none());
+    assert!(service.snapshot().gateway.as_ref().is_none_or(|view| !view.preflight_passed), "restart must not restore a submit-ready gateway");
     wait_for_run_status(&mut service, run_id, "unknown");
     abandon_unknown_run(&mut service, run_id);
     activate_direct(&mut service);

@@ -533,6 +533,7 @@ fn snapshot(gateway: Option<GatewayView>) -> AppSnapshot {
         errors: vec![],
         unfinished: 0,
         projects: vec![],
+        gateways: Vec::new(),
         gateway,
         provision_ledger: None,
         remote_sessions: Vec::new(),
@@ -1057,6 +1058,7 @@ fn onboarding_status_uses_current_project_evidence_for_execution_and_admission()
     let mut running = app(&context);
     running.set_snapshot_for_test(AppSnapshot {
         projects: vec![document.clone()],
+        gateways: Vec::new(),
         gateway: Some(GatewayView {
             worker_id: "worker-fixture".into(),
             host: "192.0.2.10".into(),
@@ -1076,6 +1078,7 @@ fn onboarding_status_uses_current_project_evidence_for_execution_and_admission()
     let mut admitted = app(&context);
     admitted.set_snapshot_for_test(AppSnapshot {
         projects: vec![document],
+        gateways: Vec::new(),
         gateway: Some(GatewayView {
             worker_id: "worker-fixture".into(),
             host: "192.0.2.10".into(),
@@ -1100,6 +1103,7 @@ fn onboarding_status_uses_current_project_evidence_for_execution_and_admission()
     let mut incomplete = app(&context);
     incomplete.set_snapshot_for_test(AppSnapshot {
         projects: vec![project_snapshot(id, true)],
+        gateways: Vec::new(),
         gateway: Some(GatewayView {
             worker_id: "worker-fixture".into(),
             host: "192.0.2.10".into(),
@@ -1127,6 +1131,7 @@ fn novice_project_card_exposes_wizard_gates_and_hides_internal_controls() {
     let id = "project-fixture";
     workbench.set_snapshot_for_test(AppSnapshot {
         projects: vec![project_snapshot(id, false)],
+        gateways: Vec::new(),
         gateway: None,
         ..snapshot(None)
     });
@@ -1169,6 +1174,7 @@ fn novice_project_card_distinguishes_connected_gate_and_active_unknown_admitted_
     let mut connected = app(&context);
     connected.set_snapshot_for_test(AppSnapshot {
         projects: vec![document.clone()],
+        gateways: Vec::new(),
         gateway: Some(GatewayView {
             worker_id: "worker-fixture".into(),
             host: "192.0.2.10".into(),
@@ -1187,6 +1193,7 @@ fn novice_project_card_distinguishes_connected_gate_and_active_unknown_admitted_
     active.set_snapshot_for_test(AppSnapshot {
         projects: vec![document.clone()],
         runs: vec![project_run(id, "running", project_work_detail(id))],
+        gateways: Vec::new(),
         gateway: None,
         ..snapshot(None)
     });
@@ -1200,6 +1207,7 @@ fn novice_project_card_distinguishes_connected_gate_and_active_unknown_admitted_
     unknown.set_snapshot_for_test(AppSnapshot {
         projects: vec![document.clone()],
         runs: vec![project_run(id, "unknown", project_work_detail(id))],
+        gateways: Vec::new(),
         gateway: None,
         ..snapshot(None)
     });
@@ -1218,6 +1226,7 @@ fn novice_project_card_distinguishes_connected_gate_and_active_unknown_admitted_
             "exit_proof": {"empty": true, "observer_alive": true},
             "artifact_dir": artifact_dir,
         }))],
+        gateways: Vec::new(),
         gateway: None,
         ..snapshot(None)
     });
@@ -1234,6 +1243,7 @@ fn novice_project_card_distinguishes_connected_gate_and_active_unknown_admitted_
             "project_work": {"project_id": id},
             "owner_admission": "admitted",
         }))],
+        gateways: Vec::new(),
         gateway: None,
         ..snapshot(None)
     });
@@ -1404,6 +1414,7 @@ fn novice_view_hides_project_internals_while_diagnostics_keeps_legacy_controls()
     let id = "project-fixture";
     workbench.set_snapshot_for_test(AppSnapshot {
         projects: vec![project_snapshot(id, true)],
+        gateways: Vec::new(),
         gateway: None,
         ..snapshot(None)
     });

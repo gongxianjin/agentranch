@@ -11,6 +11,7 @@ pub mod projects;
 pub mod direct_work;
 pub mod fleet;
 pub mod gateway_pool;
+pub mod worker_registry;
 pub mod project_work;
 pub mod relay;
 pub mod relay_runtime;

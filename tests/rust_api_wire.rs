@@ -148,6 +148,7 @@ fn non_empty_snapshot_views_round_trip_without_field_loss() {
         "projects": [],
         "remote_sessions": [],
         "gateway": {"worker_id": "worker-a", "host": "192.0.2.10", "remote_verified": true, "preflight_passed": true, "credentials_available": false, "used_slots": 1, "artifact_sha256": "a".repeat(64)},
+        "gateways": [{"worker_id": "worker-a", "host": "192.0.2.10", "remote_verified": true, "preflight_passed": true, "credentials_available": false, "used_slots": 1, "artifact_sha256": "a".repeat(64)}],
         "provision_ledger": {
             "schema": "worker-provision-ledger/1", "state": "failed", "output_dir": "C:/state/output", "gateway_path": "C:/state/gateway.json",
             "worker_id": "worker-a", "host": "192.0.2.10", "artifact_sha256": "b".repeat(64), "artifact_bytes": 7,
