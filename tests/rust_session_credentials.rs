@@ -236,6 +236,18 @@ fn disconnect_waits_for_in_flight_transport_cleanup_without_releasing_unknown_as
     let configure = service.try_submit(UiCommand::GatewayConfigure { config_path }).unwrap();
     wait_for(&mut service, configure).result.unwrap();
     let dispatch = service.try_submit(UiCommand::GatewayDispatchProject { worker_id: "B".into(), doc_path: doc }).unwrap();
+    // An early dispatch failure would starve the started barrier (the test
+    // would hang instead of failing), so watch briefly for the reply before
+    // committing to the barrier wait.
+    let probe_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(reply) = service.drain_results().into_iter().find(|r| r.request_id == dispatch) {
+            if reply.result.is_err() { panic!("dispatch failed before transport start: {:?}", reply.result); }
+            break;
+        }
+        if Instant::now() > probe_deadline { break; }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     started.wait();
     let close_started = Instant::now();
     let releaser = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(40)); release.wait(); });

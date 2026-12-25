@@ -92,6 +92,45 @@ fn wait_for_run_status(service: &mut ServiceHandle, run_id: &str, status: &str) 
     }
 }
 
+/// A snapshot in which the project-work run has reached terminal `status` AND
+/// has been linked to its project (`detail.project_work.project_id` set): the
+/// dispatch publishes the row before the annotate pass fills status and the
+/// project linkage, and every paint that matches runs to projects needs both,
+/// not just the row.
+fn wait_for_scoped_run(service: &mut ServiceHandle, run_id: &str, status: &str) -> Arc<agentranch::core::service::AppSnapshot> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        pool_receipts(service);
+        let snapshot = service.snapshot();
+        if snapshot.runs.iter().any(|view| view.run.id == run_id && view.run.status == status && view.run.detail["project_work"]["project_id"].is_string()) {
+            return snapshot;
+        }
+        assert!(Instant::now() < deadline, "service snapshot did not publish run {run_id} as {status} linked to a project");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A snapshot whose run row has reached terminal `status` AND carries the
+/// post-run annotations (`artifact_dir`/`artifact_files`) published by the
+/// asynchronous annotate pass one loop tail after the completion receipt.
+/// Tests that paint from the snapshot must wait for both, not just the receipt.
+fn wait_for_admitted_snapshot(service: &mut ServiceHandle, run_id: &str, status: &str, want_artifacts: bool) -> Arc<agentranch::core::service::AppSnapshot> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        pool_receipts(service);
+        let snapshot = service.snapshot();
+        if let Some(view) = snapshot.runs.iter().find(|view| view.run.id == run_id && view.run.status == status) {
+            let annotated = !want_artifacts || (
+                view.run.detail["artifact_dir"].is_string()
+                && view.run.detail["artifact_files"].as_array().is_some_and(|files| !files.is_empty())
+            );
+            if annotated { return snapshot; }
+        }
+        assert!(Instant::now() < deadline, "service snapshot did not publish annotated run {run_id} as {status}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Submits the project and waits until the ledger has published the run as
 /// `unknown`, i.e. the state in which a novice is told to release the slot.
 fn submit_until_unknown(mut service: &mut ServiceHandle, project_id: &str) -> String {
@@ -453,7 +492,9 @@ fn service_live_text_arrives_while_transport_is_blocked_without_final_result_or_
         }
         assert!(events.iter().all(|event| event.request_id == request && event.project_id == id));
         assert!(events.iter().any(|event| event.output == LiveOutput::Delta("首段 <html>".into())));
-        assert!(service.drain_results().is_empty(), "no final receipt before release");
+        // The B5 placement receipt (`dispatched`) is a queue confirmation, not a
+        // final result; no terminal receipt may arrive before the release.
+        assert!(!service.drain_results().iter().any(|r| matches!(&r.result, Ok(value) if value["status"]!="dispatched" && value["status"]!="queued")), "no final receipt before release");
         assert!(!service.snapshot().runs.iter().any(|view| view.run.status == "done"));
         release.store(true, Ordering::Release);
         let result = wait_for(&mut service, request).result.unwrap();
@@ -482,7 +523,9 @@ fn collected_receipt_includes_all_preceding_live_text_in_one_ui_poll() {
     loop {
         let (events,results)=service.drain_updates();
         for event in events {if let agentranch::core::live_output::LiveOutput::Delta(text)=event.output {body.push_str(&text);}}
-        if results.iter().any(|r|r.request_id==request) {break;}
+        // B5: the placement receipt (`dispatched`) lands long before the body;
+        // the loop must keep draining until the terminal result for the request.
+        if results.iter().any(|r| r.request_id==request && !matches!(&r.result, Ok(value) if value["status"]=="dispatched"||value["status"]=="queued")) {break;}
         assert!(Instant::now()<deadline); std::thread::yield_now();
     }
     assert_eq!(body,"首段 <html>第二段</html>","finalization must not discard text emitted between the live and receipt channel drains");
@@ -1313,7 +1356,7 @@ fn guidance_novice_third_step_requires_published_done_result() {
     let request = service.try_submit(UiCommand::ProjectWorkSubmit { project_id: id.clone() }).unwrap();
     let result = wait_for(&mut service, request).result.unwrap();
     let run_id = result["run_id"].as_str().unwrap();
-    let base = (*wait_for_snapshot_run(&mut service, run_id)).clone();
+    let base = (*wait_for_scoped_run(&mut service, run_id, "done")).clone();
     service.stop();
     for (status, count) in [("done", "已完成 3/3 步"), ("failed", "已完成 2/3 步"), ("cancelled", "已完成 2/3 步"), ("unknown", "已完成 2/3 步"), ("running", "已完成 2/3 步")] {
         let mut snapshot = base.clone();
@@ -1348,7 +1391,7 @@ fn project_list_prefers_terminal_run_result_without_local_activity() {
     let request = service.try_submit(UiCommand::ProjectWorkSubmit { project_id: id.clone() }).unwrap();
     let result = wait_for(&mut service, request).result.unwrap();
     let run_id = result["run_id"].as_str().unwrap();
-    let base = (*wait_for_snapshot_run(&mut service, run_id)).clone();
+    let base = (*wait_for_scoped_run(&mut service, run_id, "done")).clone();
 
     for (status, expected) in [
         ("done", "任务：已完成"),
@@ -1381,7 +1424,7 @@ fn a_long_failure_reason_keeps_the_next_step_from_its_progress_note() {
     let request = service.try_submit(UiCommand::ProjectWorkSubmit { project_id: id.clone() }).unwrap();
     let result = wait_for(&mut service, request).result.unwrap();
     let run_id = result["run_id"].as_str().unwrap();
-    let mut snapshot = (*wait_for_snapshot_run(&mut service, run_id)).clone();
+    let mut snapshot = (*wait_for_scoped_run(&mut service, run_id, "done")).clone();
     service.stop();
     let note = "（stream progress: bytes=900000 deltas=300 content_bytes=150000 reasoning_bytes=0 elapsed_ms=242013 idle_ms=1200 delta_idle_ms=1200 stop_seen=false）";
     let reason = format!(
@@ -1410,7 +1453,7 @@ fn project_list_prefers_local_activity_while_run_is_active() {
     let request = service.try_submit(UiCommand::ProjectWorkSubmit { project_id: id.clone() }).unwrap();
     let result = wait_for(&mut service, request).result.unwrap();
     let run_id = result["run_id"].as_str().unwrap();
-    let mut snapshot = (*wait_for_snapshot_run(&mut service, run_id)).clone();
+    let mut snapshot = (*wait_for_scoped_run(&mut service, run_id, "done")).clone();
     snapshot.runs.iter_mut().find(|view| view.run.id == run_id).unwrap().run.status = "running".into();
     service.stop();
     let mut projects = desktop::projects::Projects::default();
@@ -1440,7 +1483,7 @@ fn project_list_shows_running_without_activity_without_claiming_liveness() {
     let request = service.try_submit(UiCommand::ProjectWorkSubmit { project_id: id.clone() }).unwrap();
     let result = wait_for(&mut service, request).result.unwrap();
     let run_id = result["run_id"].as_str().unwrap();
-    let mut snapshot = (*wait_for_snapshot_run(&mut service, run_id)).clone();
+    let mut snapshot = (*wait_for_scoped_run(&mut service, run_id, "done")).clone();
     snapshot.runs.iter_mut().find(|view| view.run.id == run_id).unwrap().run.status = "running".into();
     service.stop();
     let mut projects = desktop::projects::Projects::default();
@@ -1474,7 +1517,7 @@ fn project_list_keeps_results_and_activity_scoped_to_project_and_template() {
     let request = service.try_submit(UiCommand::ProjectWorkSubmit { project_id: id.clone() }).unwrap();
     let result = wait_for(&mut service, request).result.unwrap();
     let run_id = result["run_id"].as_str().unwrap();
-    let mut snapshot = (*wait_for_snapshot_run(&mut service, run_id)).clone();
+    let mut snapshot = (*wait_for_scoped_run(&mut service, run_id, "done")).clone();
     service.stop();
     let mut second = snapshot.projects.iter().find(|project| project.id == id).unwrap().clone();
     second.id = "second-list-project".into();
@@ -1513,7 +1556,7 @@ fn terminal_project_run_disables_duplicate_submission() {
     let request = service.try_submit(UiCommand::ProjectWorkSubmit { project_id: id.clone() }).unwrap();
     let result = wait_for(&mut service, request).result.unwrap();
     let run_id = result["run_id"].as_str().unwrap();
-    let base = (*wait_for_snapshot_run(&mut service, run_id)).clone();
+    let base = (*wait_for_scoped_run(&mut service, run_id, "done")).clone();
     for status in ["done", "failed"] {
         let mut snapshot = base.clone();
         let run = snapshot.runs.iter_mut().find(|run| run.run.id == run_id).unwrap();
@@ -1547,7 +1590,7 @@ fn unknown_project_run_keeps_duplicate_submission_disabled() {
     let result = wait_for(&mut service, request).result.unwrap();
     assert_eq!(result["status"], "unknown");
     let run_id = result["run_id"].as_str().unwrap();
-    let snapshot = (*wait_for_snapshot_run(&mut service, run_id)).clone();
+    let snapshot = (*wait_for_scoped_run(&mut service, run_id, "unknown")).clone();
     let mut projects = desktop::projects::Projects::default();
     projects.selected = Some(id);
     let (text, enabled) = paint_projects(&mut projects, &snapshot);
@@ -1580,7 +1623,7 @@ fn done_result_summary_separates_admission_from_task_status() {
     assert_eq!(result["status"], "done");
     let artifact_dir = result["artifact_dir"].as_str().unwrap().to_string();
     let run_id = result["run_id"].as_str().unwrap();
-    let snapshot = (*wait_for_snapshot_run(&mut service, run_id)).clone();
+    let snapshot = (*wait_for_admitted_snapshot(&mut service, run_id, "done", true)).clone();
     let mut projects = desktop::projects::Projects::default();
     projects.selected = Some(id);
     let text = paint_projects_text(&mut projects, &snapshot);
@@ -1604,7 +1647,7 @@ fn done_without_admission_is_not_reported_as_admitted() {
     let result = wait_for(&mut service, request).result.unwrap();
     let artifact_dir = result["artifact_dir"].as_str().unwrap().to_string();
     let run_id = result["run_id"].as_str().unwrap();
-    let mut snapshot = (*wait_for_snapshot_run(&mut service, run_id)).clone();
+    let mut snapshot = (*wait_for_admitted_snapshot(&mut service, run_id, "done", true)).clone();
     let run = snapshot.runs.iter_mut().find(|run| run.run.detail["project_work"]["project_id"] == id).unwrap();
     run.run.status = "done".into();
     run.run.detail["owner_admission"] = serde_json::Value::String("not-admitted".into());
@@ -1629,7 +1672,7 @@ fn unknown_result_summary_keeps_slot_and_points_to_receipt() {
     let result = wait_for(&mut service, request).result.unwrap();
     assert_eq!(result["status"], "unknown");
     let run_id = result["run_id"].as_str().unwrap();
-    let snapshot = (*wait_for_snapshot_run(&mut service, run_id)).clone();
+    let snapshot = (*wait_for_scoped_run(&mut service, run_id, "unknown")).clone();
     let mut projects = desktop::projects::Projects::default();
     projects.selected = Some(id);
     let text = paint_projects_text(&mut projects, &snapshot);
@@ -1650,7 +1693,7 @@ fn failed_cancelled_and_running_summaries_do_not_claim_admission() {
     let request = service.try_submit(UiCommand::ProjectWorkSubmit { project_id: id.clone() }).unwrap();
     let result = wait_for(&mut service, request).result.unwrap();
     let run_id = result["run_id"].as_str().unwrap();
-    let base = (*wait_for_snapshot_run(&mut service, run_id)).clone();
+    let base = (*wait_for_scoped_run(&mut service, run_id, "done")).clone();
     for (status, result_label, guidance) in [
         ("failed", "最终任务结果：失败", "查看操作回执；不会自动重跑"),
         ("cancelled", "最终任务结果：已取消", "以最终取消回执为准"),
@@ -1684,7 +1727,7 @@ fn result_summary_remains_project_scoped_after_switch() {
     let result = wait_for(&mut service, request).result.unwrap();
     let artifact_dir = result["artifact_dir"].as_str().unwrap().to_string();
     let run_id = result["run_id"].as_str().unwrap();
-    let mut snapshot = (*wait_for_snapshot_run(&mut service, run_id)).clone();
+    let mut snapshot = (*wait_for_admitted_snapshot(&mut service, run_id, "done", true)).clone();
     let mut second = snapshot.projects[0].clone();
     second.id = "summary-second-project".into();
     second.name = "第二摘要项目".into();
@@ -1717,7 +1760,7 @@ fn admitted_result_lists_committed_artifact_files_and_survives_missing_directory
     let written: Vec<String> = result["artifact_files"].as_array().unwrap()
         .iter().map(|file| file.as_str().unwrap().to_owned()).collect();
     assert!(!written.is_empty(), "fixture must materialize at least one file");
-    let snapshot = (*wait_for_snapshot_run(&mut service, &run_id)).clone();
+    let snapshot = (*wait_for_admitted_snapshot(&mut service, &run_id, "done", true)).clone();
     // The snapshot must carry the same committed write log the receipt exposed.
     let view = snapshot.runs.iter().find(|view| view.run.id == run_id).unwrap();
     let listed: Vec<String> = view.run.detail["artifact_files"].as_array().unwrap()
@@ -1779,7 +1822,20 @@ fn final_done_summary_does_not_change_barrier_authority() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(2));
     }
-    let after_final = paint_text(&mut app, &ctx);
+    // The completion receipt lands before the async annotate pass updates the
+    // snapshot's run row (status and artifact annotations publish one loop
+    // tail later); keep polling and painting until the summary reflects the
+    // final state instead of asserting on the first frame after the receipt.
+    let after_final = loop {
+        app.poll();
+        let text = paint_text(&mut app, &ctx);
+        if text.contains("最终任务结果：完成")
+            && text.contains("准入状态：已准入")
+            && text.contains("产物目录：")
+            && text.contains("回执提示：核对产物目录和操作回执") { break text; }
+        assert!(Instant::now() < deadline, "missing final result: {text}");
+        std::thread::sleep(Duration::from_millis(2));
+    };
     assert!(after_final.contains("最终任务结果：完成"), "missing final result: {after_final}");
     assert!(after_final.contains("准入状态：已准入"), "missing final admission: {after_final}");
     assert!(after_final.contains("产物目录："), "missing final artifact path: {after_final}");
@@ -1977,8 +2033,17 @@ fn offline_recovery_rebuilds_only_the_admitted_files_and_rejects_a_changed_packa
     let req = service.try_submit(submit()).unwrap();
     let error = wait_for(&mut service, req).result.unwrap_err();
     assert!(error.message.contains("物化"));
-    let snapshot = service.snapshot();
-    let progress = snapshot.projects[0].direct.as_ref().unwrap();
+    // The blocked direct-progress projection (`pending_save`) publishes on a
+    // loop tail after the Err receipt; wait for it instead of snapshotting once.
+    let progress_deadline = Instant::now() + Duration::from_secs(5);
+    let snapshot = loop {
+        let snapshot = service.snapshot();
+        let progress = snapshot.projects.iter().find(|project| project.id == id).and_then(|project| project.direct.as_ref());
+        if progress.is_some_and(|progress| progress.pending_save.is_some() && progress.completed.is_empty()) { break snapshot; }
+        assert!(Instant::now() < progress_deadline, "blocked submission did not record pending progress");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let progress = snapshot.projects.iter().find(|project| project.id == id).and_then(|project| project.direct.as_ref()).unwrap();
     assert!(progress.pending_save.is_some() && progress.completed.is_empty());
     assert_eq!(snapshot.gateway.as_ref().unwrap().used_slots, 0);
     service.stop();
@@ -2207,7 +2272,7 @@ fn activated_direct_submit_captures_stored_identity_and_materializes_admitted_fi
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let artifact_dir = result["artifact_dir"].as_str().expect("admitted fixture must materialize artifact");
     assert_eq!(std::fs::read(Path::new(artifact_dir).join("index.html")).unwrap(), b"fixture artifact");
-    let snapshot = wait_for_snapshot_run(&mut service, result["run_id"].as_str().expect("run id"));
+    let snapshot = wait_for_admitted_snapshot(&mut service, result["run_id"].as_str().expect("run id"), "done", true);
     let run = snapshot.runs.iter().find(|run| run.run.id == result["run_id"]).unwrap();
     assert_eq!(run.run.status, "done");
     assert_eq!(run.run.detail["owner_admission"], "admitted");
@@ -2241,7 +2306,7 @@ fn activated_submit_with_eof_remains_unknown_and_retains_assignment() {
     assert_eq!(result["status"], "unknown");
     assert!(result["slot_reserved"].as_bool().unwrap());
     assert!(result.get("artifact_dir").is_none(), "EOF cannot materialize an unadmitted artifact");
-    let snapshot = wait_for_snapshot_run(&mut service, result["run_id"].as_str().unwrap());
+    let snapshot = wait_for_run_status(&mut service, result["run_id"].as_str().unwrap(), "unknown");
     let run = snapshot.runs.iter().find(|run| run.run.id == result["run_id"]).unwrap();
     assert_eq!(run.run.status, "unknown");
     assert_ne!(run.run.detail["owner_admission"], "admitted");
@@ -2312,16 +2377,24 @@ fn project_work_submit_with_no_available_slot_does_not_leave_queued_orphan_run()
     assert_eq!(first_result["status"], "unknown");
     assert!(first_result["slot_reserved"].as_bool().unwrap());
 
+    // B5 queueing semantics: a full slot no longer fast-fails the second
+    // project; the placement receipt acknowledges the queued start, and the
+    // start itself cannot fire while the EOF run keeps holding its slot.
     let second_submit = service.try_submit(UiCommand::ProjectWorkSubmit { project_id: second.clone() }).unwrap();
-    let second_result = wait_for(&mut service, second_submit).result.unwrap_err();
-    assert_eq!(second_result.code, "project_work_blocked");
-    assert!(second_result.message.contains("no available slot"), "slot exhaustion must be explicit: {second_result:?}");
+    let placement = wait_for_placement(&mut service, second_submit);
+    assert_eq!(placement["status"], "queued", "slot exhaustion must queue, not fast-fail: {placement}");
 
-    let snapshot = wait_for_snapshot_run(&mut service, first_result["run_id"].as_str().expect("run id"));
-    assert_eq!(snapshot.runs.len(), 1, "rejected submission must not leave a queued Store run");
+    let snapshot = wait_for_run_status(&mut service, first_result["run_id"].as_str().expect("run id"), "unknown");
+    assert_eq!(snapshot.runs.len(), 1, "a queued submission must not leave a queued Store run");
     assert_eq!(snapshot.runs[0].run.status, "unknown");
     assert_eq!(snapshot.runs[0].run.detail["project_work"]["project_id"], first);
-    assert_eq!(calls.load(Ordering::SeqCst), 1, "the rejected project must not reach transport");
+    // A grace window: nothing may dispatch the queued start while the slot is
+    // still held, and no terminal receipt may appear for the queued project.
+    std::thread::sleep(Duration::from_millis(300));
+    pool_receipts(&mut service);
+    assert!(take_receipt(second_submit, true).is_none(), "a queued submission behind a held slot must not produce a terminal receipt");
+    assert_eq!(service.snapshot().runs.len(), 1, "the queue must not dispatch while the slot is held");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "the queued project must not reach transport");
     service.stop();
 }
 
@@ -2558,42 +2631,3 @@ fn abandoning_the_unknown_run_lets_the_worker_be_reprepared_in_the_same_session(
     service.stop();
 }
 
-
-#[test]
-fn probe_resume_flow_dump() {
-    let root = std::path::PathBuf::from("C:/Temp/ar-probe-resume");
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
-    let mut projects = Projects::open(&root.join("ui")).unwrap();
-    let id = create_project(&mut projects);
-    import_and_confirm(&mut projects, &id,
-        "# Library\n\n| 文件 | 职责 |\n| --- | --- |\n| index.html | 页面 |\n| css/style.css | 样式 |\n| js/app.js | 逻辑 |\n");
-    drop(projects);
-    let calls = Arc::new(AtomicUsize::new(0));
-    let factory = Arc::new(FixtureFactory { captured: Arc::new(Mutex::new(None)), calls: calls.clone(), outcome: FixtureOutcome::DisconnectSecond });
-    let submit = || UiCommand::ProjectWorkSubmit { project_id: id.clone() };
-    let mut service = direct_service(&root, factory.clone());
-    activate_direct(&mut service);
-    let request_id = service.try_submit(submit()).unwrap();
-    let interrupted = wait_for(&mut service, request_id).result.unwrap();
-    eprintln!("PROBE interrupted: {}", interrupted);
-    let run_id = interrupted["run_id"].as_str().unwrap().to_string();
-    service.stop();
-    drop(service);
-    let mut service = direct_service(&root, factory);
-    let prepare = service.try_submit(UiCommand::ProvisionWorker { request: request() }).unwrap();
-    let refused = wait_for(&mut service, prepare);
-    eprintln!("PROBE first provision: {:?}", refused.result.as_ref().map(|v| v.to_string()).map_err(|e| format!("{:?}", e)));
-    abandon_unknown_run(&mut service, &run_id);
-    let snapshot = service.snapshot();
-    eprintln!("PROBE runs: {:?}", snapshot.runs.iter().map(|v| (v.run.id.clone(), v.run.status.clone(), v.can_abandon)).collect::<Vec<_>>());
-    eprintln!("PROBE direct: {:?}", snapshot.projects.iter().map(|p| (p.id.clone(), p.direct.as_ref().map(|d| serde_json::to_string(&serde_json::json!({"active": d.active, "completed": d.completed.len(), "pending_save": d.pending_save.is_some(), "failed": d.failed.is_some(), "pinned": d.pinned_worker})).unwrap_or_default()))).collect::<Vec<_>>());
-    eprintln!("PROBE unfinished: {}", snapshot.unfinished);
-    let activate = service.try_submit(UiCommand::ProvisionWorker { request: request() }).unwrap();
-    let r = wait_for(&mut service, activate);
-    eprintln!("PROBE second provision: {:?}", r.result.as_ref().map(|v| v.to_string()).map_err(|e| format!("{:?}", e)));
-    if let Ok(log) = std::fs::read_to_string(root.join("ui").join("manager-diag.log")) {
-        for line in log.lines().filter(|l| l.contains("provision_refused") || l.contains("run_abandon") || l.contains("worker_outcome")) { eprintln!("DIAG {line}"); }
-    } else { eprintln!("DIAG: no manager-diag.log at {:?}", root.join("ui").join("manager-diag.log")); }
-    service.stop();
-}

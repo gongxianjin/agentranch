@@ -798,8 +798,18 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
       let project_idle=projects.as_ref().is_none_or(|p|p.unfinished()==0 && !p.snapshots().iter().any(|p|p.direct.as_ref().is_some_and(|d|d.active.is_some())));
       let known_worker=super::worker_registry::ids(&options.state_dir).into_iter().find(|registered|
        super::worker_registry::load(&options.state_dir,registered).is_ok_and(|registration|registration.host==request.host));
+      // The pin blocks re-provisioning only while this session still owes the
+      // machine a queued start. An in-flight step is already covered by
+      // `busy()` (ledger) and `!project_idle` (active cursor). A submission
+      // whose steps merely remain — an explicit abandon released the slot, or
+      // the restart recovered a config-only Worker — must not wedge
+      // re-preparation: re-preparing the SAME worker keeps the pin's machine,
+      // which is exactly the abandon-then-resubmit resume path. The broader
+      // `unfinished_submission()` would strand every restart-with-remaining-
+      // steps project behind a refusal (re-provision refused, submit needs
+      // preflight).
       let pinned_unfinished=known_worker.as_ref().is_some_and(|worker_id|
-       projects.as_ref().is_some_and(|p|p.snapshots().iter().any(|card|card.direct.as_ref().is_some_and(|d|d.pinned_worker.as_deref()==Some(worker_id.as_str())&&d.unfinished_submission()))));
+       projects.as_ref().is_some_and(|p|p.snapshots().iter().any(|card|card.direct.as_ref().is_some_and(|d|d.pinned_worker.as_deref()==Some(worker_id.as_str())&&pending_starts.contains_key(&card.id)))));
       let credentials_available_for=|worker_id:&str|shared.credentials.lock().is_ok_and(|mut credentials|{credentials.clear_if_expired(clock()); credentials.is_available_for(worker_id)});
       // Per-worker replacement: an idle registered worker whose credentials
       // expired or whose ledger already carries run history is re-prepared in
@@ -1444,7 +1454,15 @@ fn wait_outcome(pool:&mut super::gateway_pool::GatewayPool,worker_id:&str,
  handle.send(cmd).map_err(|_|anyhow::anyhow!("Worker {worker_id} 的线程已停止"))?;
  loop {
   drain_worker_live(shared,state_dir,live_buffers);
-  if shared.stop.load(Ordering::Acquire){anyhow::bail!("后台服务已停止；此请求未执行")}
+  if shared.stop.load(Ordering::Acquire) {
+   // A stop must not abandon the exchange mid-air: the stop branch has
+   // already flipped this worker's transport cancel flag, and real
+   // transports poll it every 10 ms, so the exchange unwinds on its own and
+   // the run reaches its ledger row. Dropping the wait here would leave the
+   // in-flight run recorded nowhere (its row is written by the worker
+   // thread, not the service), so keep draining until the outcome lands.
+   let _=pool.request_cancel(worker_id);
+  }
   match pool.try_recv() {
    Some(outcome) if outcome.worker_id==worker_id => {
     // StartupReconcile's `run:None + Ok(())` carries no command identity. If
@@ -1461,9 +1479,12 @@ fn wait_outcome(pool:&mut super::gateway_pool::GatewayPool,worker_id:&str,
 }
 
 /// Take one dispatch lease for `worker_id` (expiry checked first).
+/// No expiry sweep here on purpose: every command branch already sweeps with
+/// the service's injected clock before reaching a dispatch, and this function
+/// only sees the real-time `clock()`, which would wrongly expire buckets
+/// written under a test clock (a lease the branch just proved available).
 fn lease_for(shared:&Shared,worker_id:&str)->Result<super::session_credentials::CredentialLease> {
- let mut credentials=shared.credentials.lock().map_err(|_|anyhow::anyhow!("session credentials unavailable"))?;
- credentials.clear_if_expired(clock());
+ let credentials=shared.credentials.lock().map_err(|_|anyhow::anyhow!("session credentials unavailable"))?;
  credentials.take_for_dispatch_for(worker_id).context("gateway credential unavailable; launch with --gateway-key-stdin")
 }
 
@@ -1558,7 +1579,11 @@ fn gateway_command(options:&mut ServiceOptions,shared:&Shared,
    let text=String::from_utf8(raw).context("文档必须为 UTF-8 文本")?;
    (shared.before_work_registration)();
    let _in_flight=InFlightGuard::try_new(shared)?;
-   let lease=lease_for(shared,&worker_id)?;
+   let lease=lease_for(shared,&worker_id).map_err(|error|{
+    let pools=shared.credentials.lock().map(|credentials|format!("{credentials:?}")).unwrap_or_else(|_|"poisoned".into());
+    let _=append_diag(&options.state_dir,"dispatch_lease_failed",&format!("worker={worker_id} pools={pools}"));
+    error
+   })?;
    ensure!(lease.has_model_token(),"model token unavailable; launch with framed --gateway-key-stdin (key + token)");
    let document=super::project_work::ConfirmedDocument{version:1,sha256:encode_sha256(text.as_bytes()),text};
    let tasks=vec![super::project_work::WorkTask{id:"impl-page".into(),title:"实现设计静态页".into(),description:"按设计文档生成静态文件（index.html、css/style.css、js/data.js、js/app.js）".into(),acceptance:"产物包含设计文档要求的稳定选择器与交互；总大小 ≤16KB".into(),depends_on:vec![],review:"approved".into(),reason:None}];
@@ -1835,9 +1860,9 @@ fn handle_outcome(options:&ServiceOptions,shared:&Shared,now:&dyn Fn()->u64,
  outcome:super::gateway_pool::GatewayOutcome) {
  let state_dir=&options.state_dir;
  let worker_id=outcome.worker_id.clone();
- let (run,cancelled)=match outcome.payload {
+ let (run,cancelled,exchange_error)=match outcome.payload {
   super::gateway_pool::GatewayPayload::ExecDone{run,result,cancelled,..}=>match run {
-   Some(run)=>(run,cancelled),
+   Some(run)=>{let exchange_error=match result { Err(e)=>Some(e), Ok(())=>None }; (run,cancelled,exchange_error)},
    None=>{
     // StartupReconcile answers with run:None + Ok; a dispatch that failed
     // before any run row existed answers with run:None + Err. At most one
@@ -1894,6 +1919,19 @@ fn handle_outcome(options:&ServiceOptions,shared:&Shared,now:&dyn Fn()->u64,
  let Some(request_id)=request_id else {
   let _=append_diag(state_dir,"worker_outcome_unrouted",&format!("worker={worker_id} project={project} run_id={} status={}",run.id,run.status));return;
  };
+ // A mid-exchange transport failure leaves the ledger run `unknown` with the
+ // slot retained; the resume path is abandon-then-resubmit. Old submit
+ // contract: the receipt is an Err carrying the exchange failure, so the
+ // workbench closes the wait as a failed operation and keeps the received
+ // body ("本次操作失败；保留已有输出…") instead of a silent unknown. The
+ // cancel flow keeps its own routing: its Err is expected and answered by
+ // the eventual cancelled receipt.
+ if !cancelled && let Some(e)=&exchange_error {
+  send_result(tx,request_id,Err(error("worker_exchange_failed",&format!("Worker 执行异常：{e}"),"核对 Worker 状态与诊断日志；名额保留，可在项目页放弃该任务后重新提交")),shared);
+  retire_submission(&project,shared,dispatch_kind,pending_starts);
+  cancel_sent.remove(&worker_id);
+  return;
+ }
  let mut value=json!({"run_id":run.id,"status":run.status,"reason":run.detail["reason"],
   "slot_reserved":held,"project_id":project,
   "document_version":run.detail["project_work"]["document"]["version"],
@@ -1911,6 +1949,11 @@ fn handle_outcome(options:&ServiceOptions,shared:&Shared,now:&dyn Fn()->u64,
      // to publish from the local admission. Chaining onward would silently
      // paper over evidence the user must reconcile first.
      let _=append_diag(state_dir,"artifact_error",&format!("project={project} error={}",e.root_cause()));
+     // Old submit contract: the live channel closes with the blocked code as
+     // an Error line (the operation-receipts panel stays collapsed by
+     // default, so this line is what the user actually sees) before the Err
+     // receipt lands.
+     if let Ok(mut live)=shared.live.lock(){live.push(LiveOutputEvent{request_id,project_id:project.clone(),output:super::live_output::LiveOutput::Error(format!("project_work_blocked：{e:#}。检查磁盘后恢复本机产物，无需重新生成。")),received_at:std::time::Instant::now(),received_bytes:0,truncated:false});}
      send_result(tx,request_id,Err(error("project_work_blocked",&format!("{e:#}"),"检查本机产物目录和磁盘空间，恢复产物即可，无需重跑模型")),shared);
      retire_submission(&project,shared,dispatch_kind,pending_starts);
      cancel_sent.remove(&worker_id);
@@ -1962,6 +2005,17 @@ fn handle_outcome(options:&ServiceOptions,shared:&Shared,now:&dyn Fn()->u64,
    }
   }
  }
+ // Old submit contract: the live channel closes with the terminal verdict as
+ // an Error line, so the activity keeps the received body visible ("保留已有
+ // 输出") and its channel label reports the interruption instead of a silent
+ // unknown. The completion receipt stays the authoritative record; the cancel
+ // flow never reaches this tail (its exchange is answered by the cancelled
+ // receipt path above).
+ match run.status.as_str() {
+  "unknown"=>if let Ok(mut live)=shared.live.lock(){live.push(LiveOutputEvent{request_id,project_id:project.clone(),output:super::live_output::LiveOutput::Error("任务尚无可准入的终态；保留已有输出，不会自动重跑。".into()),received_at:std::time::Instant::now(),received_bytes:0,truncated:false});},
+  "failed"=>if let Ok(mut live)=shared.live.lock(){live.push(LiveOutputEvent{request_id,project_id:project.clone(),output:super::live_output::LiveOutput::Error(format!("已确认本步失败，名额已释放；可重试本步。{}",value["reason"].as_str().unwrap_or_default())),received_at:std::time::Instant::now(),received_bytes:0,truncated:false});},
+  _=>{},
+ }
  send_result(tx,request_id,Ok(value),shared);
  retire_submission(&project,shared,dispatch_kind,pending_starts);
  cancel_sent.remove(&worker_id);
@@ -2001,11 +2055,20 @@ fn submit_confirmed_project_work(
  // so no start frame ever left this controller; or a dispatch that failed
  // before any run row existed). Release it so the project redispatches
  // instead of queueing behind its own dead claim forever.
- for (claim_holder,entry) in gateways.iter() {
-  if fleet.used_of(claim_holder)>0 && entry.used_slots().unwrap_or(1)==0 {
-   let starts=fleet.slot_released(claim_holder);
-   run_queue_starts(shared,gateways,fleet,projects,dispatch_kind,pending_starts,tx,starts,now);
-  }
+ // The fleet claim is a service-side mirror of the machine's ledger slot; the
+ // ledger is the ground truth. THIS project's own claim whose machine holds no
+ // unreleased assignment is stale debris (§6.4 case 5: the run has no
+ // assignment record, so no start frame ever left this controller; or a
+ // dispatch that failed before any run row existed). Release it so the project
+ // redispatches instead of queueing behind its own dead claim forever. Never
+ // touch another project's claim: its ledger write may still be in flight
+ // (the dispatch is asynchronous), and releasing it would double-place the
+ // machine.
+ if let Some(claim_holder)=fleet.pin_of(project_id).map(str::to_owned)
+  && fleet.used_of(&claim_holder)>0
+  && gateways.get(&claim_holder).is_some_and(|entry|entry.used_slots().map(|used|used==0).unwrap_or(false)) {
+  let starts=fleet.slot_released(&claim_holder);
+  run_queue_starts(shared,gateways,fleet,projects,dispatch_kind,pending_starts,tx,starts,now);
  }
  let confirmed=projects.confirmed_document(project_id)?;
  let mut progress=super::direct_work::Progress::load(projects,project_id,&confirmed)?;
