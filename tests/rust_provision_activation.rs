@@ -54,6 +54,7 @@ impl Provisioner for FixtureProvisioner {
             "artifact_sha256":sha(b"worker"),"timeout_secs":690});
         let mut endpoint=json!({"schema":"model-endpoint/1","base_url":"https://model.example","model":"test-model",
             "certificate_pem":"-----BEGIN CERTIFICATE-----\nsynthetic\n-----END CERTIFICATE-----\n","timeout_secs":660});
+        let mut result_gateway_path:Option<PathBuf>=None;
         match self.mutation {
             "host"=>gateway["host"]=json!("192.0.2.11"),
             "artifact"=>gateway["artifact_sha256"]=json!("ab".repeat(32)),
@@ -86,6 +87,39 @@ impl Provisioner for FixtureProvisioner {
                 let _=std::fs::remove_file(state_dir.join("manager-diag.log"));
                 std::fs::create_dir(state_dir.join("manager-diag.log")).unwrap();
             },
+            "case_shift" => {
+                // The real helper resolves the requested output dir before
+                // staging, so every path it writes back carries the on-disk
+                // casing while the manager keeps the caller's spelling. On
+                // Windows both spellings name the same file; only the bytes
+                // differ. Recase the leaf everywhere the fixture writes a path.
+                #[cfg(windows)]
+                let recased = {
+                    let text = output.to_string_lossy().into_owned();
+                    let (head, leaf) = text.rsplit_once('\\').expect("windows output path");
+                    let flipped = head.to_owned() + "\\" + &leaf.to_uppercase();
+                    assert_ne!(flipped, text, "fixture needs a case-flippable leaf");
+                    std::path::PathBuf::from(flipped)
+                };
+                #[cfg(not(windows))]
+                let recased = output.to_path_buf();
+                #[cfg(windows)]
+                let recased_bundle = {
+                    let text = self.bundle.to_string_lossy().into_owned();
+                    let (head, leaf) = text.rsplit_once('\\').expect("windows bundle path");
+                    std::path::PathBuf::from(head.to_owned() + "\\" + &leaf.to_uppercase())
+                };
+                #[cfg(not(windows))]
+                let recased_bundle = self.bundle.clone();
+                controller["state_dir"] = json!(recased.join("controller-state"));
+                controller["nodes"][0]["key_file"] = json!(recased.join("protocol.key"));
+                gateway["known_hosts"] = json!(recased_bundle.join("known_hosts"));
+                gateway["identity_file"] = json!(recased.join("ordinary-user-rsa"));
+                gateway["controller_config"] = json!(recased.join("controller.json"));
+                gateway["key_file"] = json!(recased.join("protocol.key"));
+                gateway["state_dir"] = json!(recased.join("gateway-state"));
+                result_gateway_path = Some(recased.join("gateway.json"));
+            }
             _=>{},
         }
         write_json(&output.join("controller.json"), &controller);
@@ -93,7 +127,7 @@ impl Provisioner for FixtureProvisioner {
         write_json(&output.join("worker.json"), &worker);
         write_json(&output.join("model-endpoint.json"), &endpoint);
         let result=json!({"schema":"worker-provision/1","status":"PASS_WORKER_PROVISION","preflight":true,
-            "gateway_path":output.join("gateway.json"),"host":request.host,"worker_id":"worker-b", "artifact_sha256":sha(b"worker"),"artifact_bytes":6,"attempt_id":context.attempt_id()});
+            "gateway_path":result_gateway_path.unwrap_or_else(||output.join("gateway.json")),"host":request.host,"worker_id":"worker-b", "artifact_sha256":sha(b"worker"),"artifact_bytes":6,"attempt_id":context.attempt_id()});
         let raw=serde_json::to_vec(&result).unwrap();
         let key=if self.mutation=="empty_key" { &b""[..] } else { &b"synthetic-private-key"[..] };
         let mut frame=b"AW-WORKER-PROVISION-RESULT/1\n".to_vec();
@@ -371,6 +405,15 @@ fn activation_failure_replaces_pending_ledger_with_safe_failed_state() {
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(service.snapshot().gateways.is_empty());
+    // The fixed user-facing message hides which step failed; the diagnostic
+    // log must carry the real cause so an operator can tell a packaging
+    // fault from a config fault without re-running blind.
+    let diag = std::fs::read_to_string(root.path().join("ui").join("manager-diag.log")).unwrap();
+    assert!(diag.lines().any(|line| {
+        let mut fields = line.split('\t');
+        fields.nth(1) == Some("activation_failed")
+            && fields.next().is_some_and(|detail| !detail.trim().is_empty())
+    }), "activation failure must record its cause in the diagnostic log: {diag}");
     service.stop();
 }
 
@@ -403,6 +446,26 @@ fn ledger_write_failure_rolls_back_gateway_preflight_and_session_credentials() {
         doc_path: root.path().join("missing-design.md"),
     }).unwrap();
     assert!(reply(&mut service, dispatch).result.is_err(), "ledger failure must not leave a dispatchable session");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    service.stop();
+}
+
+#[cfg(windows)]
+#[test]
+fn activation_accepts_helper_paths_written_in_on_disk_casing() {
+    // The helper resolves the requested output dir before staging, so the
+    // gateway_path it reports and every path inside its generated configs use
+    // the on-disk casing of each ancestor (e.g. C:\temp where the caller typed
+    // C:\Temp). NTFS treats both spellings as the same file, so activation
+    // must compare path identity, not path bytes. A real provision failed
+    // here as "activation_blocked" after decode had already accepted the frame.
+    let root = tempfile::tempdir().unwrap();
+    let (mut service, calls) = service(root.path(), "case_shift");
+    let id = service.try_submit(UiCommand::ProvisionWorker { request: request() }).unwrap();
+    let result = reply(&mut service, id).result;
+    assert!(result.is_ok(), "activation must accept on-disk-cased helper paths: {:?}", result.err());
+    assert!(service.snapshot().gateways.iter().any(|gateway| gateway.worker_id == "worker-b" && gateway.credentials_available),
+        "the activated gateway must be published: {:?}", service.snapshot().gateways);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     service.stop();
 }

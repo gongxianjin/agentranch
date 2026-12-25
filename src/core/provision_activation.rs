@@ -32,7 +32,11 @@ fn verify_asset(root:&Path, asset:&Asset)->Result<()> {
     ensure!(path.metadata()?.len()==asset.bytes && digest_file(&path)?==asset.sha256,"installed provisioning asset identity mismatch");Ok(())
 }
 fn exact_path(actual:&Path, expected:&Path)->Result<()> {
-    ensure!(actual.is_absolute() && actual==expected,"generated provisioning path mismatch");
+    // The helper writes these paths after resolving the requested output dir,
+    // so their ancestor casing is the on-disk one while the manager keeps the
+    // caller's spelling; NTFS treats both as the same file.
+    use super::provision::same_path;
+    ensure!(actual.is_absolute() && same_path(actual,expected),"generated provisioning path mismatch");
     ensure_no_reparse_ancestors(actual)
 }
 
@@ -55,7 +59,7 @@ pub fn validate_generated(result:&ProvisionResult, request:&ProvisionRequest, co
     let certificate=String::from_utf8(read(&installed_file(install_root,&descriptor.tls_certificate)?,32768)?)?;
     let output=context.output_dir();ensure_no_reparse_ancestors(output)?;
     let gateway_path=output.join("gateway.json");
-    ensure!(facts["gateway_path"].as_str().map(Path::new)==Some(gateway_path.as_path()),"Helper output path differs from Manager context");
+    ensure!(facts["gateway_path"].as_str().map(Path::new).is_some_and(|reported|super::provision::same_path(reported,&gateway_path)),"Helper output path differs from Manager context");
     for name in ["gateway.json","controller.json","worker.json","model-endpoint.json","protocol.key"] {
         let raw=read(&output.join(name),65536)?;
         for secret in [&request.root_password[..],&request.model_token[..],result.private_key()] {

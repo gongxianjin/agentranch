@@ -921,6 +921,14 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
            publish_snapshot(&shared,&projected);drop(publication);Ok(receipt)
           })();
           if outcome.is_err() {
+           // The fixed user-facing message hides which step failed; record the
+           // real cause so a blind retry can be replaced by an informed one.
+           // Activation errors carry paths and config faults, never secrets.
+           // A closed service must leave no trace, so skip the write after stop.
+           if !shared.stop.load(Ordering::Acquire) {
+            let cause=outcome.as_ref().err().map(|error|error.to_string().replace(['\t','\n','\r']," ")).unwrap_or_default();
+            let _=append_diag(&options.state_dir,"activation_failed",&format!("worker={} cause={}",activated_worker.as_deref().unwrap_or("unidentified"),cause));
+           }
            // A failed activation must never leave a half-activated worker in
            // the pool or its credentials in the session map.
            if let Some(worker_id)=activated_worker {

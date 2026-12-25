@@ -3,7 +3,7 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::{fmt, fs, io::{Read, Write}, path::{Component, Path, PathBuf}};
-use super::{provision::ensure_no_reparse_ancestors, ssh_gateway::SshGatewayConfig};
+use super::{provision::{ensure_no_reparse_ancestors, same_path}, ssh_gateway::SshGatewayConfig};
 use crate::config::{valid_id, Config, Mode};
 
 pub const LEDGER_SCHEMA: &str = "worker-provision-ledger/1";
@@ -198,7 +198,10 @@ impl ProvisionLedger {
         if let Some(gateway) = &self.gateway_path {
             let output = self.output_dir.as_ref().ok_or_else(|| blocked("gateway selector has no output directory"))?;
             let expected = output.join("gateway.json");
-            if gateway != &expected { return Err(blocked("gateway selector is not bound to selected output")); }
+            // The helper resolves the output dir before staging, so helper-side
+            // spellings carry on-disk ancestor casing; on Windows that is the
+            // same file, and the binding check follows the platform.
+            if !same_path(gateway, &expected) { return Err(blocked("gateway selector is not bound to selected output")); }
             validate_gateway(self, gateway, output)?;
         }
         match self.state {
@@ -314,12 +317,12 @@ fn validate_gateway(ledger: &ProvisionLedger, gateway_path: &Path, output: &Path
     if config.worker_id != ledger.worker_id.as_deref().unwrap_or("") || config.host != ledger.host.as_deref().unwrap_or("") || config.artifact_sha256 != ledger.artifact_sha256.as_deref().unwrap_or("") || Some(config.artifact_bytes) != ledger.artifact_bytes {
         return Err(blocked("gateway and ledger identity differ"));
     }
-    if config.controller_config != output.join("controller.json") || config.state_dir != output.join("gateway-state") { return Err(blocked("gateway paths are not bound to selected output")); }
+    if !same_path(&config.controller_config, &output.join("controller.json")) || !same_path(&config.state_dir, &output.join("gateway-state")) { return Err(blocked("gateway paths are not bound to selected output")); }
     let controller_path = output.join("controller.json");
     ensure_no_reparse_ancestors(&controller_path).map_err(|e| blocked(e.to_string()))?;
     if !controller_path.is_file() { return Err(blocked("controller configuration is stale or missing")); }
     let controller: Config = serde_json::from_slice(&fs::read(&controller_path).map_err(LedgerError::Io)?).map_err(|_| blocked("controller configuration is invalid"))?;
-    if controller.mode != Mode::Real || controller.role != "controller" || controller.deployment != config.deployment || controller.state_dir != output.join("controller-state") { return Err(blocked("controller and gateway identity differ")); }
+    if controller.mode != Mode::Real || controller.role != "controller" || controller.deployment != config.deployment || !same_path(&controller.state_dir, &output.join("controller-state")) { return Err(blocked("controller and gateway identity differ")); }
     if controller.nodes.len() != 1 || controller.nodes[0].id != config.worker_id || controller.nodes[0].address != format!("{}:22", config.host) { return Err(blocked("controller worker identity differs")); }
     Ok(())
 }
