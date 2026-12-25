@@ -218,6 +218,9 @@ mod b5_fleet_runner {
         FailOnce,
         /// Blocks every exchange until the shared flag flips, then completes.
         Blocked(Arc<AtomicBool>),
+        /// The transport factory itself refuses: run_dispatch answers Failed
+        /// before any run row exists (the pre-row failure path).
+        NoTransport,
     }
 
     fn signed_event(start: &Envelope, payload: Value) -> Envelope {
@@ -335,6 +338,9 @@ mod b5_fleet_runner {
         fn sum_transport(&self, _: SshGatewayConfig, _: agentranch::core::session_credentials::CredentialLease, _: Arc<AtomicBool>) -> Result<Box<dyn WorkerTransport>> { anyhow::bail!("sum transport not used") }
         fn project_transport(&self, config: SshGatewayConfig, _: agentranch::core::session_credentials::CredentialLease, _: Arc<AtomicBool>) -> Result<Box<dyn WorkerTransport>> {
             let behavior = self.behaviors.lock().unwrap().get(&config.worker_id).cloned().unwrap_or(Behavior::Done);
+            if matches!(behavior, Behavior::NoTransport) {
+                anyhow::bail!("fixture refusal");
+            }
             Ok(Box::new(FleetTransport { behavior, calls: self.counter(&config.worker_id) }))
         }
     }
@@ -715,6 +721,159 @@ mod b5_fleet_runner {
         abandon_run(&mut service, &run_id);
         let waiting_done = wait_terminal(&mut service, waiting_request).result.unwrap();
         assert_eq!(waiting_done["status"], "done", "abandon releases the pinned worker's slot to the queue");
+        service.stop();
+    }
+
+    #[test]
+    fn transport_factory_failure_answers_receipt_and_releases_the_slot() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("fleet-ui");
+        let mut behaviors = BTreeMap::new();
+        behaviors.insert("worker-a".into(), Behavior::NoTransport);
+        let failed = fleet_project(&state, "failed", "# Build a library");
+        let second = fleet_project(&state, "second", "# Build a library");
+        let (mut service, factory) = fleet_service(root.path(), behaviors);
+        fleet_provision(&mut service, "192.0.2.10");
+        let request = fleet_submit(&mut service, &failed);
+        let receipt = wait_receipt(&mut service, request).result.unwrap();
+        assert_eq!(receipt["status"], "dispatched");
+        // The pre-row transport failure must fail the waiting receipt
+        // deterministically — no run row exists, so there is nothing to
+        // abandon and nothing to wait for.
+        let terminal = wait_terminal(&mut service, request);
+        let error = terminal.result.unwrap_err();
+        assert_eq!(error.code, "worker_exchange_failed", "pre-row failure names the exchange failure: {error:?}");
+        assert!(error.message.contains("project transport unavailable"), "the factory refusal reaches the receipt: {:?}", error.message);
+        // …clear the routing state and release the machine's slot: the next
+        // project is placed on the same worker immediately, never queued.
+        factory.behaviors.lock().unwrap().insert("worker-a".into(), Behavior::Done);
+        let second_request = fleet_submit(&mut service, &second);
+        let second_receipt = wait_receipt(&mut service, second_request).result.unwrap();
+        assert_eq!(second_receipt["status"], "dispatched", "the slot freed by the pre-row failure places the next project immediately");
+        assert_eq!(second_receipt["worker_id"], "worker-a");
+        let done = wait_terminal(&mut service, second_request).result.unwrap();
+        assert_eq!(done["status"], "done");
+        service.stop();
+    }
+
+    #[test]
+    fn queued_start_failure_answers_the_waiting_request() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("fleet-ui");
+        let release = Arc::new(AtomicBool::new(false));
+        let mut behaviors = BTreeMap::new();
+        behaviors.insert("worker-a".into(), Behavior::Blocked(release.clone()));
+        let running = fleet_project(&state, "run-t2", "# Build a library");
+        let queued = fleet_project(&state, "queued-t2", "# Build a library");
+        let third = fleet_project(&state, "third-t2", "# Build a library");
+        let (mut service, _factory) = fleet_service(root.path(), behaviors);
+        fleet_provision(&mut service, "192.0.2.10");
+        let running_request = fleet_submit(&mut service, &running);
+        assert_eq!(wait_receipt(&mut service, running_request).result.unwrap()["status"], "dispatched");
+        let queued_request = fleet_submit(&mut service, &queued);
+        assert_eq!(wait_receipt(&mut service, queued_request).result.unwrap()["status"], "queued");
+        // Re-import the queued project without re-confirming: its confirmed
+        // document disappears, so the queued start must fail deterministically.
+        let doc = std::env::temp_dir().join(format!("b5-queued-reimport-{}.md", std::process::id()));
+        std::fs::write(&doc, "# Build a library (second import)").unwrap();
+        let import_request = service.try_submit(UiCommand::ProjectImport { project_id: queued.clone(), path: doc }).unwrap();
+        assert!(wait_receipt(&mut service, import_request).result.is_ok(), "the re-import itself must succeed");
+        release.store(true, Ordering::Release);
+        let running_done = wait_terminal(&mut service, running_request).result.unwrap();
+        assert_eq!(running_done["status"], "done");
+        // The failed queued start must answer the waiting request itself —
+        // never a detached request id 0 the UI cannot match.
+        let terminal = wait_terminal(&mut service, queued_request);
+        let error = terminal.result.unwrap_err();
+        assert_eq!(error.code, "queued_start_failed", "the queued start failure reaches its own request: {error:?}");
+        // The slot the failed start would have taken is released: a fresh
+        // project dispatches immediately instead of queueing behind a ghost.
+        let third_request = fleet_submit(&mut service, &third);
+        let third_receipt = wait_receipt(&mut service, third_request).result.unwrap();
+        assert_eq!(third_receipt["status"], "dispatched", "the failed start releases the slot for the next project");
+        let _done = wait_terminal(&mut service, third_request).result.unwrap();
+        service.stop();
+    }
+
+    #[test]
+    fn deleting_a_queued_project_cancels_its_waiting_submission() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("fleet-ui");
+        let release = Arc::new(AtomicBool::new(false));
+        let mut behaviors = BTreeMap::new();
+        behaviors.insert("worker-a".into(), Behavior::Blocked(release.clone()));
+        let running = fleet_project(&state, "run-t3", "# Build a library");
+        let doomed = fleet_project(&state, "doomed-t3", "# Build a library");
+        let (mut service, _factory) = fleet_service(root.path(), behaviors);
+        fleet_provision(&mut service, "192.0.2.10");
+        let running_request = fleet_submit(&mut service, &running);
+        assert_eq!(wait_receipt(&mut service, running_request).result.unwrap()["status"], "dispatched");
+        let doomed_request = fleet_submit(&mut service, &doomed);
+        assert_eq!(wait_receipt(&mut service, doomed_request).result.unwrap()["status"], "queued");
+        // Deleting the queued project must retire its queue entry and answer
+        // its waiting submission — a ghost entry would start a deleted
+        // project later (or fail it to nobody).
+        let delete_request = service.try_submit(UiCommand::ProjectDelete { project_id: doomed.clone(), force: false }).unwrap();
+        assert!(wait_receipt(&mut service, delete_request).result.is_ok(), "the deletion itself succeeds");
+        assert!(!service.snapshot().queued_projects.contains(&doomed), "the deleted project leaves the queue hint: {:?}", service.snapshot().queued_projects);
+        release.store(true, Ordering::Release);
+        let running_done = wait_terminal(&mut service, running_request).result.unwrap();
+        assert_eq!(running_done["status"], "done");
+        let terminal = wait_terminal(&mut service, doomed_request);
+        let error = terminal.result.unwrap_err();
+        assert_eq!(error.code, "project_deleted", "the deleted project's waiting submission is answered: {error:?}");
+        service.stop();
+    }
+
+    /// One completed project (its run id anchors query/abandon), then a second
+    /// project whose exchange blocks until released. Query/abandon against the
+    /// busy worker must answer immediately instead of queueing behind the
+    /// exchange for its whole duration.
+    fn busy_worker_setup(root: &tempfile::TempDir, release: Arc<AtomicBool>) -> (ServiceHandle, Arc<FleetFactory>, String, u64) {
+        let state = root.path().join("fleet-ui");
+        let mut behaviors = BTreeMap::new();
+        behaviors.insert("worker-a".into(), Behavior::Done);
+        let settled = fleet_project(&state, "settled", "# Build a library");
+        let blocked = fleet_project(&state, "blocked", "# Build a library");
+        let (mut service, factory) = fleet_service(root.path(), behaviors);
+        fleet_provision(&mut service, "192.0.2.10");
+        let settled_request = fleet_submit(&mut service, &settled);
+        let settled_done = wait_terminal(&mut service, settled_request).result.unwrap();
+        assert_eq!(settled_done["status"], "done");
+        let run_id = settled_done["run_id"].as_str().unwrap().to_owned();
+        factory.behaviors.lock().unwrap().insert("worker-a".into(), Behavior::Blocked(release.clone()));
+        let blocked_request = fleet_submit(&mut service, &blocked);
+        assert_eq!(wait_receipt(&mut service, blocked_request).result.unwrap()["status"], "dispatched");
+        (service, factory, run_id, blocked_request)
+    }
+
+    #[test]
+    fn query_during_in_flight_exchange_answers_immediately() {
+        let root = tempfile::tempdir().unwrap();
+        let release = Arc::new(AtomicBool::new(false));
+        let (mut service, _factory, run_id, blocked_request) = busy_worker_setup(&root, release.clone());
+        let query_request = service.try_submit(UiCommand::RunQuery { run_id }).unwrap();
+        let reply = wait_receipt(&mut service, query_request);
+        let error = reply.result.unwrap_err();
+        assert!(error.message.contains("正在执行任务"), "the busy query names the condition: {error:?}");
+        release.store(true, Ordering::Release);
+        let blocked_done = wait_terminal(&mut service, blocked_request).result.unwrap();
+        assert_eq!(blocked_done["status"], "done", "the in-flight exchange continues unaffected");
+        service.stop();
+    }
+
+    #[test]
+    fn abandon_during_in_flight_exchange_answers_immediately() {
+        let root = tempfile::tempdir().unwrap();
+        let release = Arc::new(AtomicBool::new(false));
+        let (mut service, _factory, run_id, blocked_request) = busy_worker_setup(&root, release.clone());
+        let abandon_request = service.try_submit(UiCommand::RunAbandon { run_id, reason: "busy abandon".into(), force: false, query_message_id: None }).unwrap();
+        let reply = wait_receipt(&mut service, abandon_request);
+        let error = reply.result.unwrap_err();
+        assert!(error.message.contains("正在执行任务"), "the busy abandon names the condition: {error:?}");
+        release.store(true, Ordering::Release);
+        let blocked_done = wait_terminal(&mut service, blocked_request).result.unwrap();
+        assert_eq!(blocked_done["status"], "done", "the in-flight exchange continues unaffected");
         service.stop();
     }
 }

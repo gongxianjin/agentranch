@@ -80,6 +80,12 @@ impl Provisioner for FixtureProvisioner {
                 std::fs::create_dir_all(state_dir).unwrap();
                 std::fs::create_dir(state_dir.join("manager-diag.log")).unwrap();
             },
+            "registry_once" if self.calls.load(Ordering::SeqCst) == 2 => {
+                let state_dir = output.parent().and_then(Path::parent).expect("fixture state dir");
+                std::fs::create_dir_all(state_dir).unwrap();
+                let _=std::fs::remove_file(state_dir.join("manager-diag.log"));
+                std::fs::create_dir(state_dir.join("manager-diag.log")).unwrap();
+            },
             _=>{},
         }
         write_json(&output.join("controller.json"), &controller);
@@ -128,6 +134,44 @@ fn activation_diagnostic_write_failure_does_not_publish_gateway_or_credentials()
     assert!(result.is_err(), "activation must fail when its durable diagnostic cannot be written");
     assert!(service.snapshot().gateways.is_empty(), "diagnostic failure must not publish a Gateway");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    service.stop();
+}
+
+#[test]
+fn failed_reprovision_preserves_previous_registration() {
+    // The worker registry is the restart-recovery source of truth. A re-provision
+    // whose activation fails must leave the PREVIOUS valid registration in place —
+    // writing the new one before the activation is proven makes the next restart
+    // recover a broken config and lose the working worker.
+    let root = tempfile::tempdir().unwrap();
+    let now = Arc::new(AtomicU64::new(1_000));
+    let clock = {
+        let now = now.clone();
+        Arc::new(move || now.load(Ordering::SeqCst))
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let provisioner = FixtureProvisioner { bundle: bundle(root.path()), mutation: "registry_once", calls: calls.clone() };
+    let mut service = ServiceHandle::spawn_with_clock_and_provisioner(
+        ServiceOptions { mode: Mode::Real, state_dir: root.path().join("ui"), worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None, remote_sessions: None },
+        Arc::new(|| {}), clock, Box::new(provisioner),
+    ).unwrap();
+    let first = service.try_submit(UiCommand::ProvisionWorker { request: request() }).unwrap();
+    assert!(reply(&mut service, first).result.is_ok(), "the first activation must succeed");
+    let registry = root.path().join("ui").join("workers").join("worker-b.json");
+    assert!(registry.is_file(), "a successful activation registers the worker");
+    let before = std::fs::read(&registry).unwrap();
+    // Expire the session so the service allows the replacement attempt.
+    now.store(2_801, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while service.snapshot().gateways.iter().any(|gateway| gateway.credentials_available) {
+        assert!(Instant::now() < deadline, "expired credentials must invalidate the published gateway");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let second = service.try_submit(UiCommand::ProvisionWorker { request: request() }).unwrap();
+    assert!(reply(&mut service, second).result.is_err(), "the second activation must fail at its diagnostic write");
+    assert!(registry.is_file(), "a failed re-provision must not remove the previous registration");
+    assert_eq!(std::fs::read(&registry).unwrap(), before, "the failed re-provision must not overwrite the previous registration");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
     service.stop();
 }
 

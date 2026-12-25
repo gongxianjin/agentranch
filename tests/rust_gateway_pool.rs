@@ -286,7 +286,7 @@ fn dispatch_failure_without_run_row_reports_failed() {
     let outcome = wait_outcome(&mut pool, 5000, "factory refusal");
     assert_eq!(outcome.worker_id, "W");
     match outcome.payload {
-        GatewayPayload::Failed { message } => assert!(message.contains("refuse"), "factory error surfaces: {message}"),
+        GatewayPayload::Failed { message,.. } => assert!(message.contains("refuse"), "factory error surfaces: {message}"),
         other => panic!("expected Failed, got {other:?}"),
     }
     // The refusal happened before the run row was written: the ledger stays empty.

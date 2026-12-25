@@ -69,7 +69,11 @@ pub enum GatewayCmd {
 #[derive(Debug)]
 pub enum GatewayPayload {
     ExecDone { run: Option<Run>, result: Result<(), String>, outputs: Vec<LiveOutput>, cancelled: bool },
-    Failed { message: String },
+    /// `origin` names the command that failed ("dispatch" = a project exchange
+    /// that never produced a run row; otherwise query/takeover/sum_dispatch/
+    /// reconcile). The service routes dispatch failures to project cleanup;
+    /// every other origin is diagnostic-only.
+    Failed { message: String, origin: &'static str },
     /// A value reply for read-only/one-shot commands (Query, SumDispatch):
     /// the exact JSON the service hands back as its command receipt.
     Queried { report: serde_json::Value },
@@ -208,7 +212,7 @@ fn worker_loop(worker_id: String, cmd_rx: Receiver<GatewayCmd>, outcomes: Sender
                         "outcome": format!("{:?}", outcome.outcome), "session": outcome.session,
                         "epoch": outcome.epoch, "artifact_sha256": outcome.artifact_sha256,
                         "outbox": outcome.outbox, "truncated": outcome.truncated }}) },
-                    Err(error) => GatewayPayload::Failed { message: format!("{error:#}") },
+                    Err(error) => GatewayPayload::Failed { message: format!("{error:#}"), origin: "query" },
                 },
             }),
             GatewayCmd::Takeover { run_id, query_message_id, lease, now } => Some(GatewayOutcome {
@@ -217,7 +221,7 @@ fn worker_loop(worker_id: String, cmd_rx: Receiver<GatewayCmd>, outcomes: Sender
                     .and_then(|mut transport| manager.reattach_query_with_transport(&run_id, &query_message_id, &mut transport, now))
                     .and_then(|query| manager.takeover(&run_id, &query, now)) {
                     Ok(run) => GatewayPayload::ExecDone { run: Some(run), result: Ok(()), outputs: Vec::new(), cancelled: false },
-                    Err(error) => GatewayPayload::Failed { message: format!("{error:#}") },
+                    Err(error) => GatewayPayload::Failed { message: format!("{error:#}"), origin: "takeover" },
                 },
             }),
             GatewayCmd::SumDispatch { lease, now } => Some(GatewayOutcome {
@@ -225,14 +229,14 @@ fn worker_loop(worker_id: String, cmd_rx: Receiver<GatewayCmd>, outcomes: Sender
                 payload: match factory.sum_transport(manager.config().clone(), lease, Arc::new(AtomicBool::new(false)))
                     .and_then(|mut transport| manager.dispatch_with_transport(&Actor::Local("direct-ssh-manager".into()), &mut transport, now)) {
                     Ok(result) => GatewayPayload::Queried { report: serde_json::to_value(result).unwrap_or_default() },
-                    Err(error) => GatewayPayload::Failed { message: format!("{error:#}") },
+                    Err(error) => GatewayPayload::Failed { message: format!("{error:#}"), origin: "sum_dispatch" },
                 },
             }),
             GatewayCmd::StartupReconcile { reason } => Some(GatewayOutcome {
                 worker_id: worker_id.clone(),
                 payload: match manager.mark_interrupted(&reason) {
                     Ok(_) => GatewayPayload::ExecDone { run: None, result: Ok(()), outputs: Vec::new(), cancelled: false },
-                    Err(error) => GatewayPayload::Failed { message: format!("{error:#}") },
+                    Err(error) => GatewayPayload::Failed { message: format!("{error:#}"), origin: "reconcile" },
                 },
             }),
         };
@@ -266,6 +270,7 @@ fn run_dispatch(worker_id: &str, manager: &mut SshManager, factory: &dyn Gateway
             Ok(transport) => transport,
             Err(error) => break 'dispatch GatewayPayload::Failed {
                 message: format!("project transport unavailable: {error:#}"),
+                origin: "dispatch",
             },
         };
         let mut emit = |event: LiveOutput| {
