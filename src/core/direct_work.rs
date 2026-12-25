@@ -872,6 +872,16 @@ mod tests {
         projects.save_direct(&id, unmarked).unwrap();
         let loaded = Progress::load(&projects, &id, &confirmed).unwrap();
         assert_eq!(loaded.pinned_worker, None);
+        // 加固：直接读落盘 body 断言真不含该键——{"pinned_worker":null} 也能读成 None，不算兼容旧形状。
+        let db = rusqlite::Connection::open_with_flags(
+            root.path().join("project-workflow/controller.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let body: String = db
+            .query_row("SELECT body FROM projects WHERE id=?1", [&id], |row| row.get(0))
+            .unwrap();
+        assert!(!body.contains("pinned_worker"), "an unpinned checkpoint omits the pin key entirely");
     }
 
     #[test]
@@ -881,6 +891,8 @@ mod tests {
         let mut progress = Progress::fresh(&confirmed, propose_plan(&confirmed.text));
         // 钉定与 active 同批次落盘：先于 start 帧离开 Manager 的持久化不变量。
         // 服务层的提交批次即 begin_step → active=Some → save_direct（service.rs:1549-1550）。
+        // 范围说明：本测试只固定 save/load 对手工备好状态的持久化（fixture 级）；
+        // 生产链路里服务层真的写出该批次，由计划B Task B5 的端到端测试把关。
         progress.pinned_worker = Some("worker-a".into());
         progress.begin_step(false).unwrap();
         progress.active = Some("step-1".into());
