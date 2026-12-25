@@ -730,8 +730,8 @@ impl Workbench {
                         if snapshot.unfinished > 0 || self.pending_count() > 0 { self.request_close_confirmation(snapshot.unfinished); }
                         else { self.begin_close(exit_status::CloseReason::Normal, snapshot.unfinished); }
                     }
-                    if ui.button("高级 · 本地诊断").clicked() { self.diagnostics = true; self.project_diagnostics = false; }
-                    if ui.button("项目工作流").clicked() { self.diagnostics = false; self.project_diagnostics = false; }
+                    if ui.button("高级 · 本地诊断").clicked() { self.diagnostics = true; self.project_diagnostics = false; self.sessions_ui.close(); }
+                    if ui.button("项目工作流").clicked() { self.diagnostics = false; self.project_diagnostics = false; self.sessions_ui.close(); }
                     if ui.button("会话").clicked() { self.diagnostics = false; self.project_diagnostics = false; self.sessions_ui.open(); }
                     if self.diagnostics && snapshot.mode == Mode::Local {
                         self.button(ui, "启动本地体验", matches!(snapshot.readiness, Readiness::NotStarted | Readiness::NotReady), "start".into(), UiCommand::StartLocal);

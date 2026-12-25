@@ -675,6 +675,21 @@ fn toolbar_sessions_entry_opens_first_class_sessions_page_and_back_restores_proj
     assert!(restored.contains("高级 · 本地诊断"), "returning must keep the toolbar reachable: {restored}");
 }
 
+// 603b858 回归：会话页打开后，顶栏“项目工作流”必须真正退出会话页回到项目页，
+// 否则用户在顶栏点“项目工作流”仍停在会话页、无法经顶栏离开。
+#[test]
+fn toolbar_project_workflow_exits_open_sessions_page() {
+    let t = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = app(t.path(), Mode::Local);
+    click_label(&mut app, &ctx, "会话");
+    let sessions = rendered_text(&render(&mut app, &ctx));
+    assert!(sessions.contains("新建远程会话"), "sessions page must be open first: {sessions}");
+    click_label(&mut app, &ctx, "项目工作流");
+    let restored = rendered_text(&render(&mut app, &ctx));
+    assert!(restored.contains("新建项目"), "项目工作流 must return to the project workflow: {restored}");
+    assert!(!restored.contains("新建远程会话"), "sessions page must be closed by 项目工作流: {restored}");
+}
+
 #[test]
 fn delete_project_button_opens_confirmation_and_clears_the_project() {
     let t = tempfile::tempdir().unwrap();
