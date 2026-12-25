@@ -664,7 +664,9 @@ impl Projects {
                             + usize::from(work_run.is_some_and(|view| view.run.status == "done"));
                         (phase, done_count, 3)
                     };
-                    if ui.selectable_label(self.selected.as_deref() == Some(&project.id) && !self.home, format!("{}\n{phase}\n已完成 {done_count}/{total} 步{status}", project.name)).clicked() {
+                    let pinned = project.direct.as_ref().and_then(|progress| progress.pinned_worker.as_deref())
+                        .map(|worker| format!("\n钉定 {worker}")).unwrap_or_default();
+                    if ui.selectable_label(self.selected.as_deref() == Some(&project.id) && !self.home, format!("{}\n{phase}\n已完成 {done_count}/{total} 步{status}{pinned}", project.name)).clicked() {
                         self.open_project(&project.id);
                     }
                 }
@@ -867,7 +869,11 @@ impl Projects {
             progress.active.is_some() || progress.pending_save.is_some() || !progress.finished()
         });
         let active_work = work_run.is_some_and(|run| !agentranch::core::store::is_terminal_status(&run.run.status));
-        let worker_gate = WorkerSubmitGate::from_snapshot(snapshot, pending);
+        // B6: the gate is project-scoped — another project's active run only
+        // occupies its machine; this project may submit to a free one or queue.
+        let worker_gate = WorkerSubmitGate::for_project(snapshot, pending, Some(id));
+        let pinned_worker = progress.and_then(|progress| progress.pinned_worker.clone());
+        let queued_here = snapshot.queued_projects.iter().any(|queued| queued == id);
         let any_live_task = self.output.as_ref().is_some_and(|output| {
             output.task_status.as_deref().is_none_or(|status| status == "unknown")
         });
@@ -882,10 +888,11 @@ impl Projects {
             project.plan.clone()
         };
         let plan_ok = plan_valid(&display_plan);
-        let can_submit = worker_gate == WorkerSubmitGate::Ready
+        let can_submit = matches!(worker_gate, WorkerSubmitGate::Ready | WorkerSubmitGate::Occupied)
             && document_ready
             && plan_ok
             && !any_live_task
+            && !queued_here
             && progress.is_none_or(|progress| progress.pending_save.is_none())
             && (work_run.is_none() || resumable || (has_unfinished_progress && work_run.is_some_and(|run| run.run.status == "done")));
         let can_restore = document_ready && progress.is_some_and(|progress| progress.pending_save.is_some())
@@ -900,6 +907,11 @@ impl Projects {
             WorkerSubmitGate::SessionExpired => ("会话超时", theme::WARN),
             _ => ("未就绪", theme::MUTED),
         };
+        // B6 归属：钉定是持久事实（进度检查点落盘），显示机名而不是笼统的连接态。
+        let worker_label = match &pinned_worker {
+            Some(worker) => format!("{worker}（钉定）"),
+            None => worker_value.to_string(),
+        };
         let (task_value, task_tone) = match work_run.map(|run| run.run.status.as_str()) {
             None => ("未提交", theme::MUTED),
             Some("done") => ("已完成", theme::OK_GREEN),
@@ -913,7 +925,7 @@ impl Projects {
             let doc_label = if document_ready { "已确认" } else if project.document.is_some() { "待确认" } else { "待导入" };
             ui.label(RichText::new(format!("设计文档：{doc_label}")).color(if document_ready { theme::OK_GREEN } else { theme::WARN }).size(13.));
             ui.label(RichText::new("·").color(theme::MUTED));
-            ui.label(RichText::new(format!("Worker：{worker_value}")).color(worker_tone).size(13.));
+            ui.label(RichText::new(format!("Worker：{worker_label}")).color(worker_tone).size(13.));
             ui.label(RichText::new("·").color(theme::MUTED));
             ui.label(RichText::new(format!("当前任务：{task_value}")).color(task_tone).size(13.));
         });
@@ -1035,9 +1047,16 @@ impl Projects {
             if project.newer_document {
                 ui.label(RichText::new("有更新的文档版本：本次继续使用提交时的版本；新版本只用于新的提交。").color(theme::WARN));
             }
+            if queued_here {
+                ui.label(RichText::new("已排队：所有电脑名额已占用，等待有空位的电脑后自动开始；钉定的电脑不会换机。").color(theme::WARN));
+            }
             Self::render_result_summary(ui, work_run);
             if work_run.is_none() && can_submit {
-                ui.label("Worker 已连接，可提交项目。使用已确认的上传版本提交到当前 Worker。");
+                if worker_gate == WorkerSubmitGate::Occupied {
+                    ui.label("所有电脑名额已占用；提交项目会进入等待队列，有空位的电脑后自动开始（已排队）。");
+                } else {
+                    ui.label("Worker 已连接，可提交项目。使用已确认的上传版本提交到当前 Worker。");
+                }
             } else if active_work || any_live_task {
                 ui.label("已有项目任务执行中或结果未知；请查看执行活动，当前不能再次提交。");
             } else if resumable {

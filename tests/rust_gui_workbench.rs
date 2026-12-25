@@ -729,3 +729,176 @@ fn delete_project_button_opens_confirmation_and_clears_the_project() {
     wait(&mut app, |s| s.projects.iter().all(|p| p.id != id));
     assert!(!root.exists(), "managed directory must be cleared after delete");
 }
+
+// ---- B6: 项目页归属与机群行（快照驱动渲染，不派发命令） ----
+use agentranch::config::Actor;
+use agentranch::core::{
+    direct_work::{PlanStep, Progress, CONTRACT_VERSION},
+    projects::{DocumentSnapshot, ProjectSnapshot},
+    service::{GatewayView, RunView},
+    store::Run,
+};
+
+fn b6_gateway(worker_id: &str, used_slots: u32) -> GatewayView {
+    GatewayView {
+        worker_id: worker_id.into(),
+        host: "192.0.2.10".into(),
+        remote_verified: false,
+        preflight_passed: true,
+        credentials_available: true,
+        used_slots,
+        artifact_sha256: "c".repeat(64),
+    }
+}
+
+fn b6_plan() -> Vec<PlanStep> {
+    vec![PlanStep { path: "index.html".into(), responsibility: "页面".into() }]
+}
+
+fn b6_project(id: &str, name: &str, pinned: Option<&str>, active: bool) -> ProjectSnapshot {
+    ProjectSnapshot {
+        direct: Some(Progress {
+            version: CONTRACT_VERSION,
+            sha256: "b".repeat(64),
+            plan: b6_plan(),
+            completed: vec![],
+            active: if active { Some("develop".into()) } else { None },
+            pending_save: None,
+            artifact_dir: None,
+            artifact_files: vec![],
+            failed: None,
+            step_attempts: Default::default(),
+            previous_failure_code: None,
+            project_requests: 1,
+            contract_version: CONTRACT_VERSION,
+            document: None,
+            pinned_worker: pinned.map(str::to_owned),
+        }),
+        plan: b6_plan(),
+        id: id.into(),
+        name: name.into(),
+        phase: "confirmed".into(),
+        project_path: "C:\\internal\\project".into(),
+        product_path: "C:\\internal\\product".into(),
+        document: Some(DocumentSnapshot {
+            version: 3,
+            filename: "design.md".into(),
+            sha256: "b".repeat(64),
+            text: "# 结算设计\n".into(),
+            confirmed: true,
+        }),
+        tasks: vec![],
+        actions: vec![],
+        blockers: vec![],
+        can_confirm: false,
+        can_split: true,
+        can_start: false,
+        can_test: false,
+        can_repair: false,
+        can_accept: false,
+        newer_document: false,
+    }
+}
+
+fn b6_run(id: &str, status: &str) -> RunView {
+    RunView {
+        run: Run {
+            id: format!("run-{status}"),
+            owner: Actor::Local(id.into()),
+            template: "project-work-v1".into(),
+            status: status.into(),
+            attempt: 1,
+            epoch: "epoch-fixture".into(),
+            session: None,
+            spawn_intent: true,
+            deadline: 4000,
+            detail: serde_json::json!({"project_work": {"project_id": id}}),
+        },
+        read_only: false,
+        can_status: true,
+        can_approvals: false,
+        can_decide: false,
+        can_report: false,
+        can_retry: false,
+        can_cancel: true,
+        can_query: false,
+        can_takeover: false,
+        can_abandon: false,
+        disabled_reason: None,
+    }
+}
+
+fn b6_snapshot(gateways: Vec<GatewayView>) -> AppSnapshot {
+    AppSnapshot {
+        mode: Mode::Real,
+        role: "test".into(),
+        readiness: Readiness::NotReady,
+        actor: None,
+        observed_at: 0,
+        running: true,
+        dependencies: vec![],
+        runs: vec![],
+        nodes: vec![],
+        approvals: vec![],
+        errors: vec![],
+        unfinished: 0,
+        projects: vec![],
+        gateways,
+        gateway: None,
+        provision_ledger: None,
+        remote_sessions: vec![],
+        queued_projects: vec![],
+    }
+}
+
+fn b6_app(ctx: &egui::Context) -> desktop::Workbench {
+    let root = tempfile::tempdir().unwrap();
+    // Leak only the test directory handle so the service keeps a valid state
+    // path for the whole render; no remote operation is started.
+    let path = Box::leak(Box::new(root)).path().join("ui");
+    desktop::Workbench::new(
+        ServiceOptions { mode: Mode::Real, state_dir: path, worker_exe: "unused.exe".into(), gateway_key: None, gateway_model_token: None, remote_sessions: None },
+        ctx,
+    ).unwrap()
+}
+
+#[test]
+fn project_page_shows_pinned_worker_for_running_project() {
+    let ctx = egui::Context::default();
+    let mut app = b6_app(&ctx);
+    let mut state = b6_snapshot(vec![b6_gateway("worker-a", 1)]);
+    state.projects.push(b6_project("pinned-project", "结算项目A", Some("worker-a"), true));
+    state.runs.push(b6_run("pinned-project", "running"));
+    app.set_snapshot_for_test(state);
+    let text = rendered_text(&render(&mut app, &ctx));
+    assert!(text.contains("worker-a（钉定）"), "pinned worker attribution missing from project page: {text}");
+    assert!(text.contains("占用中（1 个名额）"), "busy fleet row must show slot usage: {text}");
+    assert!(text.contains("当前项目：结算项目A"), "fleet row must attribute the current project: {text}");
+
+    // 队列提示：钉定机被占用、项目在队首等待时，项目页必须明说排队状态。
+    let mut queued = b6_snapshot(vec![b6_gateway("worker-a", 1)]);
+    queued.projects.push(b6_project("pinned-project", "结算项目A", Some("worker-a"), true));
+    queued.queued_projects.push("pinned-project".into());
+    let mut queued_app = b6_app(&ctx);
+    queued_app.set_snapshot_for_test(queued);
+    let queued_text = rendered_text(&render(&mut queued_app, &ctx));
+    assert!(queued_text.contains("已排队"), "queued project must show the queue hint: {queued_text}");
+}
+
+#[test]
+fn fleet_rows_show_each_worker_usage_and_current_project() {
+    let ctx = egui::Context::default();
+    let mut app = b6_app(&ctx);
+    let mut state = b6_snapshot(vec![b6_gateway("worker-a", 1), b6_gateway("worker-b", 0)]);
+    state.projects.push(b6_project("project-a", "结算项目A", Some("worker-a"), true));
+    state.runs.push(b6_run("project-a", "running"));
+    state.projects.push(b6_project("project-b", "结算项目B", Some("worker-b"), false));
+    app.set_snapshot_for_test(state);
+    let text = rendered_text(&render(&mut app, &ctx));
+    assert!(text.contains("worker-a"), "fleet row for worker-a missing: {text}");
+    assert!(text.contains("占用中（1 个名额）"), "busy usage missing: {text}");
+    assert!(text.contains("当前项目：结算项目A"), "worker-a attribution missing: {text}");
+    assert!(text.contains("worker-b"), "fleet row for worker-b missing: {text}");
+    assert!(text.contains("空闲"), "idle usage missing: {text}");
+    assert!(text.contains("当前项目：结算项目B"), "worker-b attribution missing: {text}");
+}

@@ -537,6 +537,7 @@ fn snapshot(gateway: Option<GatewayView>) -> AppSnapshot {
         gateway,
         provision_ledger: None,
         remote_sessions: Vec::new(),
+        queued_projects: Vec::new(),
     }
 }
 
@@ -1318,13 +1319,15 @@ fn readiness_unknown_is_not_ready_and_cannot_submit_another_project() {
 }
 
 #[test]
-fn readiness_occupied_slot_without_project_run_blocks_actual_submit_click() {
-    // Catches a gate that looks only for project-work runs, ignoring Store slots.
+fn readiness_occupied_slot_queues_submission_when_fleet_full() {
+    // B6 机群语义：全满不再禁止提交——项目进入 FIFO 等待队列（placement 回执
+    // 报告 queued）。仍要捕获只看 project-work run、无视 Store 名额占用的大门。
     for slots in [1, 2] {
         let mut state = snapshot(Some(readiness_gateway(true, true, slots)));
         state.projects.push(project_snapshot("fresh-project", true));
-        let text = readiness_click_submit(&state, &Default::default(), false);
+        let text = readiness_click_submit(&state, &Default::default(), true);
         assert!(text.contains("Worker 名额已占用"), "occupied slot needs local guidance: {text}");
+        assert!(text.contains("已排队"), "a full fleet must say the project queues: {text}");
         assert!(!text.contains("完成 Worker 准备后再提交项目"));
         let context = egui::Context::default();
         let mut workbench = app(&context);

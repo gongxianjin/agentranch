@@ -508,11 +508,17 @@ impl Workbench {
         let (live, results) = self.service.drain_updates();
         for event in live { self.projects.apply_live(event); }
         for result in results {
-            // B5 two-phase: `dispatched`/`queued` are placement acknowledgements,
-            // not task results. They must not close the pending wait, close the
-            // live stream, or enter the operation-receipt list; the completion
-            // receipt (same request id) does all three.
-            if matches!(&result.result, Ok(value) if value["status"]=="dispatched"||value["status"]=="queued") { continue; }
+            // B5 two-phase: gateway project-work placement acknowledgements
+            // (`status` dispatched/queued, always carrying `project_id`) are
+            // not task results. They must not close the pending wait, close
+            // the live stream, or enter the operation-receipt list; the
+            // completion receipt (same request id) does all three. A local
+            // fixture dispatch returns the fresh Run JSON itself, whose
+            // `status` is also `"queued"` — it carries no `project_id` and
+            // must pass through so the pending wait closes (regression
+            // fixed 2026-12-25; red: real_service_ui_actions_retain_unknown_sum_until_owner_admission).
+            if matches!(&result.result, Ok(value) if value["project_id"].is_string()
+                && (value["status"]=="dispatched"||value["status"]=="queued")) { continue; }
             self.projects.finish_live(result.request_id, &result.result);
             // An accepted abandon is the ledger's word that the slot is free. It
             // also reopens that project's session-local submit barrier, which
@@ -919,6 +925,28 @@ impl Workbench {
             ui.strong(format!("Worker：{status_copy}"));
             if ui.button("连接设置").clicked() { self.reopen_onboarding_form(); }
             if matches!(state, OnboardingUiState::Connected) && ui.button("重新准备 Worker").clicked() { self.reopen_onboarding_form(); }
+            // B6 机群行：每台已准备 Worker 一行——名额占用与当前项目归属。只读投影：
+            // 数据来自 snapshot.gateways 与项目卡的持久钉定字段，不派发任何命令。
+            // 当前项目取该机钉定项目里正在执行的；没有执行中的就显示队首钉定项目。
+            // 放进首行布局：egui 顶板在此环境只绘制首个视觉行，独立后续行被裁剪。
+            let fleet = worker_submit::fleet_gateways(snapshot);
+            if !fleet.is_empty() {
+                ui.vertical(|ui| {
+                    for gateway in fleet {
+                        let pinned: Vec<&agentranch::core::projects::ProjectSnapshot> = snapshot.projects.iter()
+                            .filter(|project| project.direct.as_ref().and_then(|progress| progress.pinned_worker.as_deref()) == Some(gateway.worker_id.as_str()))
+                            .collect();
+                        let running = pinned.iter().copied().find(|project| snapshot.runs.iter().any(|view|
+                            view.run.template == "project-work-v1"
+                                && view.run.detail["project_work"]["project_id"] == project.id
+                                && !agentranch::core::store::is_terminal_status(&view.run.status)));
+                        let current = running.or_else(|| pinned.first().copied());
+                        let attribution = current.map(|project| format!("当前项目：{}", project.name)).unwrap_or_else(|| "当前项目：—".into());
+                        let usage = if gateway.used_slots > 0 { format!("占用中（{} 个名额）", gateway.used_slots) } else { "空闲".to_string() };
+                        ui.small(format!("{} · {} · {} · {}", gateway.worker_id, gateway.host, usage, attribution));
+                    }
+                });
+            }
         });
         match &state {
             OnboardingUiState::NotStarted => {

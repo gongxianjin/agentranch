@@ -1327,6 +1327,10 @@ fn guidance_novice_list_uses_document_facts_without_promising_worker_readiness()
         (Some(true), "文档已确认", "已完成 2/3 步"),
     ] {
         let mut snapshot = base.clone();
+        // Disconnected under the B4 per-worker registry means clearing the
+        // authoritative `gateways` list AND the legacy single-gateway alias
+        // (the alias alone no longer controls the submit gate; B7 removes it).
+        snapshot.gateways = vec![];
         snapshot.gateway = None;
         // Intentionally retain the confirmed phase: ordinary progress must use
         // the same actual document facts as ordinary detail, not legacy phase.
@@ -2395,6 +2399,9 @@ fn project_work_submit_with_no_available_slot_does_not_leave_queued_orphan_run()
     assert!(take_receipt(second_submit, true).is_none(), "a queued submission behind a held slot must not produce a terminal receipt");
     assert_eq!(service.snapshot().runs.len(), 1, "the queue must not dispatch while the slot is held");
     assert_eq!(calls.load(Ordering::SeqCst), 1, "the queued project must not reach transport");
+    // B6: the queued project must be projected on the snapshot so the project
+    // page can show the queue hint instead of a bare disabled button.
+    assert!(service.snapshot().queued_projects.contains(&second), "the queued project must appear in snapshot.queued_projects: {:?}", service.snapshot().queued_projects);
     service.stop();
 }
 

@@ -643,3 +643,124 @@ fn acceptance_then_accepted_state(root: &Path) -> (PathBuf, String) {
     put_setting(&state, &format!("tasks:{id}"), task_inputs());
     (state, id)
 }
+
+// ---- B6: 提交门的机群语义（直接驱动 Projects::show，观察真实按钮是否派发命令） ----
+fn gate_snapshot(used_a: u32, used_b: u32) -> agentranch::core::service::AppSnapshot {
+    let gateway = |worker_id: &str, used: u32| agentranch::core::service::GatewayView {
+        worker_id: worker_id.into(),
+        host: "192.0.2.10".into(),
+        remote_verified: false,
+        preflight_passed: true,
+        credentials_available: true,
+        used_slots: used,
+        artifact_sha256: "c".repeat(64),
+    };
+    // Build the snapshot card directly; the store-row fixtures in this file
+    // cannot express a prepared gateway fleet.
+    let mut state = agentranch::core::service::AppSnapshot {
+        mode: Mode::Real,
+        role: "test".into(),
+        readiness: agentranch::core::service::Readiness::NotReady,
+        actor: None,
+        observed_at: 0,
+        running: true,
+        dependencies: vec![],
+        runs: vec![],
+        nodes: vec![],
+        approvals: vec![],
+        errors: vec![],
+        unfinished: 0,
+        projects: vec![],
+        gateways: vec![gateway("worker-a", used_a), gateway("worker-b", used_b)],
+        gateway: None,
+        provision_ledger: None,
+        remote_sessions: vec![],
+        queued_projects: vec![],
+    };
+    state.projects.push(snapshot_card("fresh-project"));
+    state
+}
+
+fn snapshot_card(id: &str) -> agentranch::core::projects::ProjectSnapshot {
+    agentranch::core::projects::ProjectSnapshot {
+        direct: None,
+        plan: vec![agentranch::core::direct_work::PlanStep { path: "index.html".into(), responsibility: "页面".into() }],
+        id: id.into(),
+        name: "排队项目".into(),
+        phase: "confirmed".into(),
+        project_path: "C:\\internal\\project".into(),
+        product_path: "C:\\internal\\product".into(),
+        document: Some(agentranch::core::projects::DocumentSnapshot {
+            version: 3,
+            filename: "design.md".into(),
+            sha256: "b".repeat(64),
+            text: "# 结算设计\n".into(),
+            confirmed: true,
+        }),
+        tasks: vec![],
+        actions: vec![],
+        blockers: vec![],
+        can_confirm: false,
+        can_split: true,
+        can_start: false,
+        can_test: false,
+        can_repair: false,
+        can_accept: false,
+        newer_document: false,
+    }
+}
+
+fn gate_paint(projects: &mut desktop::projects::Projects, ctx: &egui::Context, snapshot: &agentranch::core::service::AppSnapshot, events: Vec<egui::Event>) -> (egui::FullOutput, Vec<(String, UiCommand)>) {
+    let mut commands = vec![];
+    let mut output = ctx.run_ui(egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200., 1800.))),
+        events,
+        ..Default::default()
+    }, |ui| { commands = projects.show(ui, snapshot, &desktop::pending::Pending::default(), &[], false); });
+    output.textures_delta.clear();
+    (output, commands)
+}
+
+#[test]
+fn submit_gate_allows_submission_while_any_worker_free_and_queues_when_full() {
+    let ctx = egui::Context::default();
+
+    // Case A: 一台机器空闲（worker-a 忙、worker-b 空）→ 提交可用并派发真实命令。
+    let mut projects = desktop::projects::Projects::default();
+    projects.selected = Some("fresh-project".into());
+    let free_state = gate_snapshot(1, 0);
+    for _ in 0..3 { assert!(gate_paint(&mut projects, &ctx, &free_state, vec![]).1.is_empty()); }
+    let (output, commands) = gate_paint(&mut projects, &ctx, &free_state, vec![]);
+    assert!(commands.is_empty());
+    let button = project_action_response(&ctx, "project:fresh-project:work-submit");
+    let position = button.rect.center();
+    assert!(button.rect.intersects(
+        texts(&output).into_iter().find(|(text, _)| text == "提交项目").map(|(_, rect)| rect).expect("submit label")
+    ), "submit button must be visible");
+    let (_, clicked) = gate_paint(&mut projects, &ctx, &free_state, vec![
+        egui::Event::PointerMoved(position),
+        egui::Event::PointerButton { pos: position, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+        egui::Event::PointerButton { pos: position, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+    ]);
+    assert_eq!(clicked.len(), 1, "a free machine must admit the submit command: {clicked:?}");
+    assert!(matches!(&clicked[0].1, UiCommand::ProjectWorkSubmit { project_id } if project_id == "fresh-project"));
+
+    // Case B: 全满 → 提交仍可加入等待队列；文案必须明说排队。
+    let mut queued_projects = desktop::projects::Projects::default();
+    queued_projects.selected = Some("fresh-project".into());
+    let full_state = gate_snapshot(1, 1);
+    for _ in 0..3 { assert!(gate_paint(&mut queued_projects, &ctx, &full_state, vec![]).1.is_empty()); }
+    let (full_output, _) = gate_paint(&mut queued_projects, &ctx, &full_state, vec![]);
+    let full_text: String = texts(&full_output).into_iter().map(|(text, _)| text).collect::<Vec<_>>().join("\n");
+    assert!(full_text.contains("Worker 名额已占用"), "full fleet must keep the occupied guidance: {full_text}");
+    assert!(full_text.contains("已排队"), "full fleet must say the project queues: {full_text}");
+    let full_button = project_action_response(&ctx, "project:fresh-project:work-submit");
+    assert!(full_button.enabled(), "a full fleet must still accept the submission into the queue");
+    let full_position = full_button.rect.center();
+    let (_, full_clicked) = gate_paint(&mut queued_projects, &ctx, &full_state, vec![
+        egui::Event::PointerMoved(full_position),
+        egui::Event::PointerButton { pos: full_position, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+        egui::Event::PointerButton { pos: full_position, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+    ]);
+    assert_eq!(full_clicked.len(), 1, "a queued submission must emit the same submit command: {full_clicked:?}");
+}
