@@ -98,7 +98,9 @@ pub enum OnboardingUiState {
 }
 
 pub fn assign_unique_gateway_worker(selected: &mut String, snapshot: &AppSnapshot) {
-    if let Some(gateway) = snapshot.gateway.as_ref() {
+    // Same pick the legacy alias projected: the least-loaded worker
+    // (used_slots, then worker_id); with no fleet there is nothing to select.
+    if let Some(gateway) = snapshot.gateways.iter().min_by_key(|view| (view.used_slots, view.worker_id.clone())) {
         *selected = gateway.worker_id.clone();
     }
 }
@@ -680,7 +682,7 @@ impl Workbench {
 
     #[cfg(test)]
     pub fn onboarding_reprepare_visible_for_test(&self, snapshot: &AppSnapshot) -> bool {
-        snapshot.gateway.is_some() && self.onboarding_reprepare_requested
+        !snapshot.gateways.is_empty() && self.onboarding_reprepare_requested
     }
 
     fn button(&mut self, ui: &mut egui::Ui, label: &str, enabled: bool, key: String, command: UiCommand) {
@@ -969,7 +971,9 @@ impl Workbench {
                 ui.small("当前会话凭据已清理；打开连接设置补充本次 root 密码并重新准备，不会删除旧远端残留。");
             }
             OnboardingUiState::Connected => {
-                if let Some(gateway) = snapshot.gateway.as_ref() {
+                // Same single line the legacy alias produced: the least-loaded
+                // worker. Per-worker rows live in the fleet rows above.
+                if let Some(gateway) = snapshot.gateways.iter().min_by_key(|view| (view.used_slots, view.worker_id.clone())) {
                     let artifact = gateway.artifact_sha256.get(..8).unwrap_or(&gateway.artifact_sha256);
                     ui.small(format!("{} · Worker {} · artifact {}", gateway.host, gateway.worker_id, artifact));
                 }
@@ -1016,8 +1020,8 @@ impl Workbench {
             if let Some(notice) = &self.settings_notice { ui.label(notice); }
             if let Some(error) = &self.onboarding_input_error { ui.colored_label(theme::WARN, error); }
             if let Some((code, next)) = &self.onboarding_failure { ui.label(format!("准备失败：{code}；下一步：{next}")); }
-            if snapshot.gateway.as_ref().is_some_and(|gateway| gateway.credentials_available) { ui.small("重新准备会替换当前连接并创建新的隔离输出；若仍有任务占用名额，需先在项目页取消或放弃，无需重启工作台。"); }
-            if snapshot.gateway.as_ref().is_some_and(|gateway| !gateway.credentials_available) { ui.small("会话已超时；本次重新准备会创建新的隔离输出，不会删除旧远端残留。"); }
+            if snapshot.gateways.iter().any(|gateway| gateway.credentials_available) { ui.small("重新准备会替换当前连接并创建新的隔离输出；若仍有任务占用名额，需先在项目页取消或放弃，无需重启工作台。"); }
+            if snapshot.gateways.iter().any(|gateway| !gateway.credentials_available) { ui.small("会话已超时；本次重新准备会创建新的隔离输出，不会删除旧远端残留。"); }
             ui.small("支持 Ctrl+C/Ctrl+V：可从记事本复制内容后粘贴到任意输入框。");
             ui.small("当前版本只连接并执行列表中的第一台 Worker；其余角色仅保存配置，尚不参与调度。");
             ui.small("Windows 只负责控制和显示；任务负载、模型调用和资源门禁在 Linux Worker 上执行。");

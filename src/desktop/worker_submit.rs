@@ -15,13 +15,9 @@ pub(crate) enum WorkerSubmitGate {
     Ready,
 }
 
-/// The machine fleet as the gate sees it: the authoritative per-worker list
-/// from B4, falling back to the legacy single-gateway alias while it still
-/// exists (B7 removes the alias and this fallback together).
+/// The machine fleet as the gate sees it: the authoritative per-worker list.
 pub(crate) fn fleet_gateways(snapshot: &AppSnapshot) -> Vec<&GatewayView> {
-    snapshot.gateways.iter()
-        .chain(snapshot.gateway.as_ref().filter(|_| snapshot.gateways.is_empty()))
-        .collect()
+    snapshot.gateways.iter().collect()
 }
 
 impl WorkerSubmitGate {

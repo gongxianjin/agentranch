@@ -107,7 +107,7 @@ fn first_real_workbench_opens_settings_with_model_and_worker_sections_without_st
     assert_eq!(workbench.pending_count(), 0);
     assert_eq!(workbench.receipt_count(), 0);
     assert!(workbench.snapshot().runs.is_empty());
-    assert!(workbench.snapshot().gateway.is_none());
+    assert!(workbench.snapshot().gateways.is_empty());
     click_label(&mut workbench, &context, "关闭设置");
     assert!(!rendered(&mut workbench, &context).contains("连接 Linux Worker"));
     click_label(&mut workbench, &context, "连接设置");
@@ -117,7 +117,7 @@ fn first_real_workbench_opens_settings_with_model_and_worker_sections_without_st
     assert!(!rendered(&mut workbench, &context).contains("连接 Linux Worker"));
     assert_eq!(workbench.pending_count(), 0);
     assert_eq!(workbench.receipt_count(), 0);
-    assert!(workbench.snapshot().gateway.is_none());
+    assert!(workbench.snapshot().gateways.is_empty());
 }
 
 // Catches misidentifying the configured model service as Claude while leaving
@@ -134,7 +134,7 @@ fn status_clarity_connection_modal_does_not_claim_a_specific_provider() {
     assert!(text.contains("https://model.example"));
     assert!(text.contains("test-model"));
     assert_eq!(workbench.pending_count(), 0);
-    assert!(workbench.snapshot().gateway.is_none());
+    assert!(workbench.snapshot().gateways.is_empty());
 }
 
 #[test]
@@ -230,7 +230,7 @@ fn four_configured_roles_round_trip_through_plaintext_save_and_restart() {
     assert_eq!(restored_hosts, hosts, "each role must keep its own host");
     assert!(workers.iter().all(|(_, _, _, password)| password == "synthetic-pass"), "plaintext config must restore each worker password");
     assert_eq!(second.pending_count(), 0);
-    assert!(second.snapshot().gateway.is_none(), "restoring config must not claim a connection");
+    assert!(second.snapshot().gateways.is_empty(), "restoring config must not claim a connection");
 }
 
 #[test]
@@ -276,7 +276,7 @@ fn save_settings_is_local_only_and_restart_restores_plaintext_credentials() {
     click_label(&mut workbench, &context, "保存配置");
     assert!(rendered(&mut workbench, &context).contains("配置已保存"));
     assert_eq!(workbench.pending_count(), 0);
-    assert!(workbench.snapshot().gateway.is_none());
+    assert!(workbench.snapshot().gateways.is_empty());
     click_label(&mut workbench, &context, "关闭设置");
     assert!(workbench.onboarding_secrets_empty_for_test(), "closing must clear in-memory secrets");
     open_settings(&mut workbench, &context);
@@ -345,7 +345,7 @@ fn new_workbench_restores_saved_settings_without_claiming_connection() {
     let second_ctx = egui::Context::default();
     let mut second = make(&second_ctx);
     let main = rendered(&mut second, &second_ctx);
-    assert!(second.snapshot().gateway.is_none());
+    assert!(second.snapshot().gateways.is_empty());
     assert!(!main.contains("Worker 已连接，可提交项目"));
     assert!(!main.contains("连接 Linux Worker"), "the settings wizard must stay closed until opened");
     open_settings(&mut second, &second_ctx);
@@ -356,7 +356,7 @@ fn new_workbench_restores_saved_settings_without_claiming_connection() {
     assert!(rendered(&mut second, &second_ctx).contains("192.0.2.10"));
     // The plaintext config restores the client-side password too, but nothing
     // has been prepared: no Worker is connected just because config exists.
-    assert!(second.snapshot().gateway.is_none());
+    assert!(second.snapshot().gateways.is_empty());
     assert_eq!(second.pending_count(), 0);
 }
 
@@ -383,7 +383,7 @@ fn corrupt_plaintext_config_is_reported_and_never_silently_replaced() {
     let text = rendered(&mut workbench, &context);
     assert!(text.contains("本机连接配置损坏"), "corrupt file must be explained: {text}");
     assert!(workbench.onboarding_secrets_empty_for_test());
-    assert!(workbench.snapshot().gateway.is_none());
+    assert!(workbench.snapshot().gateways.is_empty());
     click_label(&mut workbench, &context, "自动准备并连接 Worker");
     assert_eq!(workbench.pending_count(), 0, "corrupt config must not start provisioning");
     assert_eq!(std::fs::read(&path).unwrap(), before, "read/invalid prepare must not rewrite a corrupt file");
@@ -432,7 +432,7 @@ fn partial_recovery_save_failure_blocks_preparation_without_a_request() {
     assert!(text.contains("无法读写本机连接配置"), "save failure was hidden: {text}");
     assert!(!text.contains("配置已保存"));
     assert_eq!(workbench.pending_count(), 0);
-    assert!(workbench.snapshot().gateway.is_none());
+    assert!(workbench.snapshot().gateways.is_empty());
     assert!(root.path().join("ui/connection-settings.sqlite").is_dir());
     assert!(!root.path().join("ui/connection-settings.json").exists());
 }
@@ -502,7 +502,7 @@ fn missing_bundled_helper_explains_package_repair_without_blaming_credentials() 
     assert!(failed.contains("完整程序包") && failed.contains("尚未连接 Linux"), "repair guidance must distinguish a local package failure from remote authentication: {failed}");
     assert!(!failed.contains("synthetic-password") && !failed.contains("synthetic-token"));
     assert!(workbench.onboarding_secrets_empty_for_test());
-    assert!(workbench.snapshot().gateway.is_none());
+    assert!(workbench.snapshot().gateways.is_empty());
     click_label(&mut workbench, &context, "关闭设置");
     let compact = rendered(&mut workbench, &context);
     assert!(compact.contains("完整程序包"), "repair guidance must remain visible outside the modal: {compact}");
@@ -533,8 +533,7 @@ fn snapshot(gateway: Option<GatewayView>) -> AppSnapshot {
         errors: vec![],
         unfinished: 0,
         projects: vec![],
-        gateways: Vec::new(),
-        gateway,
+        gateways: gateway.into_iter().collect(),
         provision_ledger: None,
         remote_sessions: Vec::new(),
         queued_projects: Vec::new(),
@@ -1059,8 +1058,7 @@ fn onboarding_status_uses_current_project_evidence_for_execution_and_admission()
     let mut running = app(&context);
     running.set_snapshot_for_test(AppSnapshot {
         projects: vec![document.clone()],
-        gateways: Vec::new(),
-        gateway: Some(GatewayView {
+        gateways: vec![GatewayView {
             worker_id: "worker-fixture".into(),
             host: "192.0.2.10".into(),
             remote_verified: false,
@@ -1068,7 +1066,7 @@ fn onboarding_status_uses_current_project_evidence_for_execution_and_admission()
             credentials_available: true,
             used_slots: 1,
             artifact_sha256: "c".repeat(64),
-        }),
+        }],
         runs: vec![project_run(id, "running", project_work_detail(id))],
         ..snapshot(None)
     });
@@ -1079,8 +1077,7 @@ fn onboarding_status_uses_current_project_evidence_for_execution_and_admission()
     let mut admitted = app(&context);
     admitted.set_snapshot_for_test(AppSnapshot {
         projects: vec![document],
-        gateways: Vec::new(),
-        gateway: Some(GatewayView {
+        gateways: vec![GatewayView {
             worker_id: "worker-fixture".into(),
             host: "192.0.2.10".into(),
             remote_verified: false,
@@ -1088,7 +1085,7 @@ fn onboarding_status_uses_current_project_evidence_for_execution_and_admission()
             credentials_available: true,
             used_slots: 0,
             artifact_sha256: "c".repeat(64),
-        }),
+        }],
         runs: vec![project_run(id, "done", serde_json::json!({
             "project_work": {"project_id": id},
             "owner_admission": "admitted",
@@ -1104,8 +1101,7 @@ fn onboarding_status_uses_current_project_evidence_for_execution_and_admission()
     let mut incomplete = app(&context);
     incomplete.set_snapshot_for_test(AppSnapshot {
         projects: vec![project_snapshot(id, true)],
-        gateways: Vec::new(),
-        gateway: Some(GatewayView {
+        gateways: vec![GatewayView {
             worker_id: "worker-fixture".into(),
             host: "192.0.2.10".into(),
             remote_verified: false,
@@ -1113,7 +1109,7 @@ fn onboarding_status_uses_current_project_evidence_for_execution_and_admission()
             credentials_available: true,
             used_slots: 1,
             artifact_sha256: "c".repeat(64),
-        }),
+        }],
         runs: vec![project_run(id, "done", serde_json::json!({
             "project_work": {"project_id": id},
             "owner_admission": "admitted",
@@ -1133,7 +1129,6 @@ fn novice_project_card_exposes_wizard_gates_and_hides_internal_controls() {
     workbench.set_snapshot_for_test(AppSnapshot {
         projects: vec![project_snapshot(id, false)],
         gateways: Vec::new(),
-        gateway: None,
         ..snapshot(None)
     });
 
@@ -1175,8 +1170,7 @@ fn novice_project_card_distinguishes_connected_gate_and_active_unknown_admitted_
     let mut connected = app(&context);
     connected.set_snapshot_for_test(AppSnapshot {
         projects: vec![document.clone()],
-        gateways: Vec::new(),
-        gateway: Some(GatewayView {
+        gateways: vec![GatewayView {
             worker_id: "worker-fixture".into(),
             host: "192.0.2.10".into(),
             remote_verified: false,
@@ -1184,7 +1178,7 @@ fn novice_project_card_distinguishes_connected_gate_and_active_unknown_admitted_
             credentials_available: true,
             used_slots: 0,
             artifact_sha256: "c".repeat(64),
-        }),
+        }],
         ..snapshot(None)
     });
     let connected_text = rendered(&mut connected, &context);
@@ -1195,7 +1189,6 @@ fn novice_project_card_distinguishes_connected_gate_and_active_unknown_admitted_
         projects: vec![document.clone()],
         runs: vec![project_run(id, "running", project_work_detail(id))],
         gateways: Vec::new(),
-        gateway: None,
         ..snapshot(None)
     });
     let active_text = rendered(&mut active, &context);
@@ -1209,7 +1202,6 @@ fn novice_project_card_distinguishes_connected_gate_and_active_unknown_admitted_
         projects: vec![document.clone()],
         runs: vec![project_run(id, "unknown", project_work_detail(id))],
         gateways: Vec::new(),
-        gateway: None,
         ..snapshot(None)
     });
     let unknown_text = rendered(&mut unknown, &context);
@@ -1228,7 +1220,6 @@ fn novice_project_card_distinguishes_connected_gate_and_active_unknown_admitted_
             "artifact_dir": artifact_dir,
         }))],
         gateways: Vec::new(),
-        gateway: None,
         ..snapshot(None)
     });
     let admitted_text = rendered(&mut admitted, &context);
@@ -1245,7 +1236,6 @@ fn novice_project_card_distinguishes_connected_gate_and_active_unknown_admitted_
             "owner_admission": "admitted",
         }))],
         gateways: Vec::new(),
-        gateway: None,
         ..snapshot(None)
     });
     let incomplete_text = rendered(&mut incomplete, &context);
@@ -1314,7 +1304,7 @@ fn readiness_unknown_is_not_ready_and_cannot_submit_another_project() {
     assert!(text.contains("不要手动释放或自动重跑"));
     let project_text = readiness_click_submit(&state, &Default::default(), false);
     assert!(project_text.contains("结果未知"));
-    assert_eq!(state.gateway.as_ref().unwrap().used_slots, 1);
+    assert_eq!(state.gateways.iter().find(|g| g.used_slots > 0).unwrap().used_slots, 1);
     assert_eq!(state.runs[0].run.status, "unknown");
 }
 
@@ -1418,7 +1408,6 @@ fn novice_view_hides_project_internals_while_diagnostics_keeps_legacy_controls()
     workbench.set_snapshot_for_test(AppSnapshot {
         projects: vec![project_snapshot(id, true)],
         gateways: Vec::new(),
-        gateway: None,
         ..snapshot(None)
     });
     let ordinary = rendered(&mut workbench, &context);

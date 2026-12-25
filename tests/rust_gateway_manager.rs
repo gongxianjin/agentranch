@@ -92,7 +92,7 @@ fn background_service_loads_pinned_worker_without_starting_transport() {
         std::thread::sleep(Duration::from_millis(10));
     }
     let snapshot=service.snapshot();
-    let gateway=snapshot.gateway.as_ref().expect("configured worker must reach UI snapshot");
+    let gateway=snapshot.gateways.iter().find(|g| g.worker_id=="B").expect("configured worker must reach UI snapshot");
     assert_eq!(gateway.worker_id,"B");
     assert!(!gateway.remote_verified);
     assert!(snapshot.runs.is_empty(),"configuration alone must not dispatch");
@@ -301,8 +301,8 @@ fn snapshot_projects_all_gateways_and_alias_is_least_loaded_ready() {
 
     let snapshot = wait_snapshot(&mut service, |s| s.gateways.len() == 2, "both workers projected");
     assert!(snapshot.gateways.iter().all(|g| g.preflight_passed), "freshly provisioned machines pass the preflight gate");
-    let alias = snapshot.gateway.as_ref().expect("alias stays Some while machines exist");
-    assert_eq!(alias.worker_id, "worker-b", "the least loaded (0 used slots) machine wins the alias");
+    let alias = snapshot.gateways.iter().min_by_key(|g| (g.used_slots, g.worker_id.clone())).expect("a machine is projected while machines exist");
+    assert_eq!(alias.worker_id, "worker-b", "the least loaded (0 used slots) machine wins the UI selection");
     assert_eq!(alias.used_slots, 0);
 
     // Free worker-a: abandoning the unknown run releases its slot, and the
@@ -310,8 +310,8 @@ fn snapshot_projects_all_gateways_and_alias_is_least_loaded_ready() {
     let abandon = service.try_submit(UiCommand::RunAbandon { run_id: run_id.clone(), reason: "别名切换测试".into(), force: false, query_message_id: None }).unwrap();
     assert!(reply(&mut service, abandon).result.is_ok());
     let snapshot = wait_snapshot(&mut service, |s|
-        s.gateway.as_ref().is_some_and(|g| g.worker_id == "worker-a" && g.used_slots == 0),
-        "alias must move to the now least loaded machine");
+        s.gateways.iter().any(|g| g.worker_id == "worker-a" && g.used_slots == 0),
+        "the least loaded machine must move to worker-a after the abandon");
     assert_eq!(snapshot.gateways.len(), 2, "both machines stay projected after the abandon");
     assert!(snapshot.gateways.iter().any(|g| g.worker_id == "worker-b"), "worker-b untouched by worker-a's abandon");
     service.stop();
@@ -342,7 +342,7 @@ fn startup_recovers_registered_workers_and_skips_broken_one_with_diag() {
     assert!(!snapshot.gateways.iter().any(|g| g.worker_id == "worker-b"), "a broken registration is skipped, not fatal");
     assert!(snapshot.errors.iter().any(|e| e.code == "worker_recovery" && e.message.contains("worker-b")),
         "the broken entry must be reported: {:?}", snapshot.errors);
-    let alias = snapshot.gateway.as_ref().expect("a recovered machine is still the projected gateway");
+    let alias = snapshot.gateways.iter().find(|g| g.worker_id == "worker-a").expect("a recovered machine is still projected");
     assert_eq!(alias.worker_id, "worker-a");
     assert!(!alias.preflight_passed, "the alias must not claim a dispatch-ready machine after recovery");
     assert!(service.snapshot().running, "recovery must leave the service fully usable");

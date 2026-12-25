@@ -1201,7 +1201,7 @@ impl Projects {
                     && run.run.detail["project_work"]["project_id"] == project.id
             }).max_by_key(|run| run.run.detail["created_at"].as_u64().unwrap_or(0));
             let active_work = work_run.is_some_and(|run| !matches!(run.run.status.as_str(), "done" | "failed" | "cancelled" | "abandoned"));
-            let can_submit = snapshot.gateway.as_ref().is_some_and(|gateway| gateway.preflight_passed)
+            let can_submit = snapshot.gateways.iter().any(|gateway| gateway.preflight_passed)
                 && project.document.as_ref().is_some_and(|document| document.confirmed)
                 && project.direct.as_ref().is_none_or(|progress| progress.pending_save.is_none())
                 && !active_work;

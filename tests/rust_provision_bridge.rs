@@ -391,7 +391,7 @@ fn blocked_helper_result_maps_to_blocked_and_does_not_create_gateway() {
     let id = service.try_submit(UiCommand::ProvisionWorker { request: request() }).unwrap();
     let result = wait_result(&mut service, id);
     assert!(result.result.is_err());
-    assert!(service.snapshot().gateway.is_none());
+    assert!(service.snapshot().gateways.is_empty());
     service.stop();
 }
 
@@ -405,12 +405,12 @@ fn provisioning_failure_does_not_replace_existing_gateway_snapshot_or_create_sta
     let configure = service.try_submit(UiCommand::GatewayConfigure { config_path }).unwrap();
     assert!(wait_result(&mut service, configure).result.is_ok());
     let before = service.snapshot();
-    assert_eq!(before.gateway.as_ref().map(|gateway|gateway.worker_id.as_str()), Some("B"));
+    assert!(before.gateways.iter().any(|gateway|gateway.worker_id=="B"));
     let provision = service.try_submit(UiCommand::ProvisionWorker { request: request() }).unwrap();
     let error = wait_result(&mut service, provision).result.unwrap_err();
     assert_eq!(error.code, "provision_error");
     let after = service.snapshot();
-    assert_eq!(after.gateway.as_ref().map(|gateway|gateway.worker_id.as_str()), Some("B"));
+    assert!(after.gateways.iter().any(|gateway|gateway.worker_id=="B"));
     assert!(after.runs.is_empty());
     assert!(!root.path().join("ui").join("controller.sqlite").exists());
     service.stop();
@@ -553,7 +553,7 @@ fn worker_routes_provision_failure_to_provision_error_not_real_not_ready() {
     assert_eq!(error.code, "provision_error");
     assert_ne!(error.code, "real_not_ready");
     assert!(!error.next_step.is_empty());
-    assert!(service.snapshot().gateway.is_none());
+    assert!(service.snapshot().gateways.is_empty());
     assert!(!temp.path().join("state").exists());
     service.stop();
 }

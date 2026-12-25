@@ -277,7 +277,7 @@ impl LiveMailbox {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)] pub struct OfferedDecision{pub id:String,pub kind:DecisionKind,pub label:String}
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)] pub struct ApprovalView{pub run_id:String,pub attempt:u32,pub session:String,pub request_id:String,pub generation:u64,pub scope_hash:String,pub expires_at:u64,pub offered:Vec<OfferedDecision>,pub summary:String,pub simulated:bool,pub can_decide:bool}
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)] pub struct GatewayView { pub worker_id:String,pub host:String,pub remote_verified:bool,pub preflight_passed:bool,pub credentials_available:bool,pub used_slots:u32,pub artifact_sha256:String }
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)] pub struct AppSnapshot{pub mode:Mode,pub role:String,pub readiness:Readiness,pub actor:Option<Actor>,pub observed_at:u64,pub running:bool,pub dependencies:Vec<DependencyView>,pub runs:Vec<RunView>,pub nodes:Vec<NodeView>,pub approvals:Vec<ApprovalView>,pub errors:Vec<ServiceError>,pub unfinished:usize,pub projects:Vec<ProjectSnapshot>,#[serde(default)] pub gateways:Vec<GatewayView>,pub gateway:Option<GatewayView>,pub provision_ledger:Option<ProvisionLedger>,#[serde(default)] pub remote_sessions:Vec<super::remote_ledger::RemoteSessionView>,#[serde(default)] pub queued_projects:Vec<String>}
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)] pub struct AppSnapshot{pub mode:Mode,pub role:String,pub readiness:Readiness,pub actor:Option<Actor>,pub observed_at:u64,pub running:bool,pub dependencies:Vec<DependencyView>,pub runs:Vec<RunView>,pub nodes:Vec<NodeView>,pub approvals:Vec<ApprovalView>,pub errors:Vec<ServiceError>,pub unfinished:usize,pub projects:Vec<ProjectSnapshot>,#[serde(default)] pub gateways:Vec<GatewayView>,pub provision_ledger:Option<ProvisionLedger>,#[serde(default)] pub remote_sessions:Vec<super::remote_ledger::RemoteSessionView>,#[serde(default)] pub queued_projects:Vec<String>}
 /// Snapshot/SSE boundary. Skill instruction bodies are needed only to build
 /// the worker's signed frame, which the store reads directly; what leaves this
 /// process is the identity of each injected skill, never the private text of
@@ -405,7 +405,7 @@ fn error(code:&str,message:&str,next:&str)->ServiceError {ServiceError{code:code
 fn stopped()->ServiceError {error("stopped","后台服务已停止；此请求未执行","重新打开服务；关闭窗口不代表取消任务")}
 fn initial(mode:Mode)->AppSnapshot {
  let real=mode==Mode::Real;
- AppSnapshot{mode,role:"controller + local fixture runner".into(),readiness:if real{Readiness::NotReady}else{Readiness::NotStarted},actor:None,observed_at:clock(),running:true,dependencies:vec![DependencyView{id:if real{"real-ports"}else{"local-fixture"}.into(),state:if real{"not_ready"}else{"not_started"}.into(),detail:if real{"真实 AO/Reason/模型尚未接通；不自动回退本地"}else{"本地体验未启动；无真实 AO/Reason/模型"}.into(),source:"explicit configured mode; no external probe".into(),observed_at:0}],runs:vec![],nodes:vec![],approvals:vec![],errors:vec![],unfinished:0,projects:vec![],gateways:vec![],gateway:None,provision_ledger:None,remote_sessions:vec![],queued_projects:vec![]}
+ AppSnapshot{mode,role:"controller + local fixture runner".into(),readiness:if real{Readiness::NotReady}else{Readiness::NotStarted},actor:None,observed_at:clock(),running:true,dependencies:vec![DependencyView{id:if real{"real-ports"}else{"local-fixture"}.into(),state:if real{"not_ready"}else{"not_started"}.into(),detail:if real{"真实 AO/Reason/模型尚未接通；不自动回退本地"}else{"本地体验未启动；无真实 AO/Reason/模型"}.into(),source:"explicit configured mode; no external probe".into(),observed_at:0}],runs:vec![],nodes:vec![],approvals:vec![],errors:vec![],unfinished:0,projects:vec![],gateways:vec![],provision_ledger:None,remote_sessions:vec![],queued_projects:vec![]}
 }
 impl ServiceHandle {
  pub fn spawn(options:ServiceOptions,repaint:Arc<dyn Fn()+Send+Sync>)->Result<Self> { Self::spawn_with_provisioner(options,repaint,Box::new(super::provision::BundledProvisioner)) }
@@ -823,7 +823,6 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
        if project_idle && !busy && (expired || has_history) {
         if let Ok(mut credentials)=shared.credentials.lock(){credentials.clear_worker(worker_id);}
         if gateways.remove(worker_id).is_some(){pool.remove(worker_id);live_buffers.remove(worker_id);fleet.remove(worker_id);}
-        snapshot.gateway=None;
         let _=append_diag(&options.state_dir,"gateway_replaced",&format!("worker={worker_id} session_expired={expired} ledger_idle=true"));
        }
        session_expired=expired;
@@ -1278,7 +1277,11 @@ fn worker(mut options:ServiceOptions,shared:Arc<Shared>,rx:Receiver<Accepted>,tx
    }
    snapshot.projects=p.snapshots();if snapshot.readiness!=Readiness::Ready{for project in &mut snapshot.projects{let blocker="真实节点未通过当前签名 readiness probe/ready；配置有效不等于可派工";if !project.blockers.iter().any(|existing|existing==blocker){project.blockers.push(blocker.into());}project.can_split=false;project.can_start=false;project.can_test=false;project.can_repair=false;}}snapshot.unfinished=runtime.as_ref().map_or_else(||snapshot.runs.iter().filter(|r|r.can_abandon).count(),|_|snapshot.unfinished)+p.unfinished();
   }
-  if !gateways.is_empty() {
+  // Re-project when the fleet has workers OR when the last published list
+  // still carries entries the map no longer has (a replacement removed the
+  // last worker): the empty fleet must be published, not left stale. The old
+  // in-handler alias clearing masked this; B7 removed the alias.
+  if !gateways.is_empty() || !snapshot.gateways.is_empty() {
    let available=|worker_id:&str|shared.credentials.lock().map(|credentials|credentials.is_available_for(worker_id)).unwrap_or(false);
    if let Err(e)=project_gateways(&gateways,&mut snapshot,&available) {push_error(&mut snapshot,error("gateway_snapshot_failed",&e.to_string(),"保留账本并检查实际执行证据"));}
   }
@@ -2222,10 +2225,8 @@ fn submit_confirmed_project_work(
 }
 
 /// Project every prepared worker into the snapshot. `snapshot.gateways` is the
-/// authoritative per-worker list; the legacy single `snapshot.gateway` alias
-/// stays the least-loaded ready worker (used_slots, then worker_id) so the
-/// existing UI and tests keep reading one view. Runs are merged across
-/// managers, each flagged by its own worker's availability.
+/// authoritative per-worker list. Runs are merged across managers, each
+/// flagged by its own worker's availability.
 fn project_gateways(gateways:&std::collections::BTreeMap<String,WorkerGateway>,snapshot:&mut AppSnapshot,available:&dyn Fn(&str)->bool)->Result<()> {
  let mut runs:Vec<RunView>=Vec::new();
  let mut used_total:u32=0;
@@ -2248,7 +2249,6 @@ fn project_gateways(gateways:&std::collections::BTreeMap<String,WorkerGateway>,s
      disabled_reason:Some("SSH执行证据来自同一账本；未确认终态保留名额，不自动重跑".into())}
   }));
  }
- snapshot.gateway=snapshot.gateways.iter().min_by_key(|view|(view.used_slots,view.worker_id.clone())).cloned();
  snapshot.role="direct SSH Manager; config-only, remote not verified".into();
  snapshot.runs=runs;
  snapshot.unfinished=snapshot.runs.iter().filter(|view|!super::store::is_terminal_status(&view.run.status)).count().max(used_total as usize);

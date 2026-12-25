@@ -66,6 +66,6 @@ fn real_manager_renders_worker_onboarding_without_starting_ssh() {
         assert!(page_text.contains(label), "onboarding field missing ({label}): {page_text}");
     }
     assert!(page_text.contains("自动准备并连接 Worker"), "onboarding action missing: {page_text}");
-    assert!(app.snapshot().gateway.is_none());
+    assert!(app.snapshot().gateways.is_empty());
     assert!(app.snapshot().runs.is_empty());
 }

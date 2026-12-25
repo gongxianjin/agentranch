@@ -55,9 +55,9 @@ fn initial_snapshot() -> AppSnapshot {
         unfinished: 0,
         projects: vec![],
         gateways: Vec::new(),
-        gateway: None,
         provision_ledger: None,
         remote_sessions: Vec::new(),
+        queued_projects: Vec::new(),
 }
     }
 

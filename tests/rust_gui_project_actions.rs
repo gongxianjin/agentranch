@@ -672,7 +672,6 @@ fn gate_snapshot(used_a: u32, used_b: u32) -> agentranch::core::service::AppSnap
         unfinished: 0,
         projects: vec![],
         gateways: vec![gateway("worker-a", used_a), gateway("worker-b", used_b)],
-        gateway: None,
         provision_ledger: None,
         remote_sessions: vec![],
         queued_projects: vec![],

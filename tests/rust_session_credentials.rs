@@ -152,7 +152,7 @@ fn close_during_gateway_configure_publication_rejects_install() {
     release.store(true, Ordering::Release);
     let result = wait_for(&mut service, configure).result;
     assert!(result.is_err(), "close must reject GatewayConfigure publication");
-    assert!(service.snapshot().gateway.is_none(), "close must not install a Gateway");
+    assert!(service.snapshot().gateways.is_empty(), "close must not install a Gateway");
     assert!(!root.path().join("ui/manager-diag.log").exists(), "close must not publish configuration diagnostics");
     wait_for_stop(&mut service);
 }
@@ -257,7 +257,7 @@ fn disconnect_waits_for_in_flight_transport_cleanup_without_releasing_unknown_as
     wait_for_stop(&mut service);
     let reply = wait_for(&mut service, dispatch);
     assert_eq!(reply.result.unwrap()["status"], "unknown");
-    assert_eq!(service.snapshot().gateway.as_ref().unwrap().used_slots, 1, "close must retain UNKNOWN assignment");
+    assert_eq!(service.snapshot().gateways.iter().map(|g| g.used_slots).sum::<u32>(), 1, "close must retain UNKNOWN assignment");
 }
 
 #[test]

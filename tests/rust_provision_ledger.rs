@@ -124,7 +124,7 @@ fn restart_recovery_rejects_ambiguous_or_escaped_ledger() {
         gateway_model_token: None, remote_sessions: None,
     };
     let mut service = ServiceHandle::spawn(options, Arc::new(|| {})).unwrap();
-    assert!(service.snapshot().gateway.is_none(), "recovery must never recreate a live gateway");
+    assert!(service.snapshot().gateways.is_empty(), "recovery must never recreate a live gateway");
     assert!(!root.path().join("controller.lock").exists(), "recovery must not open Store/controller lock");
     assert!(!root.path().join("identity.lock").exists(), "recovery must not open identity lock");
     service.stop();
@@ -156,7 +156,7 @@ fn service_startup_recovers_non_secret_ledger_without_claiming_live_connection()
     let ledger = snapshot.provision_ledger.as_ref().expect("valid ledger should be displayed");
     assert_eq!(ledger.host, None);
     assert_eq!(ledger.state, LedgerState::Failed);
-    assert!(snapshot.gateway.is_none(), "historical ledger must not claim live connection");
+    assert!(snapshot.gateways.is_empty(), "historical ledger must not claim live connection");
     service.stop();
 }
 

@@ -254,7 +254,7 @@ fn config_only_gateway_cannot_grant_the_direct_submit_gate() {
     }, Arc::new(|| {})).unwrap();
     let configure = service.try_submit(UiCommand::GatewayConfigure { config_path: gateway_config(root.path()) }).unwrap();
     assert!(wait_for(&mut service, configure).result.is_ok());
-    assert!(!service.snapshot().gateway.as_ref().unwrap().preflight_passed, "config-only must not project Task3 activation");
+    assert!(service.snapshot().gateways.iter().all(|gateway| !gateway.preflight_passed), "config-only must not project Task3 activation");
     let submit = service.try_submit(UiCommand::ProjectWorkSubmit { project_id: id }).unwrap();
     let result = wait_for(&mut service, submit).result.unwrap_err();
     assert_eq!(result.code, "project_work_blocked");
@@ -1120,7 +1120,7 @@ fn abandoned_project_task_stops_blocking_and_resubmits_after_the_worker_is_repre
 
     app.send("worker-provision".into(), UiCommand::ProvisionWorker { request: request() });
     poll_until_settled(&mut app);
-    assert!(app.snapshot().gateway.as_ref().is_some_and(|gateway| gateway.preflight_passed), "re-preparing after abandon must succeed in the same session");
+    assert!(app.snapshot().gateways.iter().any(|gateway| gateway.preflight_passed), "re-preparing after abandon must succeed in the same session");
     let reprepared = paint_text(&mut app, &ctx);
     assert!(reprepared.contains("Worker 已连接，可提交项目"), "re-preparing must reopen submission for the project: {reprepared}");
     assert!(workbench_submit_enabled(&mut app, &ctx, &id), "the abandoned session-local output must not block the resubmission");
@@ -1328,10 +1328,8 @@ fn guidance_novice_list_uses_document_facts_without_promising_worker_readiness()
     ] {
         let mut snapshot = base.clone();
         // Disconnected under the B4 per-worker registry means clearing the
-        // authoritative `gateways` list AND the legacy single-gateway alias
-        // (the alias alone no longer controls the submit gate; B7 removes it).
+        // authoritative `gateways` list; the legacy alias is gone (B7).
         snapshot.gateways = vec![];
-        snapshot.gateway = None;
         // Intentionally retain the confirmed phase: ordinary progress must use
         // the same actual document facts as ordinary detail, not legacy phase.
         match document {
@@ -2049,14 +2047,14 @@ fn offline_recovery_rebuilds_only_the_admitted_files_and_rejects_a_changed_packa
     };
     let progress = snapshot.projects.iter().find(|project| project.id == id).and_then(|project| project.direct.as_ref()).unwrap();
     assert!(progress.pending_save.is_some() && progress.completed.is_empty());
-    assert_eq!(snapshot.gateway.as_ref().unwrap().used_slots, 0);
+    assert_eq!(snapshot.gateways.iter().map(|gateway| gateway.used_slots).sum::<u32>(), 0);
     service.stop();
     drop(service);
     std::fs::rename(&fault, state.join("fault-fixture")).unwrap();
     let mut service = direct_service(root.path(), factory);
     let req = service.try_submit(submit()).unwrap();
     let first = wait_for(&mut service, req).result.unwrap();
-    assert!(service.snapshot().gateway.as_ref().is_none_or(|view| !view.preflight_passed), "restart must not restore a submit-ready gateway");
+    assert!(service.snapshot().gateways.iter().all(|view| !view.preflight_passed), "restart must not restore a submit-ready gateway");
     let dir = Path::new(first["artifact_dir"].as_str().unwrap());
     assert_eq!(std::fs::read(dir.join("index.html")).unwrap(), b"fixture artifact");
     std::fs::write(dir.join("index.html"), b"user edit").unwrap();
@@ -2107,7 +2105,7 @@ fn resume_remaining_steps_after_disconnect_restart_and_explicit_abandonment() {
     let mut service = direct_service(root.path(), factory);
     let prepare = service.try_submit(UiCommand::ProvisionWorker { request: request() }).unwrap();
     assert!(wait_for(&mut service, prepare).result.is_err(), "restart must not bypass a held slot");
-    assert!(service.snapshot().gateway.as_ref().is_none_or(|view| !view.preflight_passed), "restart must not restore a submit-ready gateway");
+    assert!(service.snapshot().gateways.iter().all(|view| !view.preflight_passed), "restart must not restore a submit-ready gateway");
     wait_for_run_status(&mut service, run_id, "unknown");
     abandon_unknown_run(&mut service, run_id);
     activate_direct(&mut service);
@@ -2314,7 +2312,7 @@ fn activated_submit_with_eof_remains_unknown_and_retains_assignment() {
     let run = snapshot.runs.iter().find(|run| run.run.id == result["run_id"]).unwrap();
     assert_eq!(run.run.status, "unknown");
     assert_ne!(run.run.detail["owner_admission"], "admitted");
-    assert_eq!(snapshot.gateway.as_ref().unwrap().used_slots, 1, "unknown run retains its assignment");
+    assert_eq!(snapshot.gateways.iter().map(|gateway| gateway.used_slots).sum::<u32>(), 1, "unknown run retains its assignment");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     service.stop();
 }
@@ -2351,7 +2349,7 @@ fn project_work_submit_clears_expired_credentials_before_dispatch() {
     assert_eq!(result.code, "project_work_blocked");
     assert!(result.message.contains("凭据") || result.message.contains("Worker"), "expired credentials must be explained: {result:?}");
     assert!(service.snapshot().runs.is_empty(), "expired credentials must block before Store dispatch");
-    assert!(!service.snapshot().gateway.as_ref().unwrap().credentials_available, "expired credentials must be cleared synchronously");
+    assert!(service.snapshot().gateways.iter().all(|gateway| !gateway.credentials_available), "expired credentials must be cleared synchronously");
     service.stop();
 }
 
@@ -2433,14 +2431,14 @@ fn abandoned_run_is_finished_work_in_its_own_ledger() {
     let run_id = submit_until_unknown(&mut service, &id);
     let held = wait_for_run_status(&mut service, &run_id, "unknown");
     assert_eq!(held.unfinished, 1, "control: an unknown run is unfinished work");
-    assert_eq!(held.gateway.as_ref().unwrap().used_slots, 1, "control: an unknown run holds its slot");
+    assert_eq!(held.gateways.iter().map(|gateway| gateway.used_slots).sum::<u32>(), 1, "control: an unknown run holds its slot");
     assert!(held.runs[0].can_abandon, "control: an unknown run offers the abandon recovery");
 
     abandon_unknown_run(&mut service, &run_id);
     let abandoned = wait_for_run_status(&mut service, &run_id, "abandoned");
     assert_eq!(abandoned.runs.len(), 1, "the ledger must keep the abandoned run as a record");
     assert!(!abandoned.runs[0].can_abandon, "an abandoned run cannot be abandoned twice");
-    assert_eq!(abandoned.gateway.as_ref().unwrap().used_slots, 0, "an abandoned run holds no slot");
+    assert_eq!(abandoned.gateways.iter().map(|gateway| gateway.used_slots).sum::<u32>(), 0, "an abandoned run holds no slot");
     assert_eq!(abandoned.unfinished, 0, "an abandoned run is finished work, not unfinished: {:?}", abandoned.runs[0].run.status);
     service.stop();
 }
@@ -2626,9 +2624,9 @@ fn abandoning_the_unknown_run_lets_the_worker_be_reprepared_in_the_same_session(
     assert!(replaced[0].contains("ledger_idle=true") && replaced[0].contains("session_expired=false"), "the replacement after abandon must be recorded as ledger-idle: {replaced:?}");
     let snapshot = service.snapshot();
     assert!(snapshot.runs.is_empty(), "the re-prepared Worker starts a fresh isolated ledger: {:?}", snapshot.runs.iter().map(|view| &view.run.status).collect::<Vec<_>>());
-    assert_eq!(snapshot.gateway.as_ref().unwrap().used_slots, 0, "an abandoned run holds no slot");
+    assert_eq!(snapshot.gateways.iter().map(|gateway| gateway.used_slots).sum::<u32>(), 0, "an abandoned run holds no slot");
     assert_eq!(snapshot.unfinished, 0, "an abandoned run is finished work");
-    assert!(snapshot.gateway.as_ref().unwrap().preflight_passed);
+    assert!(snapshot.gateways.iter().any(|gateway| gateway.preflight_passed));
 
     let again = service.try_submit(UiCommand::ProjectWorkSubmit { project_id: id.clone() }).unwrap();
     let again = wait_for(&mut service, again).result.unwrap();

@@ -844,7 +844,6 @@ fn b6_snapshot(gateways: Vec<GatewayView>) -> AppSnapshot {
         unfinished: 0,
         projects: vec![],
         gateways,
-        gateway: None,
         provision_ledger: None,
         remote_sessions: vec![],
         queued_projects: vec![],

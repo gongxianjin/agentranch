@@ -46,9 +46,9 @@ fn snapshot(observed_at: u64) -> AppSnapshot {
         unfinished: 0,
         projects: vec![],
         gateways: Vec::new(),
-        gateway: None,
         provision_ledger: None,
         remote_sessions: Vec::new(),
+        queued_projects: Vec::new(),
 }
     }
 

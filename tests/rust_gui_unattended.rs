@@ -214,8 +214,8 @@ fn unattended_gui_reaches_admitted_deliverable() {
 
     // 1) Provision through the real wizard (worker deploy + remote preflight).
     assert!(provision_through_wizard(&mut app, &ctx), "provisioning button reachable");
-    assert!(wait_snapshot(&mut app, &ctx, 900, |s| s.gateway.as_ref().is_some_and(|g| g.preflight_passed)),
-        "real provisioning must pass preflight: {:?}", app.snapshot().gateway);
+    assert!(wait_snapshot(&mut app, &ctx, 900, |s| s.gateways.iter().any(|g| g.preflight_passed)),
+        "real provisioning must pass preflight: {:?}", app.snapshot().gateways);
 
     // 2) Create the project: type the name into the project-name field, click the
     //    rail "新建项目".

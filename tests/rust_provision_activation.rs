@@ -126,7 +126,7 @@ fn activation_diagnostic_write_failure_does_not_publish_gateway_or_credentials()
     let id = service.try_submit(UiCommand::ProvisionWorker { request: request() }).unwrap();
     let result = reply(&mut service, id).result;
     assert!(result.is_err(), "activation must fail when its durable diagnostic cannot be written");
-    assert!(service.snapshot().gateway.is_none(), "diagnostic failure must not publish a Gateway");
+    assert!(service.snapshot().gateways.is_empty(), "diagnostic failure must not publish a Gateway");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     service.stop();
 }
@@ -150,14 +150,19 @@ fn expired_session_reprepare_failure_does_not_keep_an_old_submit_ready_gateway()
     now.store(2_801, Ordering::SeqCst);
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        if service.snapshot().gateway.as_ref().is_some_and(|gateway| !gateway.credentials_available) { break; }
-        assert!(Instant::now() < deadline, "expired credentials must invalidate the published Gateway");
+        if service.snapshot().gateways.iter().any(|gateway| !gateway.credentials_available) { break; }
+        assert!(Instant::now() < deadline, "expired credentials must invalidate the published gateway");
         std::thread::sleep(Duration::from_millis(5));
     }
     let second = service.try_submit(UiCommand::ProvisionWorker { request: request() }).unwrap();
     assert!(reply(&mut service, second).result.is_err());
-    let snapshot = service.snapshot();
-    assert!(snapshot.gateway.is_none(), "failed reprepare must not leave an expired Gateway snapshot");
+    // The fleet removal converges at the loop-tail projection, one tick after
+    // the failure receipt; the legacy alias was cleared in-handler (removed B7).
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !service.snapshot().gateways.is_empty() {
+        assert!(Instant::now() < deadline, "failed reprepare must not leave an expired gateway snapshot: {:?}", service.snapshot().gateways);
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     service.stop();
 }
@@ -186,8 +191,8 @@ fn expired_session_allows_same_manager_to_start_a_new_provisioning_attempt() {
     now.store(2_801, Ordering::SeqCst);
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        if service.snapshot().gateway.as_ref().is_some_and(|gateway| !gateway.credentials_available) { break; }
-        assert!(Instant::now() < deadline, "expired credentials must invalidate the published Gateway");
+        if service.snapshot().gateways.iter().any(|gateway| !gateway.credentials_available) { break; }
+        assert!(Instant::now() < deadline, "expired credentials must invalidate the published gateway");
         std::thread::sleep(Duration::from_millis(5));
     }
 
@@ -226,7 +231,7 @@ fn close_during_post_validation_publication_does_not_publish_gateway_or_credenti
     release.store(true, Ordering::Release);
     let result = reply(&mut service, id).result;
     assert!(result.is_err(), "close must reject post-validation publication");
-    assert!(service.snapshot().gateway.is_none(), "close must not publish a Gateway");
+    assert!(service.snapshot().gateways.is_empty(), "close must not publish a Gateway");
     assert!(!root.path().join("ui/manager-diag.log").exists(), "close must not publish activation diagnostics");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
@@ -246,7 +251,7 @@ fn close_during_blocking_pass_does_not_publish_gateway_or_credentials() {
     release.store(true,Ordering::Release);
     let result=reply(&mut service,id).result;
     assert!(result.is_err(), "PASS arriving after close must be rejected");
-    assert!(service.snapshot().gateway.is_none(), "close must not publish a Gateway");
+    assert!(service.snapshot().gateways.is_empty(), "close must not publish a Gateway");
     assert!(!root.path().join("ui/manager-diag.log").exists(), "close must not publish activation diagnostics");
     assert_eq!(calls.load(Ordering::SeqCst),1);
 }
@@ -257,7 +262,7 @@ fn provisioning_success_activates_generated_gateway_before_receipt_without_dispa
     let id=service.try_submit(UiCommand::ProvisionWorker{request:request()}).unwrap();
     let result=reply(&mut service,id).result.unwrap();
     assert_eq!(result["state"],"worker_preflight"); assert_eq!(result["remote_verified"],false);
-    let snapshot=service.snapshot();let gateway=snapshot.gateway.as_ref().expect("success receipt must publish gateway");
+    let snapshot=service.snapshot();let gateway=snapshot.gateways.iter().find(|g| g.worker_id=="worker-b").expect("success receipt must publish gateway");
     assert_eq!(gateway.worker_id,"worker-b");assert_eq!(gateway.host,"192.0.2.10");assert_eq!(gateway.used_slots,0);
     assert!(!gateway.remote_verified);assert!(snapshot.runs.is_empty());assert_eq!(calls.load(Ordering::SeqCst),1);
     assert_eq!(snapshot.provision_ledger.as_ref().map(|ledger| ledger.state.clone()), Some(agentranch::core::provision_ledger::LedgerState::Preflight), "success snapshot must publish the persisted preflight ledger");
@@ -273,7 +278,7 @@ fn preflight_fact_is_current_session_only_and_clears_on_manager_restart() {
     let id = service.try_submit(UiCommand::ProvisionWorker { request: request() }).unwrap();
     assert!(reply(&mut service, id).result.is_ok());
     let activated = service.snapshot();
-    let gateway = activated.gateway.as_ref().expect("activated Gateway missing");
+    let gateway = activated.gateways.iter().find(|g| g.preflight_passed).expect("activated gateway missing");
     assert!(gateway.preflight_passed, "successful activation must project the session preflight fact");
     assert!(!gateway.remote_verified, "preflight must not imply remote verification");
     service.stop();
@@ -283,7 +288,7 @@ fn preflight_fact_is_current_session_only_and_clears_on_manager_restart() {
         Arc::new(|| {}),
         Box::new(FixtureProvisioner { bundle: root.path().join("not-used"), mutation: "", calls: Arc::new(AtomicUsize::new(0)) }),
     ).unwrap();
-    assert!(restarted.snapshot().gateway.is_none(), "session preflight fact must not survive manager restart");
+    assert!(restarted.snapshot().gateways.iter().all(|g| !g.preflight_passed), "session preflight fact must not survive manager restart");
     restarted.stop();
 }
 
@@ -293,7 +298,7 @@ fn activation_rejects_untrusted_or_inconsistent_configs_before_store_creation() 
         let root=tempfile::tempdir().unwrap();let(mut service,_)=service(root.path(),mutation);
         let id=service.try_submit(UiCommand::ProvisionWorker{request:request()}).unwrap();
         let result=reply(&mut service,id).result;
-        assert!(result.is_err(),"accepted {mutation}");assert!(service.snapshot().gateway.is_none(),"activated {mutation}");
+        assert!(result.is_err(),"accepted {mutation}");assert!(service.snapshot().gateways.is_empty(),"activated {mutation}");
         let parent=root.path().join("ui/provisioning");
         for entry in std::fs::read_dir(parent).unwrap() { assert!(!entry.unwrap().path().join("controller-state").exists(),"Store created for {mutation}"); }
         assert!(!root.path().join("bundle/escaped-state").exists());service.stop();
@@ -321,7 +326,7 @@ fn activation_failure_replaces_pending_ledger_with_safe_failed_state() {
         Some(agentranch::core::provision_ledger::safe_failure_next_step())
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert!(service.snapshot().gateway.is_none());
+    assert!(service.snapshot().gateways.is_empty());
     service.stop();
 }
 
@@ -331,12 +336,12 @@ fn one_time_ledger_write_failure_can_retry_without_publishing_stale_session() {
     let (mut service, calls) = service(root.path(), "ledger_write_failure_once");
     let first = service.try_submit(UiCommand::ProvisionWorker { request: request() }).unwrap();
     assert!(reply(&mut service, first).result.is_err());
-    assert!(service.snapshot().gateway.is_none());
+    assert!(service.snapshot().gateways.is_empty());
     std::fs::remove_dir(root.path().join("ui/provisioning-ledger.json")).unwrap();
 
     let second = service.try_submit(UiCommand::ProvisionWorker { request: request() }).unwrap();
     assert!(reply(&mut service, second).result.is_ok(), "retry after isolated ledger fault must activate: {:?}", service.snapshot());
-    assert!(service.snapshot().gateway.is_some());
+    assert!(!service.snapshot().gateways.is_empty());
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     service.stop();
 }
@@ -348,7 +353,7 @@ fn ledger_write_failure_rolls_back_gateway_preflight_and_session_credentials() {
     let id = service.try_submit(UiCommand::ProvisionWorker { request: request() }).unwrap();
     let result = reply(&mut service, id).result;
     assert!(result.is_err(), "ledger failure must reject activation");
-    assert!(service.snapshot().gateway.is_none(), "ledger failure must not publish Gateway");
+    assert!(service.snapshot().gateways.is_empty(), "ledger failure must not publish Gateway");
     let dispatch = service.try_submit(UiCommand::GatewayDispatchProject {
         worker_id: "worker-b".into(),
         doc_path: root.path().join("missing-design.md"),
