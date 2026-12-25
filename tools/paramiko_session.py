@@ -231,6 +231,28 @@ def _os_exit(code: int) -> None:
     os._exit(code)
 
 
+def relay_stdin_to_channel(stdin, channel) -> None:
+    """Forward local keystrokes to the remote PTY as they arrive.
+
+    read1 is load-bearing: BufferedReader.read(n) blocks until n bytes or
+    EOF, so interactive keystrokes (tens of bytes each) would sit in the
+    buffer, unforwarded, until 4KiB accumulated — the session looks alive
+    (output streams fine) but never hears input.
+    """
+    while True:
+        data = stdin.read1(4096)
+        if not data:
+            try:
+                channel.shutdown_write()
+            except Exception:
+                pass
+            return
+        try:
+            channel.sendall(data)
+        except Exception:
+            return
+
+
 def _relay_pty(client, command: str, cols: int, rows: int, watch_session: str | None = None) -> None:
     if watch_session:
         _arm_pane_watcher(client, watch_session)
@@ -274,18 +296,7 @@ def _relay_pty(client, command: str, cols: int, rows: int, watch_session: str | 
     reader = threading.Thread(target=pump_out, daemon=True)
     reader.start()
     try:
-        while True:
-            data = sys.stdin.buffer.read(4096)
-            if not data:
-                try:
-                    channel.shutdown_write()
-                except Exception:
-                    pass
-                break
-            try:
-                channel.sendall(data)
-            except Exception:
-                break
+        relay_stdin_to_channel(sys.stdin.buffer, channel)
     except Exception:
         pass
     # Channel closed while stdin still open: the reader thread owns exit.

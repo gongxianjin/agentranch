@@ -6,9 +6,11 @@ following the established tools-helper test convention (no sys.path games).
 """
 
 import importlib.util
+import io
 import json
 import pathlib
 import struct
+import threading
 import time
 import unittest
 
@@ -69,6 +71,113 @@ class ReadFrameTests(unittest.TestCase):
         meta["resume"] = "resume"
         with self.assertRaises(ValueError):
             helper.read_frame(io.BytesIO(frame(helper, meta)))
+
+
+class StdinRelayTests(unittest.TestCase):
+    """The interactive input relay must forward keystrokes as they arrive.
+
+    A live session pipe never EOFs and keystrokes trickle in tens of bytes;
+    BufferedReader.read(n) blocks until n bytes or EOF, so a read(n)-based
+    relay strands the user's input in the helper's buffer while output keeps
+    streaming — exactly the "session alive, input never arrives" failure.
+    """
+
+    class BlockingPipe(io.RawIOBase):
+        """Mimics a blocking OS pipe: readinto blocks until bytes arrive;
+        closing the writer side means EOF."""
+
+        def __init__(self):
+            self.chunks = []
+            self.lock = threading.Lock()
+            self.avail = threading.Semaphore(0)
+            self.eof = False
+
+        def readable(self):
+            return True
+
+        def push(self, data):
+            with self.lock:
+                self.chunks.append(data)
+            self.avail.release()
+
+        def close_writer(self):
+            self.eof = True
+            self.avail.release()
+
+        def readinto(self, buffer):
+            self.avail.acquire()  # blocks like a real pipe read
+            if self.eof and not self.chunks:
+                return 0
+            with self.lock:
+                data = self.chunks.pop(0)
+            view = memoryview(buffer)[: len(data)]
+            view[:] = data
+            return len(data)
+
+    class RecordingChannel:
+        def __init__(self):
+            self.sent = []
+            self.shutdown = False
+
+        def sendall(self, data):
+            self.sent.append(bytes(data))
+
+        def shutdown_write(self):
+            self.shutdown = True
+
+    def test_interactive_keystrokes_forward_promptly_without_full_chunk(self):
+        helper = load_helper()
+        raw = self.BlockingPipe()
+        channel = self.RecordingChannel()
+        relay = threading.Thread(
+            target=helper.relay_stdin_to_channel,
+            args=(io.BufferedReader(raw), channel),
+            daemon=True,
+        )
+        relay.start()
+
+        # One keystroke-sized write on a pipe that never EOFs. The relay has
+        # ~2s to forward it; a read(n)-based relay cannot do this in principle.
+        raw.push(b"echo ok-MARK-17b\n")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not channel.sent:
+            time.sleep(0.02)
+        self.assertEqual(
+            channel.sent, [b"echo ok-MARK-17b\n"],
+            "keystroke-sized input must be forwarded without waiting for a "
+            f"full chunk; forwarded so far: {channel.sent!r}",
+        )
+
+        # EOF (helper stdin closed by the manager) ends the input side with
+        # the write half of the channel shut down, mirroring the old contract.
+        raw.close_writer()
+        relay.join(2.0)
+        self.assertFalse(relay.is_alive(), "relay must end at stdin EOF")
+        self.assertTrue(channel.shutdown, "stdin EOF must shutdown_write the channel")
+
+    def test_second_keystroke_forwards_without_waiting_either(self):
+        helper = load_helper()
+        raw = self.BlockingPipe()
+        channel = self.RecordingChannel()
+        relay = threading.Thread(
+            target=helper.relay_stdin_to_channel,
+            args=(io.BufferedReader(raw), channel),
+            daemon=True,
+        )
+        relay.start()
+        raw.push(b"echo one\n")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not channel.sent:
+            time.sleep(0.02)
+        self.assertEqual(channel.sent, [b"echo one\n"])
+        raw.push(b"echo two\n")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and len(channel.sent) < 2:
+            time.sleep(0.02)
+        self.assertEqual(channel.sent, [b"echo one\n", b"echo two\n"])
+        raw.close_writer()
+        relay.join(2.0)
+        self.assertFalse(relay.is_alive())
 
 
 class TmuxWrapTests(unittest.TestCase):
