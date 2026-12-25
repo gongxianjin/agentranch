@@ -100,6 +100,11 @@ pub struct Progress {
     /// submission. `None` on legacy checkpoints written before the pin.
     #[serde(default, skip_serializing_if="Option::is_none")]
     pub document: Option<super::project_work::ConfirmedDocument>,
+    /// 项目→worker 钉定（B2）：与 active 同批次落盘（先于 start 帧离开 Manager）。
+    /// `None` 于旧检查点与未钉定进度；不 bump CONTRACT_VERSION——旧 JSON 经
+    /// serde default 读成 None。
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub pinned_worker: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -361,6 +366,7 @@ impl Progress {
             project_requests: 0,
             contract_version: CONTRACT_VERSION,
             document: Some(document.clone()),
+            pinned_worker: None,
         }
     }
 
@@ -793,7 +799,7 @@ mod tests {
             }],
             active: None, pending_save: None, artifact_dir: None, artifact_files: vec![],
             failed: None, step_attempts: BTreeMap::new(), previous_failure_code: None,
-            project_requests: 0, contract_version: 0, document: None,
+            project_requests: 0, contract_version: 0, document: None, pinned_worker: None,
         };
         projects.save_direct(&id, old).unwrap();
         let loaded = Progress::load(&projects, &id, &confirmed).unwrap();
@@ -815,5 +821,73 @@ mod tests {
             retrying.begin_step(true).unwrap();
         }
         assert!(retrying.begin_step(true).is_err(), "manual retries still consume the project request budget");
+    }
+
+    // B2: 项目→worker 钉定走 Progress 自身的持久化批次；save_direct/load 是
+    // pub(super) 缝，这里就是它们的既有 fixture 所在地。
+    fn confirmed_project(root: &std::path::Path) -> (Projects, String, ConfirmedDocument) {
+        use super::super::projects::Projects;
+        use crate::core::service::UiCommand;
+        let mut projects = Projects::open(root).unwrap();
+        let id = projects.command(UiCommand::ProjectCreate { name: "pin".into() }).unwrap()["id"]
+            .as_str().unwrap().to_owned();
+        let path = root.join("design.md");
+        std::fs::write(&path, "# pin\n\n| 文件 | 职责 |\n| --- | --- |\n| index.html | 页面 |\n").unwrap();
+        projects.command(UiCommand::ProjectImport { project_id: id.clone(), path }).unwrap();
+        let document = projects.snapshots().into_iter().find(|project| project.id == id).unwrap().document.unwrap();
+        projects.command(UiCommand::ProjectConfirm {
+            project_id: id.clone(), version: document.version, sha256: document.sha256.clone(),
+        }).unwrap();
+        let confirmed = projects.confirmed_document(&id).unwrap();
+        (projects, id, confirmed)
+    }
+
+    #[test]
+    fn pinned_worker_round_trips_through_save_and_load() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut projects, id, confirmed) = confirmed_project(root.path());
+        let mut progress = Progress::fresh(&confirmed, propose_plan(&confirmed.text));
+        progress.pinned_worker = Some("worker-a".into());
+        projects.save_direct(&id, progress).unwrap();
+        let loaded = Progress::load(&projects, &id, &confirmed).unwrap();
+        assert_eq!(loaded.pinned_worker.as_deref(), Some("worker-a"), "the pin rides the same persisted checkpoint");
+    }
+
+    #[test]
+    fn legacy_progress_json_without_pin_still_loads() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut projects, id, confirmed) = confirmed_project(root.path());
+        // 旧检查点 JSON 没有 pinned_worker 键：serde default 必须把它读成 None。
+        let legacy = serde_json::json!({
+            "version": confirmed.version, "sha256": confirmed.sha256,
+            "plan": [{"path": "index.html", "responsibility": "页面"}],
+            "completed": [], "active": null, "pending_save": null,
+            "artifact_dir": null, "artifact_files": [],
+            "project_requests": 0, "contract_version": CONTRACT_VERSION,
+        });
+        let parsed: Progress = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.pinned_worker, None);
+        // 落盘路径同理：未钉定的进度写出的 JSON 不含该键（skip_serializing_if），load 照常成功。
+        let unmarked = Progress::fresh(&confirmed, propose_plan(&confirmed.text));
+        projects.save_direct(&id, unmarked).unwrap();
+        let loaded = Progress::load(&projects, &id, &confirmed).unwrap();
+        assert_eq!(loaded.pinned_worker, None);
+    }
+
+    #[test]
+    fn pin_persisted_before_active_dispatch_can_leave() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut projects, id, confirmed) = confirmed_project(root.path());
+        let mut progress = Progress::fresh(&confirmed, propose_plan(&confirmed.text));
+        // 钉定与 active 同批次落盘：先于 start 帧离开 Manager 的持久化不变量。
+        // 服务层的提交批次即 begin_step → active=Some → save_direct（service.rs:1549-1550）。
+        progress.pinned_worker = Some("worker-a".into());
+        progress.begin_step(false).unwrap();
+        progress.active = Some("step-1".into());
+        assert!(progress.active.is_some());
+        projects.save_direct(&id, progress).unwrap();
+        let loaded = Progress::load(&projects, &id, &confirmed).unwrap();
+        assert_eq!(loaded.pinned_worker.as_deref(), Some("worker-a"));
+        assert!(loaded.active.is_some(), "pin and active land in the same persisted batch");
     }
 }
