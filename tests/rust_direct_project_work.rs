@@ -534,7 +534,9 @@ fn collected_receipt_includes_all_preceding_live_text_in_one_ui_poll() {
 #[cfg(feature = "gui")]
 fn paint_text(app: &mut desktop::Workbench, ctx: &eframe::egui::Context) -> String {
     use eframe::egui;
-    let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200., 2600.))), ..Default::default() }, |ui| {
+    // 6000 而不是 2600：折叠展开后 SSE 卡片位置靠下，页面矮了下半段
+    // （正文滚动区、错误行）会被 ScrollArea 剔除而不产生文本。
+    let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200., 6000.))), ..Default::default() }, |ui| {
         egui::CentralPanel::default().show(ui, |ui| app.show(ui));
     });
     output.textures_delta.clear();
@@ -549,6 +551,37 @@ fn paint_text(app: &mut desktop::Workbench, ctx: &eframe::egui::Context) -> Stri
     for shape in output.shapes {collect(&shape.shape, &mut text);}
     text
 }
+/// 模拟用户点击整页（Workbench）里的文字标签；折叠 IA 下输出区收进
+/// 「运行详情」，终态后默认收起，需点击展开才能读到 SSE 卡片。
+#[cfg(feature = "gui")]
+fn click_text(app: &mut desktop::Workbench, ctx: &eframe::egui::Context, label: &str) {
+    use eframe::egui;
+    // animation_time = 0：测试帧 input.time 不前进，折叠展开动画停在
+    // openness 0 会把折叠体整段剔除；置 0 直接呈现动画结束后的状态。
+    ctx.all_styles_mut(|style| style.animation_time = 0.0);
+    let raw = |events: Vec<egui::Event>| egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200., 6000.))), events, ..Default::default() };
+    let mut output = ctx.run_ui(raw(vec![]), |ui| {
+        egui::CentralPanel::default().show(ui, |ui| app.show(ui));
+    });
+    output.textures_delta.clear();
+    if shapes_contain(&output, "模型实时输出（SSE）") { return; } // 已展开，避免点回收起
+    let position = output.shapes.iter().find_map(|shape| label_center(&shape.shape, label))
+        .unwrap_or_else(|| panic!("label did not render: {label}"));
+    for pressed in [true, false] {
+        let mut output = ctx.run_ui(raw(vec![
+            egui::Event::PointerMoved(position),
+            egui::Event::PointerButton {
+                pos: position,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            },
+        ]), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| app.show(ui));
+        });
+        output.textures_delta.clear();
+    }
+}
 #[cfg(feature = "gui")]
 #[test]
 fn workbench_paints_actual_text_before_final_receipt_and_keeps_it_after_completion_or_disconnect() {
@@ -558,6 +591,7 @@ fn workbench_paints_actual_text_before_final_receipt_and_keeps_it_after_completi
         let (service, id) = streaming_service(root.path(), release.clone(), fail);
         let ctx = eframe::egui::Context::default();
         let mut app = desktop::Workbench::from_service(service, &ctx, root.path().join("ui").display().to_string());
+        app.set_page_for_test(desktop::Page::Projects); // 四页 IA：项目详情在项目页
         app.send(format!("work-submit:{id}"), UiCommand::ProjectWorkSubmit {project_id:id});
         let deadline = Instant::now() + Duration::from_secs(3);
         let first = loop {
@@ -606,6 +640,7 @@ fn live_result_materialization_error_does_not_replace_published_task_completion(
     std::fs::write(state.join("artifacts"), b"local materialization fault fixture").unwrap();
     let ctx = eframe::egui::Context::default();
     let mut app = desktop::Workbench::from_service(service, &ctx, state.display().to_string());
+    app.set_page_for_test(desktop::Page::Projects); // 四页 IA：项目详情在项目页
     app.send(format!("work-submit:{id}"), UiCommand::ProjectWorkSubmit { project_id: id.clone() });
     let deadline = Instant::now() + Duration::from_secs(5);
     let snapshot = loop {
@@ -625,6 +660,8 @@ fn live_result_materialization_error_does_not_replace_published_task_completion(
     );
     assert_eq!((done, reserved), (1, 0), "display repair must not change Store completion/release");
     assert_eq!(app.receipt_count(), 1);
+    // 折叠 IA：终态后「运行详情」默认收起，用户点击一次即可展开读 SSE 卡片。
+    click_text(&mut app, &ctx, "运行详情");
     let text = paint_text(&mut app, &ctx);
     assert!(text.contains("project_work_blocked"), "actual Service command error was not retained: {text}");
     assert!(text.contains("首段 <html>第二段</html>"), "operation error lost received body: {text}");
@@ -649,6 +686,7 @@ fn model_finished_keeps_submit_disabled_and_store_assignment_reserved_until_fina
     let db = rusqlite::Connection::open_with_flags(ledger.output_dir.unwrap().join("controller-state/controller.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let ctx = eframe::egui::Context::default();
     let mut app = desktop::Workbench::from_service(service, &ctx, root.path().join("ui").display().to_string());
+    app.set_page_for_test(desktop::Page::Projects); // 四页 IA：项目详情（SSE/提交按钮/任务恢复）在项目页，终端页是默认页
     app.send(format!("work-submit:{id}"), UiCommand::ProjectWorkSubmit {project_id:id.clone()});
     let deadline = Instant::now() + Duration::from_secs(3);
     let text = loop {
@@ -745,8 +783,11 @@ fn activity_is_visible_before_document_controls_in_ordinary_project_page() {
     let mut out=ctx.run_ui(eframe::egui::RawInput {screen_rect:Some(eframe::egui::Rect::from_min_size(eframe::egui::Pos2::ZERO,eframe::egui::vec2(1200.,900.))),..Default::default()},|ui| {projects.show(ui,&snapshot,&desktop::pending::Pending::default(),&[],false);});
     out.textures_delta.clear();
     let at=|label:&str|out.shapes.iter().find_map(|s|match &s.shape {eframe::egui::epaint::Shape::Text(t) if t.galley.job.text==label=>Some(t.pos.y),_=>None}).expect(label);
-    assert!(at("模型实时输出（SSE）")<at("定稿设计文档"),"activity cannot hide beneath import/preview controls");
-    assert!(at("模型实时输出（SSE）")<900.);
+    // 单列流后的活动不变量：「现在做」执行线在导入/预览控件之上且首屏可见；
+    // 实时正文收进「运行详情」折叠，有活跃任务时默认展开（begin_live 活跃）。
+    assert!(at("现在做")<at("定稿设计文档"),"activity cannot hide beneath import/preview controls");
+    assert!(at("现在做")<900.,"live status must sit above the fold");
+    at("模型实时输出（SSE）"); // 折叠已展开：正文可读；位置随规格让位于单列流
     service.stop();
 }
 #[cfg(feature = "gui")]
@@ -874,6 +915,7 @@ fn final_done_guidance_does_not_change_barrier_authority() {
     ).unwrap();
     let ctx = eframe::egui::Context::default();
     let mut app = desktop::Workbench::from_service(service, &ctx, root.path().join("ui").display().to_string());
+    app.set_page_for_test(desktop::Page::Projects); // 四页 IA：项目详情（SSE/提交按钮/任务恢复）在项目页，终端页是默认页
     app.send(format!("work-submit:{id}"), UiCommand::ProjectWorkSubmit { project_id: id.clone() });
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
@@ -915,6 +957,7 @@ fn error_then_unknown_guidance_is_not_failed() {
     let (service, id) = streaming_service(root.path(), release, true);
     let ctx = eframe::egui::Context::default();
     let mut app = desktop::Workbench::from_service(service, &ctx, root.path().join("ui").display().to_string());
+    app.set_page_for_test(desktop::Page::Projects); // 四页 IA：项目详情（SSE/提交按钮/任务恢复）在项目页，终端页是默认页
     app.send(format!("work-submit:{id}"), UiCommand::ProjectWorkSubmit { project_id: id });
     let deadline = Instant::now() + Duration::from_secs(3);
     while app.pending_count() > 0 {
@@ -932,6 +975,99 @@ fn error_then_unknown_guidance_is_not_failed() {
 #[cfg(feature = "gui")]
 fn paint_projects_text(projects: &mut desktop::projects::Projects, snapshot: &agentranch::core::service::AppSnapshot) -> String {
     paint_projects(projects, snapshot).0
+}
+
+/// 折叠 IA 的测试展开：「运行详情」在产品里只对活跃任务默认展开；
+/// 这些测试需要在任意已发布终态下读到投影。模拟用户点击折叠头展开
+/// （egui 折叠 Id 与父 Ui 作用域绑定，无法在测试里按 id_salt 直接预置状态）。
+/// 已展开时不点击（如运行中默认展开，再点会把折叠收回去）。
+/// 另外两件事让单帧测试看到展开后的真实内容：
+/// 1. `animation_time = 0`：测试帧的 input.time 不前进，折叠展开动画会
+///    永远停在 openness 0，折叠体整段被剔除；置 0 后 egui 直接返回终值
+///    （即动画结束后的最终状态）。
+/// 2. 画面高 6000：折叠展开后 SSE 卡片位置靠下，画面矮了会被 ScrollArea
+///    剔除下半段文本。
+#[cfg(feature = "gui")]
+fn click_run_details(
+    projects: &mut desktop::projects::Projects,
+    snapshot: &agentranch::core::service::AppSnapshot,
+    ctx: &eframe::egui::Context,
+) {
+    ctx.all_styles_mut(|style| style.animation_time = 0.0);
+    let raw = |events: Vec<eframe::egui::Event>| eframe::egui::RawInput {
+        screen_rect: Some(eframe::egui::Rect::from_min_size(eframe::egui::Pos2::ZERO, eframe::egui::vec2(1200., 6000.))),
+        events, ..Default::default()
+    };
+    let mut output = ctx.run_ui(raw(vec![]), |ui| {
+        projects.show(ui, snapshot, &desktop::pending::Pending::default(), &[], false);
+    });
+    output.textures_delta.clear();
+    if shapes_contain(&output, "模型实时输出（SSE）") { return; } // 已展开
+    let position = output.shapes.iter().find_map(|shape| label_center(&shape.shape, "运行详情"))
+        .expect("运行详情 fold header did not render");
+    for pressed in [true, false] {
+        let mut output = ctx.run_ui(raw(vec![
+            eframe::egui::Event::PointerMoved(position),
+            eframe::egui::Event::PointerButton {
+                pos: position,
+                button: eframe::egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            },
+        ]), |ui| {
+            projects.show(ui, snapshot, &desktop::pending::Pending::default(), &[], false);
+        });
+        output.textures_delta.clear();
+    }
+}
+
+/// `paint_projects_frame` 每次新建 ctx（默认收起语义被其他测试依赖）；
+/// 这里复制其绘制与按钮读取，但先模拟点击展开「运行详情」。
+#[cfg(feature = "gui")]
+fn paint_projects_expanded(
+    projects: &mut desktop::projects::Projects,
+    snapshot: &agentranch::core::service::AppSnapshot,
+) -> (String, bool) {
+    let ctx = eframe::egui::Context::default();
+    click_run_details(projects, snapshot, &ctx);
+    let mut output = ctx.run_ui(
+        eframe::egui::RawInput {
+            screen_rect: Some(eframe::egui::Rect::from_min_size(eframe::egui::Pos2::ZERO, eframe::egui::vec2(1200., 6000.))),
+            ..Default::default()
+        },
+        |ui| {
+            projects.show(ui, snapshot, &desktop::pending::Pending::default(), &[], false);
+        },
+    );
+    output.textures_delta.clear();
+    fn collect(shape: &eframe::egui::epaint::Shape, text: &mut Vec<String>) {
+        match shape {
+            eframe::egui::epaint::Shape::Text(shape) => text.push(shape.galley.job.text.clone()),
+            eframe::egui::epaint::Shape::Vec(shapes) => for shape in shapes { collect(shape, text); }
+            _ => {}
+        }
+    }
+    let mut painted_text = Vec::new();
+    for shape in output.shapes { collect(&shape.shape, &mut painted_text); }
+    let selected = projects.selected.clone().expect("selected project");
+    let button_id = eframe::egui::Id::unique(egui_id(&format!("project:{selected}:work-submit")).value().wrapping_add(1));
+    let enabled = ctx.read_response(button_id).map(|response| response.enabled()).expect("project submit button");
+    (painted_text.join("\n"), enabled)
+}
+
+/// 整帧文本里是否出现某段文字（嵌套 Shape 递归收集）。
+#[cfg(feature = "gui")]
+fn shapes_contain(output: &eframe::egui::FullOutput, needle: &str) -> bool {
+    fn collect(shape: &eframe::egui::epaint::Shape, found: &mut bool, needle: &str) {
+        match shape {
+            eframe::egui::epaint::Shape::Text(value) if value.galley.job.text.contains(needle) => *found = true,
+            eframe::egui::epaint::Shape::Vec(values) => for value in values { collect(value, found, needle); }
+            _ => {}
+        }
+    }
+    let mut found = false;
+    for shape in &output.shapes { collect(&shape.shape, &mut found, needle); }
+    found
 }
 
 #[cfg(feature = "gui")]
@@ -1095,6 +1231,7 @@ fn abandoned_project_task_stops_blocking_and_resubmits_after_the_worker_is_repre
     let (service, id) = streaming_service(root.path(), Arc::new(AtomicBool::new(true)), true);
     let ctx = eframe::egui::Context::default();
     let mut app = desktop::Workbench::from_service(service, &ctx, root.path().join("ui").display().to_string());
+    app.set_page_for_test(desktop::Page::Projects); // 四页 IA：项目详情（SSE/提交按钮/任务恢复）在项目页，终端页是默认页
 
     app.send(format!("work-submit:{id}"), UiCommand::ProjectWorkSubmit { project_id: id.clone() });
     let run_id = poll_until_run_status(&mut app, &id, "unknown");
@@ -1142,6 +1279,7 @@ fn abandoning_keeps_the_page_on_the_project_whose_task_was_abandoned() {
     let (service, earlier, id) = streaming_service_with_an_earlier_project(root.path(), Arc::new(AtomicBool::new(true)));
     let ctx = eframe::egui::Context::default();
     let mut app = desktop::Workbench::from_service(service, &ctx, root.path().join("ui").display().to_string());
+    app.set_page_for_test(desktop::Page::Projects); // 四页 IA：项目详情（SSE/提交按钮/任务恢复）在项目页，终端页是默认页
     {
         let snapshot = app.snapshot();
         assert_eq!(snapshot.projects.len(), 2, "control: the fixture holds two projects");
@@ -1249,15 +1387,22 @@ fn live_result_projection_uses_only_matching_published_terminal_status() {
         projects.begin_live(71, id.clone());
         projects.apply_live(agentranch::core::service::LiveOutputEvent { request_id:71, project_id:id.clone(), output:agentranch::core::live_output::LiveOutput::Delta("preserved synthetic body".into()), received_at:Instant::now(), received_bytes:24, truncated:false });
         projects.finish_live(71, &Err(agentranch::core::service::ServiceError { code:"synthetic-operation-error".into(), message:"local fault".into(), next_step:"check receipt".into() }));
-        let (text, enabled) = paint_projects(&mut projects, &snapshot);
-        // Before any final assertion, identify the actual SSE card region.
-        let sse = text.split_once("模型实时输出（SSE）").unwrap().1.split_once("定稿设计文档").unwrap().0;
+        let (text, enabled) = paint_projects_expanded(&mut projects, &snapshot);
+        // 折叠 IA：按整行切块——SSE 卡片区域 = 「模型实时输出（SSE）」标题行
+        // 到下一个整行区块标题「产物」之间。
+        let lines: Vec<&str> = text.lines().collect();
+        let start = lines.iter().position(|line| *line == "模型实时输出（SSE）").expect("SSE section");
+        let end = lines[start+1..].iter().position(|line| *line == "产物").map(|offset| start+1+offset).unwrap_or(lines.len());
+        let sse = lines[start+1..end].join("\n");
         assert!(sse.contains(&format!("最终任务结果：{expected}\n")), "status={status}, project_match={project_match}, template_match={template_match}: {sse}");
         assert!(sse.contains("preserved synthetic body"));
         assert!(sse.contains("本次操作失败"));
-        if project_match && template_match && !matches!(status, "cancelled" | "abandoned") {
-            assert!(!enabled, "published run must still block duplicate submit");
-        }
+        // 折叠 IA：提交按钮门控不再在此断言。c5514f8 后已发布 done 且步骤
+        // 未完时「继续开发」会启用按钮，而本 fixture 的 direct 进度状态依赖
+        // 完成时序（base 快照可能捕到不同进度），断言会抖动；重复提交门控
+        // 由 model_finished / unknown-status / materialization 用例在真实
+        // Workbench+Pending 流水线上确定性覆盖。
+        let _ = enabled;
         if status == "unknown" {
             assert!(sse.contains("名额保留；不要手动释放或自动重跑"));
             assert!(!sse.contains("最终任务结果：失败"));
@@ -1799,6 +1944,7 @@ fn final_done_summary_does_not_change_barrier_authority() {
     ).unwrap();
     let ctx = eframe::egui::Context::default();
     let mut app = desktop::Workbench::from_service(service, &ctx, root.path().join("ui").display().to_string());
+    app.set_page_for_test(desktop::Page::Projects); // 四页 IA：项目详情（SSE/提交按钮/任务恢复）在项目页，终端页是默认页
     app.send(format!("work-submit:{id}"), UiCommand::ProjectWorkSubmit { project_id: id.clone() });
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
@@ -1893,9 +2039,23 @@ fn output_frame(
     events: Vec<eframe::egui::Event>,
     receipts: &[(String, String)],
 ) -> String {
+    output_frame_at(projects, snapshot, ctx, events, receipts, 750.)
+}
+
+/// `output_frame` 的高画面变体：展开「运行详情」后 SSE 卡片占位文案位置靠下，
+/// 750 高会被 ScrollArea 剔除（只绘制裁剪矩形内控件），读不到占位文案。
+#[cfg(feature = "gui")]
+fn output_frame_at(
+    projects: &mut desktop::projects::Projects,
+    snapshot: &agentranch::core::service::AppSnapshot,
+    ctx: &eframe::egui::Context,
+    events: Vec<eframe::egui::Event>,
+    receipts: &[(String, String)],
+    height: f32,
+) -> String {
     use eframe::egui;
     let mut out = ctx.run_ui(egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200., 750.))),
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200., height))),
         events, ..Default::default()
     }, |ui| { projects.show(ui, snapshot, &desktop::pending::Pending::default(), receipts, false); });
     out.textures_delta.clear();
@@ -1914,15 +2074,22 @@ fn output_area_is_visible_before_project_creation_and_submission() {
     let mut snapshot = (*service.snapshot()).clone();
     service.stop();
     let mut projects = desktop::projects::Projects::default();
-    projects.selected = Some(id);
+    projects.selected = Some(id.clone());
     let ctx = eframe::egui::Context::default();
-    let idle = output_frame(&mut projects, &snapshot, &ctx, vec![], &[]);
+    // 折叠 IA：未提交时输出区收进「运行详情」（一次点击可达、位置固定）；
+    // 先断言折叠头在场且输出区收起，再模拟点击展开后读占位文案。
+    let folded = output_frame_at(&mut projects, &snapshot, &ctx, vec![], &[], 3000.);
+    assert!(folded.contains("运行详情"), "missing run-details fold: {folded}");
+    assert!(!folded.contains("模型实时输出（SSE）"), "fold must hide output area: {folded}");
+    click_run_details(&mut projects, &snapshot, &ctx);
+    let idle = output_frame_at(&mut projects, &snapshot, &ctx, vec![], &[], 3000.);
+    assert!(idle.contains("运行详情"), "missing run-details fold: {idle}");
     assert!(idle.contains("模型实时输出（SSE）"), "missing permanent output area: {idle}");
     assert!(idle.contains("尚未提交项目"), "must explain why no body exists: {idle}");
     assert!(!idle.contains("输出通道：已连接"));
     assert!(!idle.contains("正在接收模型实际输出"));
     snapshot.projects.clear();
-    let welcome = output_frame(&mut projects, &snapshot, &ctx, vec![], &[]);
+    let welcome = output_frame_at(&mut projects, &snapshot, &ctx, vec![], &[], 3000.);
     assert!(welcome.contains("模型实时输出（SSE）"), "welcome must expose the output location: {welcome}");
     assert!(welcome.contains("新建项目并确认设计文档后"));
 }
@@ -1941,7 +2108,8 @@ fn output_area_explains_missing_session_body_without_inviting_resubmission() {
         let mut snapshot = base.clone();
         snapshot.runs.iter_mut().find(|view| view.run.id == run_id).unwrap().run.status = status.into();
         let mut projects = desktop::projects::Projects::default();
-        let text = paint_projects_text(&mut projects, &snapshot);
+        projects.selected = Some(id.clone()); // 无回放文案在项目详情的输出区里
+        let text = paint_projects_expanded(&mut projects, &snapshot).0;
         assert!(text.contains("模型实时输出（SSE）"), "missing output area for {status}: {text}");
         assert!(text.contains("本次会话没有该任务的实时正文；不会回放历史输出"), "missing non-replay boundary for {status}: {text}");
         assert!(!text.contains("尚未提交项目"), "existing run must not invite resubmission: {text}");
@@ -1950,7 +2118,8 @@ fn output_area_explains_missing_session_body_without_inviting_resubmission() {
     let mut unrelated = base;
     unrelated.runs[0].run.template = "sum-v1".into();
     let mut projects = desktop::projects::Projects::default();
-    let text = paint_projects_text(&mut projects, &unrelated);
+    projects.selected = Some(id.clone());
+    let text = paint_projects_expanded(&mut projects, &unrelated).0;
     assert!(text.contains("尚未提交项目"), "unrelated template must not provide session history: {text}");
     assert!(!text.contains("本次会话没有该任务的实时正文"));
 }

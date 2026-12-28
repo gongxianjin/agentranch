@@ -209,6 +209,23 @@ fn copy_commands(output: &egui::FullOutput) -> Vec<String> {
         .collect()
 }
 
+/// 整屏文本在四页 IA 下含背景页内容（如终端页 Worker 下拉渲染已配置 host）；
+/// 需要字段级断言时用它取矩形内的文本。
+fn text_inside(output: &egui::FullOutput, rect: egui::Rect) -> String {
+    fn collect(shape: &egui::epaint::Shape, rect: egui::Rect, out: &mut Vec<String>) {
+        match shape {
+            egui::epaint::Shape::Text(value) if rect.contains(value.pos) => out.push(value.galley.job.text.clone()),
+            egui::epaint::Shape::Vec(values) => for value in values { collect(value, rect, out) },
+            _ => {}
+        }
+    }
+    let mut parts = Vec::new();
+    for shape in &output.shapes {
+        collect(&shape.shape, rect, &mut parts);
+    }
+    parts.join("\n")
+}
+
 fn click_label(workbench: &mut desktop::Workbench, context: &egui::Context, label: &str) {
     let output = frame(workbench, context, vec![]);
     let rect = output
@@ -265,7 +282,12 @@ fn ordinary_onboarding_field_paste_replaces_selection_and_preserves_other_fields
     let text = rendered_text(&output);
 
     assert!(text.contains("节点-Δ-東京"), "Unicode paste result missing: {text}");
-    assert!(!text.contains("192.0.2.10"), "paste did not replace the selected host: {text}");
+    // 四页 IA：背景终端页的 Worker 下拉也显示已配置 host；粘贴正确性改在
+    // 字段矩形内判定，不再对整屏做 !contains。
+    let field = field_rect(&context, &output, "IP");
+    let field_text = text_inside(&output, field);
+    assert!(field_text.contains("节点-Δ-東京"), "paste did not replace the selected host: {field_text}");
+    assert!(!field_text.contains("192.0.2.10"), "paste left the old host in the field: {field_text}");
     assert!(text.contains("root"), "other ordinary field changed or disappeared: {text}");
     // The credentials are entered in plaintext, like the host: the paste must leave them as they were.
     assert!(text.contains("synthetic-root-password"), "worker password is shown in plaintext: {text}");
