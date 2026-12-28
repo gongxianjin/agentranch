@@ -72,6 +72,14 @@ fn label_center(shape: &egui::epaint::Shape, label: &str) -> Option<egui::Pos2> 
     }
 }
 
+/// 四页 IA 后项目页不再是启动页；断言项目工作流内容的测试先切到“项目”页。
+/// 用测试缝隙 setter 直改页面：共享 egui Context 的多 workbench 测试里
+/// click_label 的点击语义不可靠（2026-12-28 实测，见 SDD 台账）。
+fn go_to_projects(app: &mut desktop::Workbench, context: &egui::Context) {
+    app.set_page_for_test(desktop::Page::Projects);
+    for _ in 0..2 { frame(app, context, vec![]); }
+}
+
 fn click_label(app: &mut desktop::Workbench, context: &egui::Context, label: &str) {
     let output = frame(app, context, vec![]);
     let position = output.shapes.iter().find_map(|shape| label_center(&shape.shape, label))
@@ -262,6 +270,7 @@ fn project_flow_precedes_sse_on_main_workspace() {
     let mut snapshot = snapshot(None);
     snapshot.projects.push(project_snapshot("layout-project", false));
     workbench.set_snapshot_for_test(snapshot);
+    go_to_projects(&mut workbench, &context);
     let output = frame(&mut workbench, &context, vec![]);
     let y = |label| output.shapes.iter().find_map(|shape| label_center(&shape.shape, label)).unwrap().y;
     assert!(y("进度") < y("模型实时输出（SSE）"), "workflow must be before output");
@@ -767,6 +776,7 @@ fn onboarding_success_receipt_redacts_gateway_path_from_ordinary_render() {
         "worker_id": "worker-a",
         "gateway_path": gateway_path,
     }));
+    go_to_projects(&mut workbench, &context);
     let text = rendered(&mut workbench, &context);
     assert!(!text.contains(gateway_path), "ordinary receipt exposed raw gateway path: {text}");
     // Receipts are folded by default (方案 B); expanding still keeps the safe copy.
@@ -1070,6 +1080,7 @@ fn onboarding_status_uses_current_project_evidence_for_execution_and_admission()
         runs: vec![project_run(id, "running", project_work_detail(id))],
         ..snapshot(None)
     });
+    go_to_projects(&mut running, &context);
     let running_text = rendered(&mut running, &context);
     assert!(running_text.contains("远端任务执行中"), "current run must drive execution status: {running_text}");
     assert!(!running_text.contains("Worker 已连接，可提交项目"), "active run must not show submit-ready status: {running_text}");
@@ -1094,6 +1105,7 @@ fn onboarding_status_uses_current_project_evidence_for_execution_and_admission()
         }))],
         ..snapshot(None)
     });
+    go_to_projects(&mut admitted, &context);
     let admitted_text = rendered(&mut admitted, &context);
     assert!(admitted_text.contains("项目结果已准入"), "complete current evidence must drive admission status: {admitted_text}");
     assert!(!admitted_text.contains("Worker 已连接，可提交项目"), "admitted result must not show submit-ready status: {admitted_text}");
@@ -1117,6 +1129,7 @@ fn onboarding_status_uses_current_project_evidence_for_execution_and_admission()
         }))],
         ..snapshot(None)
     });
+    go_to_projects(&mut incomplete, &context);
     let incomplete_text = rendered(&mut incomplete, &context);
     assert!(!incomplete_text.contains("项目结果已准入"), "missing materialized artifact must not claim admission: {incomplete_text}");
 }
@@ -1132,6 +1145,7 @@ fn novice_project_card_exposes_wizard_gates_and_hides_internal_controls() {
         ..snapshot(None)
     });
 
+    go_to_projects(&mut workbench, &context);
     let text = rendered(&mut workbench, &context);
     assert!(text.contains("新建项目"), "novice create gate missing: {text}");
     assert!(text.contains("导入设计文档"), "novice import gate missing: {text}");
@@ -1181,6 +1195,7 @@ fn novice_project_card_distinguishes_connected_gate_and_active_unknown_admitted_
         }],
         ..snapshot(None)
     });
+    go_to_projects(&mut connected, &context);
     let connected_text = rendered(&mut connected, &context);
     assert!(connected_text.contains("Worker 已连接，可提交项目"), "connected gate copy missing: {connected_text}");
 
@@ -1191,6 +1206,7 @@ fn novice_project_card_distinguishes_connected_gate_and_active_unknown_admitted_
         gateways: Vec::new(),
         ..snapshot(None)
     });
+    go_to_projects(&mut active, &context);
     let active_text = rendered(&mut active, &context);
     assert!(active_text.contains("最终任务结果：尚未返回"), "active project must remain pre-terminal: {active_text}");
     assert!(active_text.contains("准入状态：尚未形成终态"), "active project must not claim admission: {active_text}");
@@ -1204,6 +1220,7 @@ fn novice_project_card_distinguishes_connected_gate_and_active_unknown_admitted_
         gateways: Vec::new(),
         ..snapshot(None)
     });
+    go_to_projects(&mut unknown, &context);
     let unknown_text = rendered(&mut unknown, &context);
     assert!(unknown_text.contains("最终任务结果：结果未知"), "unknown result must remain explicit: {unknown_text}");
     assert!(unknown_text.contains("名额保留；不要手动释放或自动重跑"), "unknown result must preserve reservation guidance: {unknown_text}");
@@ -1222,6 +1239,7 @@ fn novice_project_card_distinguishes_connected_gate_and_active_unknown_admitted_
         gateways: Vec::new(),
         ..snapshot(None)
     });
+    go_to_projects(&mut admitted, &context);
     let admitted_text = rendered(&mut admitted, &context);
     assert!(admitted_text.contains("最终任务结果：完成"), "admitted task result missing: {admitted_text}");
     assert!(admitted_text.contains("准入状态：已准入"), "complete evidence must be admitted: {admitted_text}");
@@ -1238,6 +1256,7 @@ fn novice_project_card_distinguishes_connected_gate_and_active_unknown_admitted_
         gateways: Vec::new(),
         ..snapshot(None)
     });
+    go_to_projects(&mut incomplete, &context);
     let incomplete_text = rendered(&mut incomplete, &context);
     assert!(incomplete_text.contains("准入状态：未准入"), "missing proof/artifact must stay unadmitted: {incomplete_text}");
     assert!(!incomplete_text.contains("准入状态：已准入"), "owner_admission alone must not claim admission: {incomplete_text}");
@@ -1410,6 +1429,7 @@ fn novice_view_hides_project_internals_while_diagnostics_keeps_legacy_controls()
         gateways: Vec::new(),
         ..snapshot(None)
     });
+    go_to_projects(&mut workbench, &context);
     let ordinary = rendered(&mut workbench, &context);
     assert!(!ordinary.contains("项目与产物目录"));
     assert!(!ordinary.contains("执行依赖配置"));
@@ -1418,7 +1438,7 @@ fn novice_view_hides_project_internals_while_diagnostics_keeps_legacy_controls()
 
     workbench.set_diagnostics_for_test(true);
     let diagnostics = rendered(&mut workbench, &context);
-    assert!(diagnostics.contains("高级 · 本地诊断"), "diagnostics mode control missing: {diagnostics}");
+    assert!(diagnostics.contains("任务诊断"), "diagnostics mode control missing: {diagnostics}");
     assert!(diagnostics.contains("sum-v1"), "diagnostics template selector missing: {diagnostics}");
     assert!(diagnostics.contains("创建任务"), "diagnostics task control missing: {diagnostics}");
     assert!(diagnostics.contains("节点与依赖"), "diagnostics dependency panel missing: {diagnostics}");

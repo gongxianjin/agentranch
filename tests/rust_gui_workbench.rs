@@ -79,17 +79,27 @@ fn seek_text(app: &mut desktop::Workbench, ctx: &egui::Context, needle: &str) ->
     }
     panic!("GUI text not reachable after bounded scrolling: {needle}");
 }
-// A default UI that still presents fixed sample tasks instead of the design-document
-// entry must fail this test, even when the underlying sample runner works.
+// 四页 IA：默认启动落在终端页（日常主入口）；项目工作流仍是设计文档驱动，
+// 不得退回固定样例任务派发。
 #[test]
-fn default_workbench_starts_from_project_and_final_design_not_sample_dispatch() {
+fn default_workbench_starts_on_terminal_and_projects_stay_design_led_not_sample_dispatch() {
     let t = tempfile::tempdir().unwrap();
     let (mut app, ctx) = app(t.path(), Mode::Local);
+    let text = rendered_text(&render(&mut app, &ctx));
+    assert!(text.contains("远程会话"), "startup must land on the terminal page: {text}");
+    assert!(!text.contains("sum-native-v1"), "fixed diagnostic template must not be the primary workflow");
+    app.set_page_for_test(desktop::Page::Projects);
     let text = rendered_text(&render(&mut app, &ctx));
     assert!(text.contains("新建项目"), "project creation entry missing: {text}");
     assert!(text.contains("定稿设计文档"), "document-led entry missing: {text}");
     assert!(!text.contains("sum-native-v1"), "fixed diagnostic template must not be the primary workflow");
 }
+/// 四页 IA：启动落在终端页；断言项目工作流内容的测试先切到“项目”页。
+fn go_to_projects(app: &mut desktop::Workbench, ctx: &egui::Context) {
+    app.set_page_for_test(desktop::Page::Projects);
+    let _ = render(app, ctx);
+}
+
 fn click_label(app: &mut desktop::Workbench, ctx: &egui::Context, label: &str) -> egui::FullOutput {
     fn center(shape: &egui::epaint::Shape, label: &str) -> Option<egui::Pos2> {
         match shape {
@@ -158,6 +168,7 @@ fn project_managed_paths_render_actual_core_locations_without_starting_work() {
     let t = tempfile::tempdir().unwrap();
     let (mut app, ctx) = app(&t.path().join("state"), Mode::Local);
     app.send("create".into(), UiCommand::ProjectCreate { name: "目录展示".into() });
+    go_to_projects(&mut app, &ctx);
     wait(&mut app, |s| s.projects.len() == 1);
     let snapshot = app.snapshot();
     let project = &snapshot.projects[0];
@@ -192,6 +203,7 @@ fn project_legacy_paths_stay_unprepared_until_explicit_refresh_click() {
     db.execute("INSERT INTO projects(id,body) VALUES(?1,?2)", rusqlite::params![id, legacy.to_string()]).unwrap();
     drop(db);
     let (mut app, ctx) = app(&state, Mode::Real);
+    go_to_projects(&mut app, &ctx);
     wait(&mut app, |s| s.projects.len() == 1);
     assert!(app.snapshot().projects[0].project_path.is_empty());
     assert!(app.snapshot().projects[0].product_path.is_empty());
@@ -237,6 +249,7 @@ fn project_document_import_and_confirmation_render_real_version_and_blocked_spli
     std::fs::write(&document, "# 已定稿设计\n\n实现库存查询。\n").unwrap();
     let (mut app, ctx) = app(&t.path().join("state"), Mode::Local);
     app.send("project-create".into(), UiCommand::ProjectCreate { name: "库存工作台".into() });
+    go_to_projects(&mut app, &ctx);
     wait(&mut app, |s| s.projects.len() == 1);
     let id = app.snapshot().projects[0].id.clone();
     app.send("import".into(), UiCommand::ProjectImport { project_id: id.clone(), path: document });
@@ -266,6 +279,7 @@ fn project_document_import_and_confirmation_render_real_version_and_blocked_spli
 fn clicking_new_project_reaches_real_persisted_core() {
     let t = tempfile::tempdir().unwrap();
     let (mut app, ctx) = app(t.path(), Mode::Local);
+    go_to_projects(&mut app, &ctx);
     let output = render(&mut app, &ctx);
     fn label_center(shape: &egui::epaint::Shape) -> Option<egui::Pos2> {
         match shape {
@@ -302,6 +316,7 @@ fn dropping_document_waits_for_explicit_import_and_keeps_original_text() {
     std::fs::write(&path, "# 原始设计\n保留原文，不执行固定样例。\n").unwrap();
     let (mut app, ctx) = app(&t.path().join("state"), Mode::Local);
     app.send("create".into(), UiCommand::ProjectCreate { name: "文件拖放".into() });
+    go_to_projects(&mut app, &ctx);
     wait(&mut app, |s| s.projects.len() == 1);
     let mut output = ctx.run_ui(egui::RawInput {
         screen_rect: Some(workbench_viewport()),
@@ -659,57 +674,57 @@ fn http_backed_client_closes_immediately_without_waiting_for_a_stopped_daemon() 
 // workflow. Diagnostics mode renders no other “会话” entry, so this navigation
 // can only succeed through the toolbar button itself.
 #[test]
-fn toolbar_sessions_entry_opens_first_class_sessions_page_and_back_restores_projects() {
+fn toolbar_terminal_entry_opens_first_class_terminal_page_and_back_restores_projects() {
     let t = tempfile::tempdir().unwrap();
     let (mut app, ctx) = app(t.path(), Mode::Local);
-    click_label(&mut app, &ctx, "高级 · 本地诊断");
-    let diagnostics = rendered_text(&render(&mut app, &ctx));
-    assert!(diagnostics.contains("任务诊断"), "diagnostics mode must be active before clicking 会话: {diagnostics}");
-    assert!(!diagnostics.contains("新建项目"), "project nav must be absent in task diagnostics mode: {diagnostics}");
-    click_label(&mut app, &ctx, "会话");
-    let sessions = rendered_text(&render(&mut app, &ctx));
-    assert!(sessions.contains("新建远程会话"), "toolbar 会话 must open the first-class sessions page: {sessions}");
-    assert!(!sessions.contains("新建项目"), "sessions page must be mutually exclusive with the project page: {sessions}");
-    click_label(&mut app, &ctx, "工作台 / 项目");
+    go_to_projects(&mut app, &ctx);
+    let projects = rendered_text(&render(&mut app, &ctx));
+    assert!(projects.contains("新建项目"), "projects page must be open first: {projects}");
+    click_label(&mut app, &ctx, "终端");
+    let terminal = rendered_text(&render(&mut app, &ctx));
+    assert!(terminal.contains("新建远程会话"), "toolbar 终端 must open the first-class terminal page: {terminal}");
+    assert!(!terminal.contains("新建项目"), "terminal page must be mutually exclusive with the project page: {terminal}");
+    click_label(&mut app, &ctx, "项目");
     let restored = rendered_text(&render(&mut app, &ctx));
-    assert!(restored.contains("新建项目"), "returning from sessions must restore the project workflow: {restored}");
-    assert!(restored.contains("高级 · 本地诊断"), "returning must keep the toolbar reachable: {restored}");
+    assert!(restored.contains("新建项目"), "returning from terminal must restore the project workflow: {restored}");
+    assert!(restored.contains("高级 · 本地诊断"), "returning must keep the diagnostics entry reachable: {restored}");
 }
 
-// Review Focus：会话页与项目页互斥、且关闭后项目页状态（选中项目、home 标志）
-// 原样保留。选中一个项目后往返会话页，详情页必须原样回来，而不是退回欢迎页。
+// Review Focus：终端页与项目页互斥、且切走再切回后项目页状态（选中项目、详情）
+// 原样保留。选中一个项目后往返终端页，详情页必须原样回来，而不是退回欢迎页。
 #[test]
-fn sessions_round_trip_preserves_selected_project_detail() {
+fn terminal_round_trip_preserves_selected_project_detail() {
     let t = tempfile::tempdir().unwrap();
     let (mut app, ctx) = app(t.path(), Mode::Local);
     app.send("project-create".into(), UiCommand::ProjectCreate { name: "保留态项目".into() });
     wait(&mut app, |s| s.projects.len() == 1);
+    go_to_projects(&mut app, &ctx);
     let detail = rendered_text(&render(&mut app, &ctx));
     assert!(detail.contains("删除项目"), "the created project's detail page must be open first: {detail}");
-    click_label(&mut app, &ctx, "会话");
-    let sessions = rendered_text(&render(&mut app, &ctx));
-    assert!(sessions.contains("新建远程会话"), "sessions page must open over the project detail: {sessions}");
-    assert!(!sessions.contains("删除项目"), "sessions page must hide the project detail entirely: {sessions}");
-    click_label(&mut app, &ctx, "项目工作流");
+    click_label(&mut app, &ctx, "终端");
+    let terminal = rendered_text(&render(&mut app, &ctx));
+    assert!(terminal.contains("新建远程会话"), "terminal page must open over the project detail: {terminal}");
+    assert!(!terminal.contains("删除项目"), "terminal page must hide the project detail entirely: {terminal}");
+    click_label(&mut app, &ctx, "项目");
     let restored = rendered_text(&render(&mut app, &ctx));
     assert!(restored.contains("删除项目"), "returning must restore the selected project's detail page: {restored}");
-    assert!(!restored.contains("新建远程会话"), "sessions page must be closed after returning: {restored}");
+    assert!(!restored.contains("新建远程会话"), "terminal page must be left after returning: {restored}");
 }
 
-// 603b858 回归：会话页打开后，顶栏“项目工作流”必须真正退出会话页回到项目页，
-// 否则用户在顶栏点“项目工作流”仍停在会话页、无法经顶栏离开。
+// 603b858 回归（四页 IA 版）：诊断视图打开时，顶栏“项目”页签必须真正退出诊断
+// 回到项目页，用户永远不会被锁在诊断视图里。
 #[test]
-fn toolbar_project_workflow_exits_open_sessions_page() {
+fn toolbar_project_tab_exits_diagnostics_back_to_projects() {
     let t = tempfile::tempdir().unwrap();
     let (mut app, ctx) = app(t.path(), Mode::Local);
-    click_label(&mut app, &ctx, "会话");
-    let sessions = rendered_text(&render(&mut app, &ctx));
-    assert!(sessions.contains("新建远程会话"), "sessions page must be open first: {sessions}");
-    assert!(!sessions.contains("新建项目"), "sessions page must be mutually exclusive with the project page: {sessions}");
-    click_label(&mut app, &ctx, "项目工作流");
+    app.set_diagnostics_for_test(true);
+    let diagnostics = rendered_text(&render(&mut app, &ctx));
+    assert!(diagnostics.contains("任务诊断"), "diagnostics mode must be open first: {diagnostics}");
+    assert!(!diagnostics.contains("新建项目"), "diagnostics must hide the novice project page: {diagnostics}");
+    click_label(&mut app, &ctx, "项目");
     let restored = rendered_text(&render(&mut app, &ctx));
-    assert!(restored.contains("新建项目"), "项目工作流 must return to the project workflow: {restored}");
-    assert!(!restored.contains("新建远程会话"), "sessions page must be closed by 项目工作流: {restored}");
+    assert!(restored.contains("新建项目"), "项目 tab must return to the project workflow: {restored}");
+    assert!(!restored.contains("任务诊断"), "diagnostics must be closed by the 项目 tab: {restored}");
 }
 
 #[test]
@@ -717,6 +732,7 @@ fn delete_project_button_opens_confirmation_and_clears_the_project() {
     let t = tempfile::tempdir().unwrap();
     let (mut app, ctx) = app(&t.path().join("state"), Mode::Local);
     app.send("project-create".into(), UiCommand::ProjectCreate { name: "待删除项目".into() });
+    go_to_projects(&mut app, &ctx);
     wait(&mut app, |s| s.projects.len() == 1);
     let id = app.snapshot().projects[0].id.clone();
     let root = std::path::PathBuf::from(&app.snapshot().projects[0].project_path);
@@ -868,6 +884,7 @@ fn project_page_shows_pinned_worker_for_running_project() {
     let mut state = b6_snapshot(vec![b6_gateway("worker-a", 1)]);
     state.projects.push(b6_project("pinned-project", "结算项目A", Some("worker-a"), true));
     state.runs.push(b6_run("pinned-project", "running"));
+    go_to_projects(&mut app, &ctx);
     app.set_snapshot_for_test(state);
     let text = rendered_text(&render(&mut app, &ctx));
     assert!(text.contains("worker-a（钉定）"), "pinned worker attribution missing from project page: {text}");

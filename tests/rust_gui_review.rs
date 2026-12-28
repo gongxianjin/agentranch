@@ -38,6 +38,7 @@ fn recovered_pending_exit(state: &Path) -> (desktop::Workbench, egui::Context, S
     // Review controls belong to the advanced local-diagnostics project wizard.
     // Reach them through the same visible navigation as a user; do not bypass
     // the product entry point by toggling private Workbench flags.
+    go_to_projects(&mut app, &ctx);
     click_text(&mut app, &ctx, "高级 · 本地诊断");
     click_text(&mut app, &ctx, "项目诊断");
     (app, ctx, id)
@@ -65,6 +66,13 @@ fn click_text(app: &mut desktop::Workbench, ctx: &egui::Context, label: &str) {
         .unwrap_or_else(|| panic!("navigation label not rendered: {label}"));
     click(app, ctx, rect.center());
     frame(app, ctx, vec![]);
+}
+
+/// 四页 IA：诊断入口暂存项目页顶；进入诊断前先切到“项目”页（测试缝隙，
+/// 点击语义见 SDD 台账 2026-12-28 裁定）。
+fn go_to_projects(app: &mut desktop::Workbench, ctx: &egui::Context) {
+    app.set_page_for_test(desktop::Page::Projects);
+    for _ in 0..2 { frame(app, ctx, vec![]); }
 }
 
 fn frame(app: &mut desktop::Workbench, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {

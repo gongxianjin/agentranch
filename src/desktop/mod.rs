@@ -23,6 +23,25 @@ use agentranch::{api::backend::Backend, config::Mode, core::{provision_ledger::L
 use serde_json::Value;
 use eframe::egui::{self, RichText};
 
+/// 四页 IA：终端（日常主入口）、项目（工作流）、待办（收件箱）、技能。
+/// 诊断模式叠加在当前页之上，退出诊断回到原页。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Page {
+    #[default]
+    Terminal,
+    Projects,
+    Todo,
+    Skills,
+}
+
+/// 顶栏页签：顺序固定，文案即按钮文案（GUI 与测试共用）。
+pub const PAGE_LABELS: [(&str, Page); 4] = [
+    ("终端", Page::Terminal),
+    ("项目", Page::Projects),
+    ("待办", Page::Todo),
+    ("技能", Page::Skills),
+];
+
 /// Page label of the settings wizard, used by the "第 N / M 页" line so the
 /// current page is named even when its fields are empty.
 fn settings_page_title(
@@ -199,6 +218,10 @@ pub struct Workbench {
     /// Remote interactive AI coding sessions run on configured SSH workers.
     remote_sessions: Arc<agentranch::core::remote_sessions::RemoteSessions>,
     sessions_ui: sessions::SessionsUi,
+    /// 四页 IA 的当前页；诊断模式叠加其上，退出诊断回到该页。
+    page: Page,
+    /// 终端页（terminal_page 模块）：本地 shell 与远程 Worker 会话的真终端。
+    terminal_page: terminal_page::TerminalPage,
     /// "技能" area: import/list/preview/bind. Display state only; the store is
     /// the core's.
     skills: skills::SkillsPanel,
@@ -346,7 +369,7 @@ impl Workbench {
         #[cfg(test)]
         let settings_store = worker_settings::SettingsStore::with_vault(std::path::Path::new(&state_dir), Box::new(settings_vault::TestVault));
         let connection_settings_store = connection_settings::ConnectionSettingsStore::new(std::path::Path::new(&state_dir));
-        let mut app = Self { service, wait_for_stop_on_close, pending: Default::default(), receipts: VecDeque::new(), selected: None, template, onboarding_model_base_url: String::new(), onboarding_model_token: String::new(), onboarding_model: String::new(), configured_workers: Vec::new(), connection_settings_store, gateway_worker: String::new(), onboarding_form_open: false, settings_step: settings_wizard::Wizard::new(), onboarding_input_error: None, onboarding_failure: None, onboarding_reprepare_requested: false, settings_store, settings_notice: None, token_origin: String::new(), state_dir, notice: None, confirm_close: false, closing: false, close_requested: false, close_reason: None, projects: Default::default(), remote_sessions, sessions_ui: Default::default(), skills: Default::default(), diagnostics: false, project_diagnostics: false, abandon_reason: String::new(), abandon_force: false, abandon_for: None, #[cfg(test)] snapshot_override: None };
+        let mut app = Self { service, wait_for_stop_on_close, pending: Default::default(), receipts: VecDeque::new(), selected: None, template, onboarding_model_base_url: String::new(), onboarding_model_token: String::new(), onboarding_model: String::new(), configured_workers: Vec::new(), connection_settings_store, gateway_worker: String::new(), onboarding_form_open: false, settings_step: settings_wizard::Wizard::new(), onboarding_input_error: None, onboarding_failure: None, onboarding_reprepare_requested: false, settings_store, settings_notice: None, token_origin: String::new(), state_dir, notice: None, confirm_close: false, closing: false, close_requested: false, close_reason: None, projects: Default::default(), remote_sessions, sessions_ui: Default::default(), page: Default::default(), terminal_page: Default::default(), skills: Default::default(), diagnostics: false, project_diagnostics: false, abandon_reason: String::new(), abandon_force: false, abandon_for: None, #[cfg(test)] snapshot_override: None };
         app.restore_connection_settings();
         // Re-arm non-terminal remote sessions from the ledger after a manager
         // restart. Lazy: only when the ledger file already exists — a first
@@ -619,6 +642,9 @@ impl Workbench {
     pub fn set_diagnostics_for_test(&mut self, diagnostics: bool) { self.diagnostics = diagnostics; }
 
     #[cfg(test)]
+    pub fn set_page_for_test(&mut self, page: Page) { self.page = page; }
+
+    #[cfg(test)]
     pub fn set_project_diagnostics_for_test(&mut self, project_diagnostics: bool) { self.project_diagnostics = project_diagnostics; }
 
     pub fn send(&mut self, key: String, command: UiCommand) {
@@ -733,7 +759,7 @@ impl Workbench {
                 });
                 ui.vertical(|ui| {
                     ui.label(RichText::new("agentranch 工作台").color(theme::TEXT).size(18.).strong());
-                    ui.label(RichText::new(if !self.diagnostics { "项目工作流 · 新建 → 确认 → 提交 → 结果" } else { "本地诊断 · 工程细节" }).color(theme::MUTED).size(12.));
+                    ui.label(RichText::new(if self.diagnostics { "本地诊断 · 工程细节".to_owned() } else { match self.page { Page::Terminal => "终端 · 远程 AI 会话（任务全部在 Worker 上执行）".to_owned(), Page::Projects => "项目工作流 · 新建 → 确认 → 提交 → 结果".to_owned(), Page::Todo => "待办 · 需要您处理的事项".to_owned(), Page::Skills => "技能".to_owned() } }).color(theme::MUTED).size(12.));
                 });
                 ui.add_space(10.);
                 theme::pill(ui, if snapshot.mode == Mode::Local { "本地体验" } else { "真实模式" }, if snapshot.mode == Mode::Local { theme::WARN } else { theme::OK_GREEN });
@@ -744,9 +770,9 @@ impl Workbench {
                         if snapshot.unfinished > 0 || self.pending_count() > 0 { self.request_close_confirmation(snapshot.unfinished); }
                         else { self.begin_close(exit_status::CloseReason::Normal, snapshot.unfinished); }
                     }
-                    if ui.button("高级 · 本地诊断").clicked() { self.diagnostics = true; self.project_diagnostics = false; self.sessions_ui.close(); }
-                    if ui.button("项目工作流").clicked() { self.diagnostics = false; self.project_diagnostics = false; self.sessions_ui.close(); }
-                    if ui.button("会话").clicked() { self.diagnostics = false; self.project_diagnostics = false; self.sessions_ui.open(); }
+                    for (label, page) in PAGE_LABELS.iter().rev() {
+                        if ui.button(*label).clicked() { self.page = *page; self.diagnostics = false; self.project_diagnostics = false; }
+                    }
                     if self.diagnostics && snapshot.mode == Mode::Local {
                         self.button(ui, "启动本地体验", matches!(snapshot.readiness, Readiness::NotStarted | Readiness::NotReady), "start".into(), UiCommand::StartLocal);
                     }
@@ -791,25 +817,57 @@ impl Workbench {
                 });
             }
             self.projects.set_skills_open(self.skills.open);
-            let receipts: Vec<_> = self.receipts.iter().map(|r| (format!("#{} {} · {}", r.id, r.action, if r.failed { "失败" } else { "核心已返回" }), if self.diagnostics { r.diagnostic_detail.clone() } else { r.detail.clone() })).collect();
-            if self.projects.take_sessions_toggle() { self.sessions_ui.open(); }
-            if let Some(focus) = self.projects.take_sessions_focus() { self.sessions_ui.open(); self.sessions_ui.focus_row(&focus); }
-            if self.sessions_ui.open {
-                let mut session_commands = Vec::new();
-                let back = self.sessions_ui.show(ui, &self.remote_sessions, &snapshot, &self.configured_workers, &self.state_dir, &mut session_commands);
-                if back { self.sessions_ui.close(); }
-                for (key, command) in session_commands { self.send(key, command); }
-            } else {
-                if self.skills.open {
+            match self.page {
+                Page::Terminal => {
+                    let mut session_commands = Vec::new();
+                    let back = self.terminal_page.show(ui, &self.remote_sessions, &snapshot, &self.configured_workers, &self.state_dir, &mut session_commands);
+                    for (key, command) in session_commands { self.send(key, command); }
+                    if back { self.page = Page::Projects; }
+                }
+                Page::Projects => {
+                    // 诊断入口暂存项目页顶（Task 6 归位到待办页底）。
+                    egui::Panel::top("diagnostics-entry").show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.small("高级：");
+                            if ui.button("高级 · 本地诊断").clicked() { self.diagnostics = true; self.project_diagnostics = false; }
+                        });
+                    });
+                    let receipts: Vec<_> = self.receipts.iter().map(|r| (format!("#{} {} · {}", r.id, r.action, if r.failed { "失败" } else { "核心已返回" }), r.detail.clone())).collect();
+                    if self.projects.take_sessions_toggle() { self.page = Page::Terminal; }
+                    if let Some(focus) = self.projects.take_sessions_focus() {
+                        self.page = Page::Terminal;
+                        if let Some(row) = snapshot.remote_sessions.iter().find(|row| row.run_id == focus) {
+                            self.terminal_page.focus_session(&row.session_id);
+                        }
+                    }
+                    if self.skills.open {
+                        self.skills.set_projects(&snapshot.projects);
+                        let mut skill_commands = Vec::new();
+                        egui::Panel::top("skills-panel").resizable(true).default_size(320.).show(ui, |ui| {
+                            skill_commands = self.skills.show(ui);
+                        });
+                        for (key, command) in skill_commands { self.send(key, command); }
+                    }
+                    for (key, command) in self.projects.show(ui, &snapshot, &self.pending, &receipts, self.diagnostics) { self.send(key, command); }
+                    self.apply_project_cancel_request();
+                }
+                Page::Todo => {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        ui.heading("待办");
+                        ui.label("需要您确认的事项、被阻塞与排队中的任务、会话事件将汇总在这里（待办页建设中）。");
+                    });
+                }
+                Page::Skills => {
                     self.skills.set_projects(&snapshot.projects);
                     let mut skill_commands = Vec::new();
                     egui::Panel::top("skills-panel").resizable(true).default_size(320.).show(ui, |ui| {
                         skill_commands = self.skills.show(ui);
                     });
                     for (key, command) in skill_commands { self.send(key, command); }
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        ui.label("技能导入、列表与绑定。项目页左栏入口保留；顶栏“技能”直达此页。");
+                    });
                 }
-                for (key, command) in self.projects.show(ui, &snapshot, &self.pending, &receipts, self.diagnostics) { self.send(key, command); }
-                self.apply_project_cancel_request();
             }
         } else if self.project_diagnostics {
             egui::Panel::top("advanced-kind").show(ui, |ui| {
@@ -1284,3 +1342,19 @@ impl Workbench {
 }
 fn readiness(value: &Readiness) -> &'static str { match value { Readiness::NotStarted => "未启动", Readiness::Starting => "启动中", Readiness::Ready => "已就绪", Readiness::NotReady => "未就绪", Readiness::Stopped => "已停止" } }
 fn stamp(value: u64) -> String { if value == 0 { "未观测".into() } else { format!("{value}（Unix 秒）") } }
+
+#[cfg(test)]
+mod page_nav_tests {
+    use super::{Page, PAGE_LABELS};
+
+    /// 四页 IA：默认落在终端（日常主入口），页签文案固定，供 toolbar 渲染。
+    #[test]
+    fn default_page_is_terminal_and_labels_are_fixed() {
+        assert_eq!(Page::default(), Page::Terminal);
+        assert_eq!(PAGE_LABELS.len(), 4);
+        assert_eq!(PAGE_LABELS[0], ("终端", Page::Terminal));
+        assert_eq!(PAGE_LABELS[1], ("项目", Page::Projects));
+        assert_eq!(PAGE_LABELS[2], ("待办", Page::Todo));
+        assert_eq!(PAGE_LABELS[3], ("技能", Page::Skills));
+    }
+}
