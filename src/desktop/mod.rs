@@ -829,6 +829,7 @@ impl Workbench {
                 }
                 Page::Projects => {
                     let receipts: Vec<_> = self.receipts.iter().map(|r| (format!("#{} {} · {}", r.id, r.action, if r.failed { "失败" } else { "核心已返回" }), r.detail.clone())).collect();
+                    if self.projects.take_todo_toggle() { self.page = Page::Todo; }
                     if self.projects.take_sessions_toggle() { self.page = Page::Terminal; }
                     if let Some(focus) = self.projects.take_sessions_focus() {
                         self.page = Page::Terminal;

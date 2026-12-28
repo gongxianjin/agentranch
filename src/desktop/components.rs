@@ -26,49 +26,6 @@ pub(crate) fn section(ui: &mut egui::Ui, title: &str, content: impl FnOnce(&mut 
     ui.add_space(10.);
 }
 
-/// A compact metric tile used in a horizontal stat row.
-pub(crate) fn stat_tile(ui: &mut egui::Ui, label: &str, value: &str, hint: &str, tone: egui::Color32) {
-    egui::Frame::new()
-        .fill(theme::CARD_BG)
-        .stroke(egui::Stroke::new(1., theme::CARD_STROKE))
-        .corner_radius(egui::CornerRadius::same(10))
-        .inner_margin(egui::Margin::same(12))
-        .show(ui, |ui| {
-            ui.set_min_width(150.);
-            ui.label(RichText::new(label).color(theme::MUTED).size(12.));
-            ui.label(RichText::new(value).color(tone).size(20.).strong());
-            ui.label(RichText::new(hint).color(theme::MUTED).size(12.));
-        });
-}
-
-/// Horizontal stepper: done (green), current (brand), pending (muted).
-pub(crate) fn stepper(ui: &mut egui::Ui, steps: &[(&str, bool, bool)]) {
-    egui::Frame::new()
-        .fill(egui::Color32::from_rgb(20, 24, 31))
-        .stroke(egui::Stroke::new(1., theme::CARD_STROKE))
-        .corner_radius(egui::CornerRadius::same(10))
-        .inner_margin(egui::Margin::same(12))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                for (index, (label, done, current)) in steps.iter().enumerate() {
-                    if index > 0 { ui.label(RichText::new("›").color(theme::MUTED).size(16.)); }
-                    let (color, mark) = if *done { (theme::OK_GREEN, "✓") }
-                        else if *current { (theme::BRAND, "●") }
-                        else { (theme::MUTED, "○") };
-                    egui::Frame::new()
-                        .fill(color.gamma_multiply(0.12))
-                        .stroke(egui::Stroke::new(1., color.gamma_multiply(0.45)))
-                        .corner_radius(egui::CornerRadius::same(8))
-                        .inner_margin(egui::Margin::symmetric(10, 6))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(format!("{mark} {label}")).color(color).strong());
-                        });
-                }
-            });
-        });
-}
-
 /// Centered empty-state block used before a project exists.
 pub(crate) fn empty_state(ui: &mut egui::Ui, title: &str, body: &str) {
     theme::card(ui, |ui| {

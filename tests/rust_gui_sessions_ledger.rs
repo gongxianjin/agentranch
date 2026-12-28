@@ -103,16 +103,6 @@ fn snapshot_with(rows: Vec<serde_json::Value>) -> AppSnapshot {
     })).unwrap()
 }
 
-fn snapshot_with_projects(rows: Vec<serde_json::Value>) -> AppSnapshot {
-    serde_json::from_value(json!({
-        "mode": "real", "role": "controller", "readiness": "ready", "actor": null,
-        "observed_at": 1, "running": true, "dependencies": [], "runs": [], "nodes": [],
-        "approvals": [], "errors": [], "unfinished": 0,
-        "projects": [one_project()],
-        "gateway": null, "provision_ledger": null, "remote_sessions": rows
-    })).unwrap()
-}
-
 fn workbench(context: &egui::Context, rows: Vec<serde_json::Value>) -> (desktop::Workbench, tempfile::TempDir) {
     let root = tempfile::tempdir().unwrap();
     let mut app = desktop::Workbench::new_with_provisioner(ServiceOptions {
@@ -220,35 +210,36 @@ fn simple_task_result_shows_diff_hash() {
 }
 
 #[test]
-fn inbox_lists_unknown_and_terminal_simple_tasks() {
+fn home_slims_to_status_line_and_jumps_to_todo() {
     let context = egui::Context::default();
-    let (mut app, _root) = workbench(&context, vec![
-        row("run-u1", "sess-u1", "恢复会话", "unknown", "unknown", "interactive", None, None),
-        row("run-t1", "sess-t1", "简单任务", "exited", "done", "simple_task", Some(0),
-            Some("abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890")),
-        // running 的普通会话不进收件箱。
-        row("run-r1", "sess-r1", "实时会话", "running", "running", "interactive", None, None),
-    ]);
-    // 首页收件箱只有存在项目时渲染（现状守卫）；合成一个最小项目撑起首页。
-    app.set_snapshot_for_test(snapshot_with_projects(vec![
-        row("run-u1", "sess-u1", "恢复会话", "unknown", "unknown", "interactive", None, None),
-        row("run-t1", "sess-t1", "简单任务", "exited", "done", "simple_task", Some(0),
-            Some("abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890")),
-        row("run-r1", "sess-r1", "实时会话", "running", "running", "interactive", None, None),
-    ]));
+    let (mut app, _root) = workbench(&context, vec![]);
+    // 首页瘦身：一行状态条 + 需要您处理 + 最近项目；会话明细归待办页与终端页。
+    app.set_snapshot_for_test(serde_json::from_value(json!({
+        "mode": "real", "role": "controller", "readiness": "ready", "actor": null,
+        "observed_at": 1, "running": true, "dependencies": [], "runs": [], "nodes": [],
+        "approvals": [], "errors": [], "unfinished": 0,
+        "projects": [one_project()],
+        "queued_projects": ["p-home"],
+        "gateway": null, "provision_ledger": null,
+        "remote_sessions": [row("run-r1", "sess-r1", "实时会话", "running", "running", "interactive", None, None)]
+    })).unwrap());
     app.set_page_for_test(desktop::Page::Projects);
     for _ in 0..3 { frame(&mut app, &context, vec![]); }
     open_inbox(&mut app, &context);
     let text = rendered(&mut app, &context);
-    assert!(text.contains("远程会话"), "home inbox must have the remote-session section: {text}");
-    assert!(text.contains("恢复会话 · 需恢复"), "unknown run must appear as an inbox entry: {text}");
-    assert!(text.contains("简单任务 · 已结束"), "terminal simple-task run must appear as an inbox entry: {text}");
-    // 点击 unknown 条目 → 跳终端页并选中该行。
-    click_label(&mut app, &context, "恢复会话 · 需恢复（查询远端）");
+    // 与待办页重复的区块移除。
+    assert!(!text.contains("远程会话"), "the home inbox moved to the todo page: {text}");
+    assert!(!text.contains("继续上次工作"), "the continue section moved to the todo page: {text}");
+    // 远程会话不再投影到首页（单一所有权：终端页/待办页）。
+    assert!(!text.contains("实时会话"), "home must not project remote sessions: {text}");
+    // 三 tile 压缩为一行状态条（待确认 N · 执行中 M · 排队 K）。
+    assert!(text.contains("待确认 1"), "status line counts pending confirmations: {text}");
+    assert!(text.contains("执行中 0"), "status line counts running projects: {text}");
+    assert!(text.contains("排队 1"), "status line counts queued projects: {text}");
+    // 跳转待办页。
+    click_label(&mut app, &context, "去待办");
     let text = rendered(&mut app, &context);
-    assert!(text.contains("新建远程会话"), "inbox entry must navigate to the terminal page: {text}");
-    assert!(text.contains("查询远端"), "navigated page must select the unknown row: {text}");
-    assert!(text.contains("未知/需恢复"), "navigated page must show the unknown copy for the selected row: {text}");
+    assert!(text.contains("需要您确认"), "the jump must land on the todo page: {text}");
 }
 
 // ---------------------------------------------------------------------------

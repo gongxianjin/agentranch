@@ -305,34 +305,59 @@ fn home_running_row(project: &ProjectSnapshot, run: Option<&RunView>, snapshot: 
     })
 }
 
-fn home_continue_row(project: &ProjectSnapshot, run: Option<&RunView>) -> Option<HomeRow> {
-    if legacy_project(project) {
-        if project.phase == "ready" {
-            return Some(HomeRow {
-                id: project.id.clone(),
-                title: format!("{} · {}", project.name, short_phase(project)),
-                detail: "下一步：手动开始开发（在诊断页操作）".into(),
-                cta: "继续",
-            });
-        }
-        return None;
-    }
-    let status = run.map(|view| view.run.status.as_str());
-    let detail = if matches!(status, Some("abandoned") | Some("cancelled")) {
-        "Worker 名额已释放；提交会从第一个未完成步骤继续".to_owned()
-    } else if project.direct.as_ref().is_some_and(|progress| progress.unfinished_submission()) {
-        "继续开发剩余步骤；已完成步骤不会重跑".to_owned()
-    } else if run.is_none() && project.document.as_ref().is_some_and(|document| document.confirmed) {
-        "下一步：提交项目".to_owned()
-    } else {
-        return None;
+/// 六步进度轨（新建→定稿→提交→开发→测试→验收）：novice 详情与诊断视图共用；
+/// 标记只由持久化 phase 推导，从不 gate 任何东西。
+fn rail_block(ui: &mut egui::Ui, phase: &str) {
+    ui.group(|ui| {
+        ui.set_min_width(ui.available_width());
+        ui.strong("进度");
+        let (current, done) = phase_rail(phase);
+        ui.horizontal_wrapped(|ui| {
+            for (index, step) in RAIL_STEPS.iter().enumerate() {
+                if index > 0 { ui.label(RichText::new("→").weak()); }
+                let marker = if done[index] { "✓" } else if index == current { "▶" } else { "○" };
+                let color = if done[index] { theme::OK_GREEN } else if index == current { theme::BRAND } else { ui.visuals().weak_text_color() };
+                ui.label(RichText::new(format!("{marker} {step}")).color(color));
+            }
+        });
+        ui.label(RichText::new(rail_now(phase)).color(theme::BRAND));
+    });
+}
+
+/// novice 详情的进度轨：与六步轨同构但用 novice 词汇（遗留向导词——任务审核、
+/// 人工验收通过等——按 onboarding 不变式不进 novice 页，见
+/// novice_project_card_exposes_wizard_gates_and_hides_internal_controls）；
+/// 省去 rail_now 行：紧随其后的“现在做”执行线就是它。
+const NOVICE_RAIL_STEPS: [&str; 5] = ["新建项目", "定稿设计", "提交项目", "开发", "结果"];
+fn novice_rail_block(ui: &mut egui::Ui, phase: &str) {
+    ui.group(|ui| {
+        ui.set_min_width(ui.available_width());
+        ui.strong("进度");
+        let (current, done) = novice_rail(phase);
+        ui.horizontal_wrapped(|ui| {
+            for (index, step) in NOVICE_RAIL_STEPS.iter().enumerate() {
+                if index > 0 { ui.label(RichText::new("→").weak()); }
+                let marker = if done[index] { "✓" } else if index == current { "▶" } else { "○" };
+                let color = if done[index] { theme::OK_GREEN } else if index == current { theme::BRAND } else { ui.visuals().weak_text_color() };
+                ui.label(RichText::new(format!("{marker} {step}")).color(color));
+            }
+        });
+    });
+}
+/// phase → novice 五步轨（新建/定稿/提交/开发/结果）：遗留向导的拆分/审核/
+/// 独立测试/验收步在 novice 视角折叠进“提交项目”与“结果”两步。
+fn novice_rail(phase: &str) -> (usize, [bool; 5]) {
+    let (current, done_count) = match phase {
+        "needs_document" | "document_review" => (1, 1),
+        "confirmed" | "splitting" | "task_review" | "redoing" => (2, 2),
+        "ready" | "developing" => (3, 3),
+        "developed" | "testing" | "test_failed" | "repairing" | "awaiting_acceptance" => (4, 4),
+        "accepted" => (4, 5),
+        _ => (1, 1),
     };
-    Some(HomeRow {
-        id: project.id.clone(),
-        title: format!("{} · {}", project.name, short_phase(project)),
-        detail,
-        cta: "继续",
-    })
+    let mut done = [false; 5];
+    for slot in done.iter_mut().take(done_count) { *slot = true; }
+    (current, done)
 }
 
 fn recent_projects(snapshot: &AppSnapshot) -> Vec<&ProjectSnapshot> {
@@ -381,6 +406,8 @@ pub struct Projects {
     skills_toggle: bool,
     /// 左栏点击“会话”时置位，由 Workbench 取走并切到远程会话页。
     sessions_toggle: bool,
+    /// 首页状态条“去待办”按钮 → 待办页（Workbench 消费）。
+    todo_toggle: bool,
     /// 首页收件箱点击远程会话条目时置位（run_id），由 Workbench 取走并
     /// 打开会话页且选中该账本行。
     sessions_focus: Option<String>,
@@ -401,7 +428,7 @@ pub struct Projects {
 }
 impl Default for Projects {
     fn default() -> Self {
-        Self { selected: None, home: false, skills_open: false, skills_toggle: false, sessions_toggle: false, sessions_focus: None, name: "新项目".into(), path: String::new(), config_path: String::new(), review_reasons: BTreeMap::new(), repair_reason: String::new(), plan_edits: BTreeMap::new(), receipts_view: Vec::new(), output: None, reveal_output: false, confirm_delete: None, #[cfg(windows)] picker: None }
+        Self { selected: None, home: false, skills_open: false, skills_toggle: false, sessions_toggle: false, todo_toggle: false, sessions_focus: None, name: "新项目".into(), path: String::new(), config_path: String::new(), review_reasons: BTreeMap::new(), repair_reason: String::new(), plan_edits: BTreeMap::new(), receipts_view: Vec::new(), output: None, reveal_output: false, confirm_delete: None, #[cfg(windows)] picker: None }
     }
 }
 
@@ -428,6 +455,10 @@ impl Projects {
     /// 左栏“会话”点击：由 Workbench 取走后切到远程会话页。
     pub fn take_sessions_toggle(&mut self) -> bool {
         std::mem::take(&mut self.sessions_toggle)
+    }
+    /// 首页状态条“去待办”点击：由 Workbench 取走后切到待办页。
+    pub fn take_todo_toggle(&mut self) -> bool {
+        std::mem::take(&mut self.todo_toggle)
     }
     /// 首页收件箱远程会话条目的导航目标（run_id）：由 Workbench 取走后
     /// 打开会话页并选中该账本行。
@@ -740,24 +771,26 @@ impl Projects {
     /// 方案 A：工作台首页。四个只读分区全部由快照派生，行内按钮只做导航
     /// （打开项目），不派发任何 `UiCommand`。
     fn home_page(&mut self, ui: &mut egui::Ui, snapshot: &AppSnapshot) {
-        components::page_header(ui, "工作台", "现在最值得做什么：先处理需要您的项目，再看执行中，最后继续上次工作。");
+        components::page_header(ui, "工作台", "现在最值得做什么：先处理需要您的项目；排队与会话事件在待办页。");
         let mut action_rows = Vec::new();
         let mut running_rows = Vec::new();
-        let mut continue_rows = Vec::new();
         for project in &snapshot.projects {
             let run = latest_work_run(snapshot, &project.id);
             if let Some(row) = home_action_row(project, run) {
                 action_rows.push(row);
             } else if let Some(row) = home_running_row(project, run, snapshot) {
                 running_rows.push(row);
-            } else if let Some(row) = home_continue_row(project, run) {
-                continue_rows.push(row);
             }
         }
+        // 三 tile 压缩为一行状态条；执行中/排队/会话事件的明细归待办页（跳转按钮），
+        // 会话本体归终端页——首页不再投影远程会话。
         ui.horizontal_wrapped(|ui| {
-            components::stat_tile(ui, "需要您处理", &action_rows.len().to_string(), "点开即可继续", if action_rows.is_empty() { theme::MUTED } else { theme::WARN });
-            components::stat_tile(ui, "正在执行", &running_rows.len().to_string(), "只读进度", theme::BRAND);
-            components::stat_tile(ui, "可继续", &continue_rows.len().to_string(), "从断点继续", theme::MUTED);
+            ui.label(RichText::new(format!("待确认 {} · 执行中 {} · 排队 {}",
+                action_rows.len(), running_rows.len(), snapshot.queued_projects.len()))
+                .color(theme::TEXT).size(13.));
+            if ui.button("去待办").clicked() {
+                self.todo_toggle = true;
+            }
         });
         let mut open: Option<String> = None;
         components::quiet_section(ui, "需要您处理", |ui| {
@@ -766,52 +799,6 @@ impl Projects {
             }
             for row in &action_rows {
                 home_row(ui, row, &mut open);
-            }
-        });
-        components::quiet_section(ui, "正在执行", |ui| {
-            if running_rows.is_empty() {
-                ui.label(RichText::new("当前没有正在执行的项目。").color(theme::MUTED));
-            }
-            for row in &running_rows {
-                home_row(ui, row, &mut open);
-            }
-        });
-        components::quiet_section(ui, "继续上次工作", |ui| {
-            if continue_rows.is_empty() {
-                ui.label(RichText::new("没有可继续的项目；已验收或尚未开始的版本不会出现在这里。").color(theme::MUTED));
-            }
-            for row in &continue_rows {
-                home_row(ui, row, &mut open);
-            }
-        });
-        // 远程会话收件箱：账本驱动的两条入口——unknown 行需要先查询恢复（run
-        // 终态的行不算 unknown：放弃过的会话不再是可恢复的）；已终态的简单任
-        // 务行可回看结果摘要。条目只导航到会话页，不派发命令。
-        let run_terminal = |status: &str| matches!(status, "done" | "failed" | "exited" | "stopped" | "abandoned");
-        let unknown_remote: Vec<&agentranch::core::remote_ledger::RemoteSessionView> = snapshot.remote_sessions.iter()
-            .filter(|row| !run_terminal(&row.run_status) && (row.session_status == "unknown" || row.run_status == "unknown")).collect();
-        let terminal_simple: Vec<&agentranch::core::remote_ledger::RemoteSessionView> = snapshot.remote_sessions.iter()
-            .filter(|row| row.mode == "simple_task" && !row.session_status.is_empty()
-                && (run_terminal(&row.session_status) || run_terminal(&row.run_status)))
-            .collect();
-        components::quiet_section(ui, "远程会话", |ui| {
-            if unknown_remote.is_empty() && terminal_simple.is_empty() {
-                ui.label(RichText::new("没有需要关注的远程会话。").color(theme::MUTED));
-            }
-            for row in unknown_remote.iter() {
-                let label = format!("{} · 需恢复（查询远端）", remote_inbox_label(row));
-                if ui.button(label).clicked() {
-                    self.sessions_toggle = true;
-                    self.sessions_focus = Some(row.run_id.clone());
-                }
-            }
-            for row in terminal_simple.iter() {
-                let outcome = if row.run_status == "abandoned" || row.session_status == "abandoned" { "已放弃（查看会话）" } else { "已结束（查看结果）" };
-                let label = format!("{} · {}", remote_inbox_label(row), outcome);
-                if ui.button(label).clicked() {
-                    self.sessions_toggle = true;
-                    self.sessions_focus = Some(row.run_id.clone());
-                }
             }
         });
         components::quiet_section(ui, "最近项目", |ui| {
@@ -930,6 +917,10 @@ impl Projects {
             ui.label(RichText::new(format!("当前任务：{task_value}")).color(task_tone).size(13.));
         });
         ui.add_space(6.);
+        // 单列流第一条：novice 五步进度轨（遗留向导词不进 novice 页；
+        // 六步轨保留在诊断视图）。
+        novice_rail_block(ui, &project.phase);
+        ui.add_space(6.);
 
         // 方案 B：唯一焦点 = 现在该做什么。文案与原“进度”区完全一致，
         // 只是提到进度条上方的执行线里，动作按钮仍留在各自步骤区（唯一主色）。
@@ -960,27 +951,9 @@ impl Projects {
 
         // The current step's controls come right under “现在做” so the main
         // action stays above the fold.
-        if !document_ready {
-            components::quiet_section(ui, "定稿设计", |ui| {
-                self.step_body(ui, 1, project, pending, commands);
-            });
-        }
-
-        components::quiet_section(ui, "进度", |ui| {
-            components::stepper(ui, &[
-                ("新建项目", true, false),
-                ("定稿设计", document_ready, !document_ready),
-                ("提交项目", work_run.is_some_and(|run| run.run.status == "done"), document_ready && work_run.is_none()),
-            ]);
+        components::quiet_section(ui, "定稿设计", |ui| {
+            self.step_body(ui, 1, project, pending, commands);
         });
-
-        self.render_live(ui, id, work_run);
-
-        if document_ready {
-            components::quiet_section(ui, "定稿设计", |ui| {
-                self.step_body(ui, 1, project, pending, commands);
-            });
-        }
 
         // §6.1: the file plan is the step list. Each step writes exactly one
         // planned file; paths are fixed before execution starts.
@@ -1050,7 +1023,6 @@ impl Projects {
             if queued_here {
                 ui.label(RichText::new("已排队：所有电脑名额已占用，等待有空位的电脑后自动开始；钉定的电脑不会换机。").color(theme::WARN));
             }
-            Self::render_result_summary(ui, work_run);
             if work_run.is_none() && can_submit {
                 if worker_gate == WorkerSubmitGate::Occupied {
                     ui.label("所有电脑名额已占用；提交项目会进入等待队列，有空位的电脑后自动开始（已排队）。");
@@ -1119,6 +1091,15 @@ impl Projects {
                 action(ui, pending, commands, "刷新项目", true, &format!("project:{id}:refresh"), format!("refresh:{id}"), UiCommand::ProjectRefresh { project_id: id.clone() });
             });
         }
+        // 运行详情折叠层：SSE 实时输出收进折叠；默认展开仅当有活跃任务或结果未知。
+        egui::CollapsingHeader::new("运行详情")
+            .id_salt(("project-run-details", id))
+            .default_open(any_live_task || active_work)
+            .show(ui, |ui| self.render_live(ui, id, work_run));
+        // 产物与结果核对自成一区（结果摘要自“项目提交”移出）。
+        components::quiet_section(ui, "产物", |ui| {
+            Self::render_result_summary(ui, work_run);
+        });
         self.render_receipts(ui);
     }
 
@@ -1139,19 +1120,7 @@ impl Projects {
         // Compact progress rail for glanceability; markers derive from the
         // persisted phase only and never gate anything.
         ui.add_space(2.);
-        ui.group(|ui| {
-            ui.set_min_width(ui.available_width());
-            ui.strong("进度");
-            ui.horizontal_wrapped(|ui| {
-                for (index, step) in RAIL_STEPS.iter().enumerate() {
-                    if index > 0 { ui.label(RichText::new("→").weak()); }
-                    let marker = if done[index] { "✓" } else if index == current { "▶" } else { "○" };
-                    let color = if done[index] { theme::OK_GREEN } else if index == current { theme::BRAND } else { ui.visuals().weak_text_color() };
-                    ui.label(RichText::new(format!("{marker} {step}")).color(color));
-                }
-            });
-            ui.label(RichText::new(rail_now(&project.phase)).color(theme::BRAND));
-        });
+        rail_block(ui, &project.phase);
         // Blockers sit directly under the rail: they explain why the current
         // step cannot proceed right now, before any step detail.
         for reason in &project.blockers {

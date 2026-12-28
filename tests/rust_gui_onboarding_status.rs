@@ -268,12 +268,17 @@ fn project_flow_precedes_sse_on_main_workspace() {
     let context = egui::Context::default();
     let mut workbench = app(&context);
     let mut snapshot = snapshot(None);
-    snapshot.projects.push(project_snapshot("layout-project", false));
+    // 文档已确认 + 活跃运行：运行详情折叠层默认展开，SSE 正文才会渲染。
+    snapshot.projects.push(project_snapshot("layout-project", true));
+    snapshot.runs.push(project_run("layout-project", "running", project_work_detail("layout-project")));
     workbench.set_snapshot_for_test(snapshot);
     go_to_projects(&mut workbench, &context);
     let output = frame(&mut workbench, &context, vec![]);
     let y = |label| output.shapes.iter().find_map(|shape| label_center(&shape.shape, label)).unwrap().y;
-    assert!(y("进度") < y("模型实时输出（SSE）"), "workflow must be before output");
+    // 单列流：进度轨 → 需要您处理（现在做）→ 运行详情折叠层（SSE 移入其内）。
+    assert!(y("进度") < y("现在做"), "phase rail must precede the action block");
+    assert!(y("现在做") < y("运行详情"), "action block must precede run details");
+    assert!(y("运行详情") < y("模型实时输出（SSE）"), "SSE must render inside the run-details collapse");
 }
 
 #[test]
@@ -1177,11 +1182,14 @@ fn novice_project_card_exposes_wizard_gates_and_hides_internal_controls() {
 
 #[test]
 fn novice_project_card_distinguishes_connected_gate_and_active_unknown_admitted_results() {
-    let context = egui::Context::default();
     let id = "project-fixture";
     let document = project_snapshot(id, true);
 
-    let mut connected = app(&context);
+    // 每个 workbench 独立 egui Context：折叠层等持久 egui 状态按 Id 存在
+    // Context 里，共用 Context 会把前一个 workbench 的折叠开合串给下一个
+    // （2026-12-28 Task 6 实测：connected 先建“运行详情”=关，active 复用）。
+    let connected_context = egui::Context::default();
+    let mut connected = app(&connected_context);
     connected.set_snapshot_for_test(AppSnapshot {
         projects: vec![document.clone()],
         gateways: vec![GatewayView {
@@ -1195,39 +1203,42 @@ fn novice_project_card_distinguishes_connected_gate_and_active_unknown_admitted_
         }],
         ..snapshot(None)
     });
-    go_to_projects(&mut connected, &context);
-    let connected_text = rendered(&mut connected, &context);
+    go_to_projects(&mut connected, &connected_context);
+    let connected_text = rendered(&mut connected, &connected_context);
     assert!(connected_text.contains("Worker 已连接，可提交项目"), "connected gate copy missing: {connected_text}");
 
-    let mut active = app(&context);
+    let active_context = egui::Context::default();
+    let mut active = app(&active_context);
     active.set_snapshot_for_test(AppSnapshot {
         projects: vec![document.clone()],
         runs: vec![project_run(id, "running", project_work_detail(id))],
         gateways: Vec::new(),
         ..snapshot(None)
     });
-    go_to_projects(&mut active, &context);
-    let active_text = rendered(&mut active, &context);
+    go_to_projects(&mut active, &active_context);
+    let active_text = rendered(&mut active, &active_context);
     assert!(active_text.contains("最终任务结果：尚未返回"), "active project must remain pre-terminal: {active_text}");
     assert!(active_text.contains("准入状态：尚未形成终态"), "active project must not claim admission: {active_text}");
     assert!(active_text.contains("本次会话没有该任务的实时正文"), "snapshot-only run must not invent live output: {active_text}");
     assert!(!active_text.contains("准入状态：已准入"));
 
-    let mut unknown = app(&context);
+    let unknown_context = egui::Context::default();
+    let mut unknown = app(&unknown_context);
     unknown.set_snapshot_for_test(AppSnapshot {
         projects: vec![document.clone()],
         runs: vec![project_run(id, "unknown", project_work_detail(id))],
         gateways: Vec::new(),
         ..snapshot(None)
     });
-    go_to_projects(&mut unknown, &context);
-    let unknown_text = rendered(&mut unknown, &context);
+    go_to_projects(&mut unknown, &unknown_context);
+    let unknown_text = rendered(&mut unknown, &unknown_context);
     assert!(unknown_text.contains("最终任务结果：结果未知"), "unknown result must remain explicit: {unknown_text}");
     assert!(unknown_text.contains("名额保留；不要手动释放或自动重跑"), "unknown result must preserve reservation guidance: {unknown_text}");
     assert!(!unknown_text.contains("准入状态：已准入"));
 
     let artifact_dir = "C:\\managed\\artifacts\\run-done";
-    let mut admitted = app(&context);
+    let admitted_context = egui::Context::default();
+    let mut admitted = app(&admitted_context);
     admitted.set_snapshot_for_test(AppSnapshot {
         projects: vec![document],
         runs: vec![project_run(id, "done", serde_json::json!({
@@ -1239,14 +1250,15 @@ fn novice_project_card_distinguishes_connected_gate_and_active_unknown_admitted_
         gateways: Vec::new(),
         ..snapshot(None)
     });
-    go_to_projects(&mut admitted, &context);
-    let admitted_text = rendered(&mut admitted, &context);
+    go_to_projects(&mut admitted, &admitted_context);
+    let admitted_text = rendered(&mut admitted, &admitted_context);
     assert!(admitted_text.contains("最终任务结果：完成"), "admitted task result missing: {admitted_text}");
     assert!(admitted_text.contains("准入状态：已准入"), "complete evidence must be admitted: {admitted_text}");
     assert!(admitted_text.contains(&format!("产物目录：{artifact_dir}")), "materialized artifact path missing: {admitted_text}");
     assert!(admitted_text.contains(artifact_dir), "artifact directory missing from admitted result: {admitted_text}");
 
-    let mut incomplete = app(&context);
+    let incomplete_context = egui::Context::default();
+    let mut incomplete = app(&incomplete_context);
     incomplete.set_snapshot_for_test(AppSnapshot {
         projects: vec![project_snapshot(id, true)],
         runs: vec![project_run(id, "done", serde_json::json!({
@@ -1256,8 +1268,8 @@ fn novice_project_card_distinguishes_connected_gate_and_active_unknown_admitted_
         gateways: Vec::new(),
         ..snapshot(None)
     });
-    go_to_projects(&mut incomplete, &context);
-    let incomplete_text = rendered(&mut incomplete, &context);
+    go_to_projects(&mut incomplete, &incomplete_context);
+    let incomplete_text = rendered(&mut incomplete, &incomplete_context);
     assert!(incomplete_text.contains("准入状态：未准入"), "missing proof/artifact must stay unadmitted: {incomplete_text}");
     assert!(!incomplete_text.contains("准入状态：已准入"), "owner_admission alone must not claim admission: {incomplete_text}");
 }
