@@ -98,7 +98,7 @@ pub fn host_rows<'a>(
     };
     for row in ledger {
         let has_view = views.iter().any(|view| view.id == row.session_id);
-        let affordance = remote_tab_status(&row.session_status, &row.run_status, has_view, true);
+        let affordance = remote_tab_status(&row.session_status, &row.run_status, has_view, !row.non_reattachable);
         let label = format!("{} {}", status_chip(&row.session_status, affordance), ledger_title(&row.label, &row.run_id));
         push_session(&row.host, SessionRow { session_id: row.session_id.clone(), label });
     }
@@ -565,6 +565,18 @@ impl TerminalPage {
                     tab.bridge.borrow_mut().inbox.push_back(bytes);
                 }
             }
+            // 终审 Important 2：输入面由会话状态门住。只有 running 才回写
+            // 键入（send_input 的唯一受理态）；starting 先囤字节（等 running
+            // 后照常回写，不报错）；queued/终态/无视图的键入是垃圾——丢弃，
+            // 绝不逐帧 send_input 刷错误。
+            match views.iter().find(|view| view.id == tab.session_id).map(|view| view.status.as_str()) {
+                Some("running") => {}
+                Some("starting") => continue,
+                _ => {
+                    tab.bridge.borrow_mut().outbox.clear();
+                    continue;
+                }
+            }
             loop {
                 let next = tab.bridge.borrow_mut().outbox.pop_front();
                 let Some(bytes) = next else { break };
@@ -656,9 +668,9 @@ impl TerminalPage {
             }
             Active::Remote(session_id) => {
                 let row = snapshot.remote_sessions.iter().find(|row| row.session_id == session_id);
+                let has_runtime = self.remotes.iter().any(|tab| tab.session_id == session_id);
+                let affordance = row.map(|row| remote_tab_status(&row.session_status, &row.run_status, has_runtime, !row.non_reattachable));
                 if let Some(row) = row {
-                    let has_runtime = self.remotes.iter().any(|tab| tab.session_id == session_id);
-                    let affordance = remote_tab_status(&row.session_status, &row.run_status, has_runtime, true);
                     let info = RemoteBarInfo {
                         session_id: &row.session_id,
                         run_id: &row.run_id,
@@ -668,7 +680,14 @@ impl TerminalPage {
                         diff_sha256: row.diff_sha256.as_deref(),
                         session_status: &row.session_status,
                     };
-                    self.remote_status_bar(ui, sessions, &info, affordance, active_workers, commands);
+                    self.remote_status_bar(ui, sessions, &info, affordance.unwrap(), active_workers, commands);
+                }
+                // 占位形态（排队/未知）绝不渲染终端本体——没跑起来的会话
+                // 不该收键盘（终审 Important 2：affordance 门状态条，也门
+                // 终端 widget 本体）。
+                if affordance == Some(TabAffordance::Placeholder) {
+                    ui.label(RichText::new(remote_placeholder_text(row.map(|r| r.session_status.as_str()))).color(theme::MUTED));
+                    return;
                 }
                 let Some(index) = self.remotes.iter().position(|tab| tab.session_id == session_id) else {
                     ui.label(RichText::new(remote_placeholder_text(row.map(|r| r.session_status.as_str()))).color(theme::MUTED));
@@ -676,7 +695,9 @@ impl TerminalPage {
                 };
                 ui.add_space(2.);
                 let response = self.remotes[index].runtime.show(ui);
-                if self.remotes[index].needs_focus {
+                // 只有 Interactive 抢键盘焦点：ReadOnly/Reconnect 的键入无处可去。
+                if self.remotes[index].needs_focus
+                    && affordance.unwrap_or(TabAffordance::Interactive) == TabAffordance::Interactive {
                     response.response.request_focus();
                     self.remotes[index].needs_focus = false;
                 }
@@ -799,9 +820,13 @@ fn remote_placeholder_text(session_status: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        advance_cursor, host_rows, host_status, remote_tab_status, ConfiguredWorker, FeedBuffer,
-        GatewayView, HostStatus, RemoteSessionView, SshRelayState, SessionView, TabAffordance,
+        advance_cursor, host_rows, host_status, remote_config, remote_tab_status, ConfiguredWorker,
+        FeedBuffer, GatewayView, HostStatus, RelayBridge, RemoteSessionView, RemoteSessions,
+        RemoteTab, SshRelayInput, SshRelayState, SessionView, TabAffordance, TerminalPage,
+        TerminalRuntime,
     };
+    use std::cell::RefCell;
+    use std::rc::Rc;
     use super::super::connection_settings::WorkerRole;
 
     fn worker(host: &str) -> ConfiguredWorker {
@@ -1001,5 +1026,73 @@ mod tests {
         assert_eq!(advance_cursor(100, 50), 100);
         assert_eq!(advance_cursor(100, 150), 150);
         assert_eq!(advance_cursor(0, 0), 0);
+    }
+
+    /// 终审 Important 1：账本的 tmux 能力位必须接线——有 tmux 的断线行
+    /// 是 ▲（Reconnect，可重连续接管），无 tmux 的是 △（QueryOnly，只能
+    /// 查询，重连按钮必失败不该出现）。
+    #[test]
+    fn host_rows_non_reattachable_disconnected_is_query_only() {
+        let reattachable = ledger("203.0.113.9", "s9", "断线会话", "disconnected");
+        let rows = host_rows(&[], &[], &[reattachable], &[]);
+        assert!(rows[0].sessions[0].label.starts_with("▲disconnected"),
+            "reattachable disconnected row still offers reconnect: {rows:?}");
+
+        let mut no_tmux = ledger("203.0.113.9", "s9", "断线会话", "disconnected");
+        no_tmux.non_reattachable = true;
+        let rows = host_rows(&[], &[], &[no_tmux], &[]);
+        assert!(rows[0].sessions[0].label.starts_with("△disconnected"),
+            "tmux-less disconnected row must be query-only: {rows:?}");
+    }
+
+    /// 键盘字节预载进 outbox 的远程 tab + 会话注册表（空注册表：任何
+    /// send_input 都报 unknown session）。视图由各测试自建。
+    fn page_with_outbox(session_id: &str) -> (TerminalPage, Rc<RefCell<RelayBridge>>, RemoteSessions) {
+        let mut page = TerminalPage::new();
+        let bridge = Rc::new(RefCell::new(RelayBridge::default()));
+        bridge.borrow_mut().outbox.push_back(b"ls\n".to_vec());
+        page.remotes.push(RemoteTab {
+            session_id: session_id.into(),
+            runtime: TerminalRuntime::with_config(SshRelayInput::new(bridge.clone()), remote_config()),
+            bridge: bridge.clone(),
+            state: SshRelayState::default(),
+            needs_focus: false,
+        });
+        let sessions = RemoteSessions::with_paths("unused".into(), "unused".into());
+        (page, bridge, sessions)
+    }
+
+    /// 终审 Important 2：affordance 必须门住输入面。queued（还没跑起来）
+    /// 的会话 tab 绝不 send_input——键入是垃圾，逐帧报错只会刷屏；陈旧
+    /// 字节直接丢弃。
+    #[test]
+    fn pump_clears_stale_outbox_for_queued_views_without_send_input() {
+        let (mut page, bridge, sessions) = page_with_outbox("s-queued");
+        let queued = view("s-queued", "10.0.0.1", "queued");
+        page.pump_remote(&sessions, &[queued]);
+        assert!(page.error.is_none(), "queued view must never attempt send_input: {:?}", page.error);
+        assert!(bridge.borrow().outbox.is_empty(), "stale keystrokes into a queued session are dropped");
+    }
+
+    /// starting 会话的键入先囤着（等 running 后照常回写），不报错也不丢。
+    #[test]
+    fn pump_buffers_outbox_for_starting_views() {
+        let (mut page, bridge, sessions) = page_with_outbox("s-start");
+        let starting = view("s-start", "10.0.0.1", "starting");
+        page.pump_remote(&sessions, &[starting]);
+        assert!(page.error.is_none(), "starting view must not attempt send_input: {:?}", page.error);
+        assert_eq!(bridge.borrow().outbox.len(), 1, "starting keystrokes stay buffered until the session runs");
+    }
+
+    /// 对照组：running 会话的键入照常尝试回写。注册表里没有该会话，
+    /// send_input 报错被页面记下——报错本身证明 drain 路径没被门误伤。
+    #[test]
+    fn pump_still_drains_outbox_for_running_views() {
+        let (mut page, bridge, sessions) = page_with_outbox("s-live");
+        let running = view("s-live", "10.0.0.1", "running");
+        page.pump_remote(&sessions, &[running]);
+        assert!(page.error.is_some(),
+            "running view still attempts send_input (the unknown-session error proves the drain fired)");
+        assert!(bridge.borrow().outbox.is_empty(), "drained bytes are consumed even when send fails");
     }
 }

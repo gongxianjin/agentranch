@@ -81,8 +81,8 @@ fn click_label(app: &mut desktop::Workbench, context: &egui::Context, label: &st
     for _ in 0..3 { frame(app, context, vec![]); }
 }
 
-/// 账本行 JSON 构造。`non_reattachable: true` 只在账本形状层面生效：
-/// 终端页目前对所有断线行按可重连处理（tmux 能力检测未接线）。
+/// 账本行 JSON 构造。默认 `non_reattachable: false`（Worker 有 tmux，
+/// 断线可重连）；无 tmux 的行用 [`unreattachable`] 翻转（△ 只能查询）。
 fn row(run_id: &str, session_id: &str, label: &str, session_status: &str, run_status: &str, mode: &str, exit_code: Option<i32>, diff: Option<&str>) -> serde_json::Value {
     json!({
         "run_id": run_id, "session_id": session_id, "label": label,
@@ -90,8 +90,14 @@ fn row(run_id: &str, session_id: &str, label: &str, session_status: &str, run_st
         "session_status": session_status, "run_status": run_status,
         "exit_code": exit_code, "remote_session_id": null,
         "reconnect_count": 0, "last_output_seq": 0, "diff_sha256": diff,
-        "non_reattachable": true, "updated_at": 1
+        "non_reattachable": false, "updated_at": 1
     })
+}
+
+/// 把一行翻成「该 Worker 无 tmux 能力」：断线后不可重连，只能查询。
+fn unreattachable(mut row: serde_json::Value) -> serde_json::Value {
+    row["non_reattachable"] = serde_json::json!(true);
+    row
 }
 
 fn snapshot_with(rows: Vec<serde_json::Value>) -> AppSnapshot {
@@ -101,6 +107,22 @@ fn snapshot_with(rows: Vec<serde_json::Value>) -> AppSnapshot {
         "approvals": [], "errors": [], "unfinished": 0, "projects": [],
         "gateway": null, "provision_ledger": null, "remote_sessions": rows
     })).unwrap()
+}
+
+/// 终审 Important 1：账本的 tmux 能力位必须接线。无 tmux 的断线行是
+/// △ 查询态——不给重连（接管必失败），只给查询远端。
+#[test]
+fn tmux_less_disconnected_row_is_query_only() {
+    let context = egui::Context::default();
+    let (mut app, _root) = workbench(&context, vec![
+        unreattachable(row("run-d2", "sess-d2", "断线会话", "disconnected", "running", "interactive", None, None)),
+    ]);
+    go_to_terminal(&mut app, &context);
+    // rail 行的 chip 必须是 △（QueryOnly），不是 ▲（Reconnect）。
+    click_label(&mut app, &context, "△disconnected 断线会话");
+    let text = rendered(&mut app, &context);
+    assert!(text.contains("查询远端"), "query-only bar offers remote query: {text}");
+    assert!(!text.contains("重连"), "tmux-less disconnected row must not offer reconnect: {text}");
 }
 
 fn workbench(context: &egui::Context, rows: Vec<serde_json::Value>) -> (desktop::Workbench, tempfile::TempDir) {
