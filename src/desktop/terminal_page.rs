@@ -269,6 +269,9 @@ struct LocalTab {
     id: usize,
     title: String,
     runtime: TerminalRuntime<PtyBackend>,
+    /// 下一次渲染时请求键盘焦点（新开/被切换到时置位；用户实测反馈：
+    /// 切 tab 不聚焦时键入静默无效，必须像 Windows Terminal 一样跟手）。
+    needs_focus: bool,
 }
 
 /// 远程会话 tab（SSH/tmux 字节经 SshRelayInput 接入同一渲染器）。
@@ -277,6 +280,8 @@ struct RemoteTab {
     runtime: TerminalRuntime<SshRelayInput>,
     bridge: Rc<RefCell<RelayBridge>>,
     state: SshRelayState,
+    /// 同 LocalTab.needs_focus。
+    needs_focus: bool,
 }
 
 #[derive(Clone)]
@@ -292,6 +297,10 @@ pub struct TerminalPage {
     remotes: Vec<RemoteTab>,
     active: Option<Active>,
     error: Option<String>,
+    /// 本轮运行里被 ✕ 掉的会话 id：rail 不再渲染（账本记录不动，重启后回归）。
+    dismissed: std::collections::BTreeSet<String>,
+    /// 沉浸模式中央区渲染的「显示界面」点击（Workbench 每帧取走）。
+    restore_chrome: bool,
 }
 
 impl Default for TerminalPage {
@@ -302,6 +311,8 @@ impl Default for TerminalPage {
             remotes: Vec::new(),
             active: None,
             error: None,
+            dismissed: Default::default(),
+            restore_chrome: false,
         }
     }
 }
@@ -346,6 +357,45 @@ impl TerminalPage {
     /// 待办页/项目页跳转：定位到指定会话（运行时按帧懒创建）。
     pub fn focus_session(&mut self, session_id: &str) {
         self.active = Some(Active::Remote(session_id.to_owned()));
+        if let Some(tab) = self.remotes.iter_mut().find(|tab| tab.session_id == session_id) {
+            tab.needs_focus = true;
+        }
+    }
+
+    /// 沉浸模式的恢复请求（中央区「显示界面」按钮），每帧最多消费一次。
+    pub fn take_restore_request(&mut self) -> bool {
+        std::mem::take(&mut self.restore_chrome)
+    }
+
+    /// ✕ 关闭一个远程会话条目（rail 不再显示；本轮运行内不回归）。账本记录
+    /// 不动——重启后历史会话原样回来，与「未完成提交禁删」的项目侧硬边界
+    /// 一致。仍在跑/排队的会话先 stop（helper 收停机旗标；已退出的会话
+    /// stop 返回 Err，忽略即可）。若关的是当前激活 tab，切回第一个本地
+    /// tab（没有则空屏）。
+    pub fn dismiss_session(&mut self, sessions: &RemoteSessions, session_id: &str) {
+        self.dismissed.insert(session_id.to_owned());
+        let _ = sessions.stop(session_id);
+        if matches!(&self.active, Some(Active::Remote(active)) if active == session_id) {
+            self.active = self.locals.first().map(|local| Active::Local(local.id));
+        }
+        self.remotes.retain(|tab| tab.session_id != session_id);
+    }
+
+    /// 集成测试 seam：读各远程 tab 终端的屏幕文本。egui_xterm 把字形画进
+    /// `Shape::Mesh`（字体图集四边形），截图式 `rendered_text()` 收集不到
+    /// 终端内容，必须从 VT 解析器的活动快照取行文本。
+    #[cfg(test)]
+    pub fn remote_screen_texts_for_test(&mut self) -> Vec<String> {
+        self.remotes.iter_mut().map(|tab| {
+            let snapshot = tab.runtime.terminal_mut().active_snapshot();
+            let mut lines = Vec::new();
+            for row in 0..snapshot.rows {
+                if let Some(line) = snapshot.line_text(row) {
+                    lines.push(line);
+                }
+            }
+            lines.join("\n")
+        }).collect()
     }
 
     pub fn show(
@@ -356,14 +406,21 @@ impl TerminalPage {
         workers: &[ConfiguredWorker],
         state_dir: &str,
         commands: &mut Vec<(String, UiCommand)>,
+        chrome_hidden: bool,
     ) -> bool {
         sessions.pump();
-        let views = sessions.views();
+        // ✕ 掉的会话从 rail 消失：账本行与实时视图都过滤（中央渲染仍读原
+        // snapshot，但 dismiss 时已把 active 切走）。
+        let all_views = sessions.views();
+        let views: Vec<_> = all_views.iter().filter(|view| !self.dismissed.contains(&view.id)).cloned().collect();
+        let ledger: Vec<_> = snapshot.remote_sessions.iter().filter(|row| !self.dismissed.contains(&row.session_id)).cloned().collect();
         self.pump_remote(sessions, &views);
         let active_workers: Vec<&ConfiguredWorker> =
             workers.iter().filter(|worker| !worker.host.trim().is_empty()).collect();
         let ctx = ui.ctx().clone();
 
+        // 沉浸模式：rail 整个不渲染；pump/轮询照常，只少画一块面板。
+        if !chrome_hidden {
         egui::Panel::left("terminal-tabs").resizable(true).default_size(280.).min_size(220.).show(ui, |ui| {
             ui.label(RichText::new("终端").size(16.).strong());
             ui.small("本地 shell 与远程 Worker 终端共用同一渲染器。");
@@ -394,6 +451,9 @@ impl TerminalPage {
             }
             if let Some(id) = open_local {
                 self.active = Some(Active::Local(id));
+                if let Some(local) = self.locals.iter_mut().find(|local| local.id == id) {
+                    local.needs_focus = true;
+                }
             }
             if let Some(id) = close_local {
                 self.locals.retain(|local| local.id != id);
@@ -420,8 +480,9 @@ impl TerminalPage {
             // Termius 化（2026-12-28，用户裁定「Worker 即主机」）：每台已配置
             // Worker 一行（状态点 + 主机名），点行零表单直连该台；会话归属各自
             // 主机名下；无凭据的会话主机只读列出。
-            let rows = host_rows(&active_workers, &snapshot.gateways, &snapshot.remote_sessions, &views);
+            let rows = host_rows(&active_workers, &snapshot.gateways, &ledger, &views);
             let mut open_remote: Option<String> = None;
+            let mut dismiss_remote: Option<String> = None;
             for row in &rows {
                 let (dot, color) = match row.status {
                     HostStatus::Ready => ("●", theme::OK_GREEN),
@@ -446,18 +507,28 @@ impl TerminalPage {
                 }
                 for session in &row.sessions {
                     let selected = matches!(&self.active, Some(Active::Remote(id)) if *id == session.session_id);
-                    if ui.selectable_label(selected, &session.label).clicked() {
-                        open_remote = Some(session.session_id.clone());
-                    }
+                    ui.horizontal(|ui| {
+                        if ui.selectable_label(selected, &session.label).clicked() {
+                            open_remote = Some(session.session_id.clone());
+                        }
+                        // 删除（用户需求 2026-12-28：远程会话像本地终端一样支持 ✕）。
+                        if ui.small_button("✕").clicked() {
+                            dismiss_remote = Some(session.session_id.clone());
+                        }
+                    });
                 }
             }
             if let Some(id) = open_remote {
                 self.focus_session(&id);
             }
+            if let Some(id) = dismiss_remote {
+                self.dismiss_session(sessions, &id);
+            }
         });
+        } // end !chrome_hidden (rail)
 
         egui::CentralPanel::default().show(ui, |ui| {
-            self.central(ui, sessions, snapshot, &active_workers, commands);
+            self.central(ui, sessions, snapshot, &active_workers, commands, chrome_hidden);
         });
         false
     }
@@ -475,6 +546,7 @@ impl TerminalPage {
                     runtime,
                     bridge,
                     state: SshRelayState::default(),
+                    needs_focus: true,
                 });
             }
         }
@@ -520,7 +592,7 @@ impl TerminalPage {
         backend.set_repaint_callback(Some(Box::new(move || repaint_ctx.request_repaint())));
         let runtime = TerminalRuntime::with_config(backend, TerminalConfig::default());
         *next_id += 1;
-        locals.push(LocalTab { id, title: format!("本地 {}", id + 1), runtime });
+        locals.push(LocalTab { id, title: format!("本地 {}", id + 1), runtime, needs_focus: true });
         Ok(())
     }
 
@@ -542,6 +614,7 @@ impl TerminalPage {
             runtime,
             bridge,
             state: SshRelayState::default(),
+            needs_focus: true,
         });
         Ok(session_id)
     }
@@ -554,9 +627,19 @@ impl TerminalPage {
         snapshot: &AppSnapshot,
         active_workers: &[&ConfiguredWorker],
         commands: &mut Vec<(String, UiCommand)>,
+        chrome_hidden: bool,
     ) {
+        // 沉浸模式恢复口：终端吃键盘焦点，恢复控件必须鼠标可达。细条贴顶，
+        // 只占一行。
+        if chrome_hidden {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("显示界面").clicked() { self.restore_chrome = true; }
+            });
+        }
         let Some(active) = self.active.clone() else {
-            ui.label(RichText::new("点左侧“＋ 新建终端”打开本地 shell；或“＋ 远程终端”连到 Worker。").color(theme::MUTED));
+            if !chrome_hidden {
+                ui.label(RichText::new("点左侧“＋ 新建终端”打开本地 shell；或“＋ 远程终端”连到 Worker。").color(theme::MUTED));
+            }
             return;
         };
         match active {
@@ -565,7 +648,11 @@ impl TerminalPage {
                     ui.label(RichText::new("该终端已关闭。").color(theme::MUTED));
                     return;
                 };
-                self.locals[index].runtime.show(ui);
+                let response = self.locals[index].runtime.show(ui);
+                if self.locals[index].needs_focus {
+                    response.response.request_focus();
+                    self.locals[index].needs_focus = false;
+                }
             }
             Active::Remote(session_id) => {
                 let row = snapshot.remote_sessions.iter().find(|row| row.session_id == session_id);
@@ -588,7 +675,11 @@ impl TerminalPage {
                     return;
                 };
                 ui.add_space(2.);
-                self.remotes[index].runtime.show(ui);
+                let response = self.remotes[index].runtime.show(ui);
+                if self.remotes[index].needs_focus {
+                    response.response.request_focus();
+                    self.remotes[index].needs_focus = false;
+                }
             }
         }
     }

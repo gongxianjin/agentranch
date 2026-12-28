@@ -92,6 +92,30 @@ fn terminal_page_offers_instant_local_tabs_and_zero_form_remote() {
     assert!(!text.contains("新建远程会话"), "the creation form must be gone: {text}");
 }
 
+// 用户需求 2026-12-28：一键隐藏顶栏 + 左侧终端 rail（沉浸模式），只留终端
+// 内容。恢复控件必须保持鼠标可达——终端吃键盘焦点，快捷键不可靠。
+#[test]
+fn immersive_mode_hides_toolbar_and_rail_until_restore_is_clicked() {
+    let t = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = app(t.path(), Mode::Local);
+    let text = rendered_text(&render(&mut app, &ctx));
+    assert!(text.contains("agentranch 工作台"), "toolbar starts visible: {text}");
+    assert!(text.contains("本地 shell 与远程 Worker 终端共用同一渲染器"), "terminal rail starts visible: {text}");
+    assert!(text.contains("节点与依赖"), "bottom status strip starts visible: {text}");
+
+    click_label(&mut app, &ctx, "沉浸模式");
+    let text = rendered_text(&render(&mut app, &ctx));
+    assert!(!text.contains("agentranch 工作台"), "toolbar must hide in immersive mode: {text}");
+    assert!(!text.contains("本地 shell 与远程 Worker 终端共用同一渲染器"), "terminal rail must hide in immersive mode: {text}");
+    assert!(!text.contains("节点与依赖"), "bottom status strip must hide too: {text}");
+    assert!(text.contains("显示界面"), "a mouse-reachable restore control must remain: {text}");
+
+    click_label(&mut app, &ctx, "显示界面");
+    let text = rendered_text(&render(&mut app, &ctx));
+    assert!(text.contains("agentranch 工作台"), "toolbar must come back after restore: {text}");
+    assert!(text.contains("本地 shell 与远程 Worker 终端共用同一渲染器"), "rail must come back after restore: {text}");
+}
+
 // 四页 IA：默认启动落在终端页（日常主入口）；项目工作流仍是设计文档驱动，
 // 不得退回固定样例任务派发。
 #[test]

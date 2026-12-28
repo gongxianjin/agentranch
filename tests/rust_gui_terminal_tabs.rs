@@ -228,3 +228,81 @@ fn sessions_render_grouped_under_their_host_rows() {
     assert!(live < host_b, "session must render under its own host, before the next host: {text}");
     assert!(host_b < unknown, "orphan host row precedes its sessions: {text}");
 }
+
+/// 新开的终端 tab 必须自动持有键盘焦点：点「＋ 新建终端」（或切任意 tab）
+/// 后立即可敲命令，不需要再点一次终端内部。用户实测反馈（2026-12-28）：
+/// 「连上了，但点远程终端没有反应」——切 tab 不聚焦时键入静默无效。
+#[test]
+fn new_tab_holds_keyboard_focus_immediately() {
+    let t = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = app(t.path(), Mode::Local);
+    app.set_page_for_test(desktop::Page::Terminal);
+    click_label(&mut app, &ctx, "＋ 新建终端");
+    let _ = render(&mut app, &ctx);
+    assert!(
+        ctx.memory(|memory| memory.focused()).is_some(),
+        "a freshly opened terminal tab must hold keyboard focus; rendered: {}",
+        rendered_text(&render(&mut app, &ctx)),
+    );
+    // 再开第二个并切换：焦点必须跟随激活 tab（不会留在旧 tab 上）。
+    click_label(&mut app, &ctx, "＋ 新建终端");
+    let _ = render(&mut app, &ctx);
+    assert!(ctx.memory(|memory| memory.focused()).is_some(), "switching tabs must refocus the active terminal");
+}
+
+/// 会话行必须有 ✕：点掉后该会话从 rail 消失（宿主行保留）。用户需求
+/// （2026-12-28）：远程会话要像本地终端一样支持删除。
+#[test]
+fn session_row_close_button_dismisses_it_from_the_rail() {
+    fn session_row(id: &str, host: &str, label: &str, status: &str) -> RemoteSessionView {
+        RemoteSessionView {
+            run_id: format!("run-{id}"),
+            session_id: id.into(),
+            label: label.into(),
+            host: host.into(),
+            port: 22,
+            username: "root".into(),
+            mode: "interactive".into(),
+            session_status: status.into(),
+            run_status: status.into(),
+            exit_code: None,
+            remote_session_id: None,
+            reconnect_count: 0,
+            last_output_seq: 0,
+            diff_sha256: None,
+            non_reattachable: false,
+            updated_at: 0,
+        }
+    }
+    let t = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = app(t.path(), Mode::Local);
+    app.set_configured_workers_for_test(["172.28.8.221", "", "", ""], "pw");
+    app.set_page_for_test(desktop::Page::Terminal);
+    app.set_snapshot_for_test(AppSnapshot {
+        mode: Mode::Local,
+        role: "test".into(),
+        readiness: Readiness::NotReady,
+        actor: None,
+        observed_at: 0,
+        running: true,
+        dependencies: vec![],
+        runs: vec![],
+        nodes: vec![],
+        approvals: vec![],
+        errors: vec![],
+        unfinished: 0,
+        projects: vec![],
+        gateways: vec![],
+        provision_ledger: None,
+        queued_projects: vec![],
+        remote_sessions: vec![
+            session_row("sess-x", "172.28.8.221", "实时会话", "exited"),
+        ],
+    });
+    let text = rendered_text(&render(&mut app, &ctx));
+    assert!(text.contains("■exited 实时会话"), "session row must render before dismissal: {text}");
+    click_label(&mut app, &ctx, "✕");
+    let after = rendered_text(&render(&mut app, &ctx));
+    assert!(!after.contains("■exited 实时会话"), "dismissed session row must vanish from the rail: {after}");
+    assert!(after.contains("○ 172.28.8.221"), "the host row itself must stay: {after}");
+}

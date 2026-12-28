@@ -221,6 +221,9 @@ pub struct Workbench {
     remote_sessions: Arc<agentranch::core::remote_sessions::RemoteSessions>,
     /// 四页 IA 的当前页；诊断模式叠加其上，退出诊断回到该页。
     page: Page,
+    /// 沉浸模式（用户需求 2026-12-28）：一键隐藏顶栏 + 底部状态条 + 终端
+    /// rail，只留终端内容；仅终端页可进入，恢复按钮鼠标可达。
+    chrome_hidden: bool,
     /// 终端页（terminal_page 模块）：本地 shell 与远程 Worker 会话的真终端。
     terminal_page: terminal_page::TerminalPage,
     /// 待办页（todo_page 模块）：确认/被阻塞/排队/会话事件四分组的收件箱。
@@ -372,7 +375,7 @@ impl Workbench {
         #[cfg(test)]
         let settings_store = worker_settings::SettingsStore::with_vault(std::path::Path::new(&state_dir), Box::new(settings_vault::TestVault));
         let connection_settings_store = connection_settings::ConnectionSettingsStore::new(std::path::Path::new(&state_dir));
-        let mut app = Self { service, wait_for_stop_on_close, pending: Default::default(), receipts: VecDeque::new(), selected: None, template, onboarding_model_base_url: String::new(), onboarding_model_token: String::new(), onboarding_model: String::new(), configured_workers: Vec::new(), connection_settings_store, gateway_worker: String::new(), onboarding_form_open: false, settings_step: settings_wizard::Wizard::new(), onboarding_input_error: None, onboarding_failure: None, onboarding_reprepare_requested: false, settings_store, settings_notice: None, token_origin: String::new(), state_dir, notice: None, confirm_close: false, closing: false, close_requested: false, close_reason: None, projects: Default::default(), remote_sessions, page: Default::default(), terminal_page: Default::default(), todo_page: Default::default(), skills: Default::default(), diagnostics: false, project_diagnostics: false, abandon_reason: String::new(), abandon_force: false, abandon_for: None, #[cfg(test)] snapshot_override: None };
+        let mut app = Self { service, wait_for_stop_on_close, pending: Default::default(), receipts: VecDeque::new(), selected: None, template, onboarding_model_base_url: String::new(), onboarding_model_token: String::new(), onboarding_model: String::new(), configured_workers: Vec::new(), connection_settings_store, gateway_worker: String::new(), onboarding_form_open: false, settings_step: settings_wizard::Wizard::new(), onboarding_input_error: None, onboarding_failure: None, onboarding_reprepare_requested: false, settings_store, settings_notice: None, token_origin: String::new(), state_dir, notice: None, confirm_close: false, closing: false, close_requested: false, close_reason: None, projects: Default::default(), remote_sessions, page: Default::default(), chrome_hidden: false, terminal_page: Default::default(), todo_page: Default::default(), skills: Default::default(), diagnostics: false, project_diagnostics: false, abandon_reason: String::new(), abandon_force: false, abandon_for: None, #[cfg(test)] snapshot_override: None };
         app.restore_connection_settings();
         // Re-arm non-terminal remote sessions from the ledger after a manager
         // restart. Lazy: only when the ledger file already exists — a first
@@ -625,6 +628,13 @@ impl Workbench {
         }).collect();
     }
 
+    /// 集成测试 seam：各远程 tab 终端的屏幕文本（终端字形走 Mesh，
+    /// rendered_text 收集不到；见 TerminalPage::remote_screen_texts_for_test）。
+    #[cfg(test)]
+    pub fn remote_screen_texts_for_test(&mut self) -> Vec<String> {
+        self.terminal_page.remote_screen_texts_for_test()
+    }
+
     /// Roles the add control would still offer, in pipeline order.
     #[cfg(test)]
     pub fn addable_roles_for_test(&self) -> Vec<connection_settings::WorkerRole> {
@@ -757,6 +767,10 @@ impl Workbench {
             }
             return;
         }
+        // 沉浸模式：顶栏/底部状态条/终端 rail 全部隐藏，只留终端内容。仅
+        // 非诊断模式、终端页可进入；恢复走中央区的「显示界面」按钮。
+        let hide_chrome = self.chrome_hidden && !self.diagnostics && matches!(self.page, Page::Terminal);
+        if !hide_chrome {
         egui::Panel::top("mode-toolbar").frame(egui::Frame::new().fill(theme::CARD_BG).stroke(egui::Stroke::new(1., theme::CARD_STROKE)).inner_margin(egui::Margin::symmetric(18, 12))).show(ui, |ui| {
             ui.horizontal(|ui| {
                 egui::Frame::new().fill(theme::BRAND).corner_radius(egui::CornerRadius::same(8)).inner_margin(egui::Margin::symmetric(9, 5)).show(ui, |ui| {
@@ -778,6 +792,12 @@ impl Workbench {
                     if ui.button("连接设置").clicked() { self.reopen_onboarding_form(); }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // 沉浸模式入口（用户需求 2026-12-28）：一键藏起顶栏 + 底部
+                    // 状态条 + 终端 rail。只在终端页显示，避免其他页面隐藏后
+                    // 失去导航。
+                    if !self.diagnostics && matches!(self.page, Page::Terminal) && ui.button("沉浸模式").clicked() {
+                        self.chrome_hidden = true;
+                    }
                     if ui.button("关闭工作台").clicked() {
                         if snapshot.unfinished > 0 || self.pending_count() > 0 { self.request_close_confirmation(snapshot.unfinished); }
                         else { self.begin_close(exit_status::CloseReason::Normal, snapshot.unfinished); }
@@ -794,10 +814,11 @@ impl Workbench {
             if self.diagnostics { ui.small(format!("状态目录：{}", self.state_dir)); }
             if let Some(notice) = &self.notice { ui.strong(RichText::new(notice).color(theme::WARN)); }
         });
+        } // end !hide_chrome (顶栏)
         // Node/dependency engineering state: full detail only in diagnostics;
         // the workflow view keeps a single honest status line so local mode
         // stays visible before startup (dependency text is an anchor for tests).
-        if self.diagnostics {
+        if !hide_chrome { if self.diagnostics {
         egui::Panel::bottom("dependencies").resizable(true).default_size(155.).show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt("dependency-scroll").max_height(220.).show(ui, |ui| {
                 ui.strong("节点与依赖");
@@ -821,7 +842,7 @@ impl Workbench {
                     }
                 });
             });
-        }
+        } } // end !hide_chrome (底部状态条)
         if !self.diagnostics {
             if snapshot.mode == Mode::Real {
                 // 方案 A（2026-12-28）：原 worker-onboarding 顶板整行取消——状态并入
@@ -832,9 +853,10 @@ impl Workbench {
             match self.page {
                 Page::Terminal => {
                     let mut session_commands = Vec::new();
-                    let back = self.terminal_page.show(ui, &self.remote_sessions, &snapshot, &self.configured_workers, &self.state_dir, &mut session_commands);
+                    let back = self.terminal_page.show(ui, &self.remote_sessions, &snapshot, &self.configured_workers, &self.state_dir, &mut session_commands, hide_chrome);
                     for (key, command) in session_commands { self.send(key, command); }
                     if back { self.page = Page::Projects; }
+                    if self.terminal_page.take_restore_request() { self.chrome_hidden = false; }
                 }
                 Page::Projects => {
                     let receipts: Vec<_> = self.receipts.iter().map(|r| (format!("#{} {} · {}", r.id, r.action, if r.failed { "失败" } else { "核心已返回" }), r.detail.clone())).collect();
