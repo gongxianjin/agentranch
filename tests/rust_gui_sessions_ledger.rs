@@ -334,3 +334,96 @@ fn query_without_worker_password_stays_local() {
     let spec = app.remote_sessions_for_test().entry_spec("sess-d1").unwrap();
     assert_eq!(spec.password, "", "no refill without a configured password");
 }
+
+// ---------------------------------------------------------------------------
+// Task 5：待办页承接 会话事件/两步放弃/收件箱跳转/诊断入口 合同（旧会话页
+// 删除时移交到待办页）。条目存在性用 click_label 的精确文本匹配证明
+// （按钮不在就会 panic），不用 contains 断言——条目详情文案可能包含
+// “放弃”等子串，contains 会虚过。
+// ---------------------------------------------------------------------------
+
+fn snapshot_with_projects_and(projects: serde_json::Value, rows: Vec<serde_json::Value>) -> AppSnapshot {
+    serde_json::from_value(json!({
+        "mode": "real", "role": "controller", "readiness": "ready", "actor": null,
+        "observed_at": 1, "running": true, "dependencies": [], "runs": [], "nodes": [],
+        "approvals": [], "errors": [], "unfinished": 0,
+        "projects": projects,
+        "gateway": null, "provision_ledger": null, "remote_sessions": rows
+    })).unwrap()
+}
+
+fn go_to_todo(app: &mut desktop::Workbench, context: &egui::Context) {
+    app.set_page_for_test(desktop::Page::Todo);
+    for _ in 0..3 { frame(app, context, vec![]); }
+}
+
+fn confirm_project() -> serde_json::Value {
+    json!({"id": "p-review", "name": "审核中项目", "phase": "task_review", "project_path": "",
+        "product_path": "", "document": null, "tasks": [], "actions": [], "blockers": [],
+        "can_confirm": false, "can_split": false, "can_start": false,
+        "can_test": false, "can_repair": false, "can_accept": false})
+}
+
+#[test]
+fn todo_page_groups_and_navigates() {
+    let context = egui::Context::default();
+    let (mut app, _root) = workbench(&context, vec![]);
+    app.set_snapshot_for_test(snapshot_with_projects_and(json!([confirm_project()]), vec![
+        row("run-d1", "sess-d1", "断线会话", "disconnected", "running", "interactive", None, None),
+    ]));
+    go_to_todo(&mut app, &context);
+    let text = rendered(&mut app, &context);
+    assert!(text.contains("需要您确认") && text.contains("任务待审核"),
+        "confirm group lists the pending-review project: {text}");
+    assert!(text.contains("会话事件") && text.contains("断线会话 · 已断开"),
+        "session events group lists the disconnected row: {text}");
+    assert!(text.contains("排队中"), "queued group section renders: {text}");
+    // 去项目 → 项目页详情。
+    click_label(&mut app, &context, "去项目");
+    let text = rendered(&mut app, &context);
+    assert!(text.contains("审核中项目"), "project nav opens the project detail: {text}");
+    // 回待办 → 去终端 → 终端页聚焦该断线行。
+    go_to_todo(&mut app, &context);
+    click_label(&mut app, &context, "去终端");
+    let text = rendered(&mut app, &context);
+    assert!(text.contains("新建远程会话"), "session nav lands on the terminal page: {text}");
+    assert!(text.contains("重连"), "focused disconnected row shows the reconnect bar: {text}");
+}
+
+#[test]
+fn todo_page_offers_two_click_abandon_for_unresolved_sessions() {
+    let context = egui::Context::default();
+    let (mut app, _root) = workbench(&context, vec![
+        row("run-u1", "sess-u1", "恢复会话", "unknown", "unknown", "interactive", None, None),
+        row("run-d1", "sess-d1", "断线会话", "disconnected", "running", "interactive", None, None),
+    ]);
+    go_to_todo(&mut app, &context);
+    // 第一次点击只武装（精确文本匹配：按钮不在会 panic）。
+    click_label(&mut app, &context, "放弃");
+    let text = rendered(&mut app, &context);
+    assert!(text.contains("确认放弃"), "abandon requires a second confirming click: {text}");
+    // 确认后武装解除（另一条目的“放弃”不受影响）。
+    click_label(&mut app, &context, "确认放弃");
+    let text = rendered(&mut app, &context);
+    assert!(!text.contains("确认放弃"), "the confirm re-arms away after submitting: {text}");
+}
+
+#[test]
+fn todo_page_receipts_tail_and_diagnostics_entry() {
+    let context = egui::Context::default();
+    let (mut app, _root) = workbench(&context, vec![]);
+    app.inject_receipt_for_test(json!({"accepted": true}));
+    go_to_todo(&mut app, &context);
+    let text = rendered(&mut app, &context);
+    assert!(text.contains("操作回执"), "recent receipts render at the events tail: {text}");
+    assert!(text.contains("#1 worker-provision · 核心已返回"), "receipt lines keep the shared format: {text}");
+    // 诊断入口归位待办页底：项目页不再有。
+    app.set_page_for_test(desktop::Page::Projects);
+    for _ in 0..3 { frame(&mut app, &context, vec![]); }
+    let text = rendered(&mut app, &context);
+    assert!(!text.contains("高级 · 本地诊断"), "the diagnostics entry moved to the todo page: {text}");
+    go_to_todo(&mut app, &context);
+    click_label(&mut app, &context, "高级 · 本地诊断");
+    let text = rendered(&mut app, &context);
+    assert!(text.contains("任务诊断"), "the bottom entry opens the diagnostics view: {text}");
+}

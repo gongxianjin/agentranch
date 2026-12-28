@@ -152,6 +152,9 @@ fn expand_project_directories(app: &mut desktop::Workbench, ctx: &egui::Context)
     let ordinary_text = rendered_text(&ordinary);
     assert!(!ordinary_text.contains("项目与产物目录"), "ordinary workflow exposed project paths: {ordinary_text}");
     assert!(!ordinary_text.contains("执行依赖配置"), "ordinary workflow exposed config controls: {ordinary_text}");
+    // The diagnostics entry lives at the 待办 page bottom since the four-page IA.
+    app.set_page_for_test(desktop::Page::Todo);
+    render(app, ctx);
     click_label(app, ctx, "高级 · 本地诊断");
     click_label(app, ctx, "项目诊断");
     let output = render(app, ctx);
@@ -699,7 +702,10 @@ fn toolbar_terminal_entry_opens_first_class_terminal_page_and_back_restores_proj
     click_label(&mut app, &ctx, "项目");
     let restored = rendered_text(&render(&mut app, &ctx));
     assert!(restored.contains("新建项目"), "returning from terminal must restore the project workflow: {restored}");
-    assert!(restored.contains("高级 · 本地诊断"), "returning must keep the diagnostics entry reachable: {restored}");
+    // The diagnostics entry lives at the 待办 page bottom since the four-page IA.
+    click_label(&mut app, &ctx, "待办");
+    let todo = rendered_text(&render(&mut app, &ctx));
+    assert!(todo.contains("高级 · 本地诊断"), "the 待办 page must keep the diagnostics entry reachable: {todo}");
 }
 
 // Review Focus：终端页与项目页互斥、且切走再切回后项目页状态（选中项目、详情）

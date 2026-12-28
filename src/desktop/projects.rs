@@ -169,19 +169,19 @@ fn project_list_status(work_run: Option<&RunView>, activity: Option<&ProjectActi
 }
 
 /// 远程会话收件箱条目显示名：优先账本标签，回退 run_id 前缀。
-fn remote_inbox_label(row: &agentranch::core::remote_ledger::RemoteSessionView) -> String {
+pub(crate) fn remote_inbox_label(row: &agentranch::core::remote_ledger::RemoteSessionView) -> String {
     if row.label.trim().is_empty() { format!("会话 {}", row.run_id.chars().take(8).collect::<String>()) } else { row.label.trim().to_owned() }
 }
 
 /// 首页一行：项目 + 现状 + 一个只做导航的按钮（不派发命令）。
-struct HomeRow {
-    id: String,
-    title: String,
-    detail: String,
-    cta: &'static str,
+pub(crate) struct HomeRow {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) detail: String,
+    pub(crate) cta: &'static str,
 }
 
-fn latest_work_run<'a>(snapshot: &'a AppSnapshot, project_id: &str) -> Option<&'a RunView> {
+pub(crate) fn latest_work_run<'a>(snapshot: &'a AppSnapshot, project_id: &str) -> Option<&'a RunView> {
     snapshot.runs.iter().filter(|view| {
         view.run.template == "project-work-v1"
             && view.run.detail["project_work"]["project_id"] == project_id
@@ -226,7 +226,7 @@ fn short_phase(project: &ProjectSnapshot) -> String {
 
 /// 需要您处理：文档、失败步骤、未知结果、legacy 待审核/待验收/测试失败。
 /// 全程只读快照，不推断核心未暴露的状态。
-fn home_action_row(project: &ProjectSnapshot, run: Option<&RunView>) -> Option<HomeRow> {
+pub(crate) fn home_action_row(project: &ProjectSnapshot, run: Option<&RunView>) -> Option<HomeRow> {
     if legacy_project(project) {
         let (label, detail) = match project.phase.as_str() {
             "task_review" => ("任务待审核", "逐项审核通过，或填写原因驳回（在诊断页操作）"),

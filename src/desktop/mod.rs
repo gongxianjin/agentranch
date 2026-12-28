@@ -8,6 +8,7 @@ pub mod projects;
 pub mod project_activity;
 pub mod sessions;
 pub mod terminal_page;
+pub mod todo_page;
 pub mod skills;
 pub mod worker_settings;
 pub mod settings_wizard;
@@ -87,7 +88,8 @@ pub fn onboarding_input_error_copy(error: &anyhow::Error) -> String {
     "输入未通过校验，请检查模型配置与 Worker 列表后重试".into()
 }
 
-struct Receipt { id: u64, action: String, detail: String, diagnostic_detail: String, failed: bool }
+#[derive(Clone)]
+pub(crate) struct Receipt { pub id: u64, pub action: String, pub detail: String, pub diagnostic_detail: String, pub failed: bool }
 
 fn safe_receipt_detail(value: &Value) -> String {
     if value.get("state").and_then(Value::as_str) == Some("worker_preflight") {
@@ -221,6 +223,8 @@ pub struct Workbench {
     page: Page,
     /// 终端页（terminal_page 模块）：本地 shell 与远程 Worker 会话的真终端。
     terminal_page: terminal_page::TerminalPage,
+    /// 待办页（todo_page 模块）：确认/被阻塞/排队/会话事件四分组的收件箱。
+    todo_page: todo_page::TodoPage,
     /// "技能" area: import/list/preview/bind. Display state only; the store is
     /// the core's.
     skills: skills::SkillsPanel,
@@ -368,7 +372,7 @@ impl Workbench {
         #[cfg(test)]
         let settings_store = worker_settings::SettingsStore::with_vault(std::path::Path::new(&state_dir), Box::new(settings_vault::TestVault));
         let connection_settings_store = connection_settings::ConnectionSettingsStore::new(std::path::Path::new(&state_dir));
-        let mut app = Self { service, wait_for_stop_on_close, pending: Default::default(), receipts: VecDeque::new(), selected: None, template, onboarding_model_base_url: String::new(), onboarding_model_token: String::new(), onboarding_model: String::new(), configured_workers: Vec::new(), connection_settings_store, gateway_worker: String::new(), onboarding_form_open: false, settings_step: settings_wizard::Wizard::new(), onboarding_input_error: None, onboarding_failure: None, onboarding_reprepare_requested: false, settings_store, settings_notice: None, token_origin: String::new(), state_dir, notice: None, confirm_close: false, closing: false, close_requested: false, close_reason: None, projects: Default::default(), remote_sessions, page: Default::default(), terminal_page: Default::default(), skills: Default::default(), diagnostics: false, project_diagnostics: false, abandon_reason: String::new(), abandon_force: false, abandon_for: None, #[cfg(test)] snapshot_override: None };
+        let mut app = Self { service, wait_for_stop_on_close, pending: Default::default(), receipts: VecDeque::new(), selected: None, template, onboarding_model_base_url: String::new(), onboarding_model_token: String::new(), onboarding_model: String::new(), configured_workers: Vec::new(), connection_settings_store, gateway_worker: String::new(), onboarding_form_open: false, settings_step: settings_wizard::Wizard::new(), onboarding_input_error: None, onboarding_failure: None, onboarding_reprepare_requested: false, settings_store, settings_notice: None, token_origin: String::new(), state_dir, notice: None, confirm_close: false, closing: false, close_requested: false, close_reason: None, projects: Default::default(), remote_sessions, page: Default::default(), terminal_page: Default::default(), todo_page: Default::default(), skills: Default::default(), diagnostics: false, project_diagnostics: false, abandon_reason: String::new(), abandon_force: false, abandon_for: None, #[cfg(test)] snapshot_override: None };
         app.restore_connection_settings();
         // Re-arm non-terminal remote sessions from the ledger after a manager
         // restart. Lazy: only when the ledger file already exists — a first
@@ -824,13 +828,6 @@ impl Workbench {
                     if back { self.page = Page::Projects; }
                 }
                 Page::Projects => {
-                    // 诊断入口暂存项目页顶（Task 6 归位到待办页底）。
-                    egui::Panel::top("diagnostics-entry").show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.small("高级：");
-                            if ui.button("高级 · 本地诊断").clicked() { self.diagnostics = true; self.project_diagnostics = false; }
-                        });
-                    });
                     let receipts: Vec<_> = self.receipts.iter().map(|r| (format!("#{} {} · {}", r.id, r.action, if r.failed { "失败" } else { "核心已返回" }), r.detail.clone())).collect();
                     if self.projects.take_sessions_toggle() { self.page = Page::Terminal; }
                     if let Some(focus) = self.projects.take_sessions_focus() {
@@ -852,8 +849,30 @@ impl Workbench {
                 }
                 Page::Todo => {
                     egui::CentralPanel::default().show(ui, |ui| {
-                        ui.heading("待办");
-                        ui.label("需要您确认的事项、被阻塞与排队中的任务、会话事件将汇总在这里（待办页建设中）。");
+                        let receipts: Vec<Receipt> = self.receipts.iter().cloned().collect();
+                        let mut todo_commands = Vec::new();
+                        let navs = self.todo_page.show(ui, &snapshot, &receipts, &self.remote_sessions, &mut todo_commands);
+                        for (key, command) in todo_commands {
+                            self.send(key, command);
+                        }
+                        for nav in navs {
+                            match nav {
+                                todo_page::TodoNav::OpenProject(id) => {
+                                    self.page = Page::Projects;
+                                    self.projects.open_project(&id);
+                                }
+                                todo_page::TodoNav::OpenTerminalSession(run_id) => {
+                                    self.page = Page::Terminal;
+                                    if let Some(row) = snapshot.remote_sessions.iter().find(|row| row.run_id == run_id) {
+                                        self.terminal_page.focus_session(&row.session_id);
+                                    }
+                                }
+                                todo_page::TodoNav::OpenDiagnostics => {
+                                    self.diagnostics = true;
+                                    self.project_diagnostics = false;
+                                }
+                            }
+                        }
                     });
                 }
                 Page::Skills => {
