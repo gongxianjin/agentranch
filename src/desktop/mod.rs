@@ -217,7 +217,6 @@ pub struct Workbench {
     projects: projects::Projects,
     /// Remote interactive AI coding sessions run on configured SSH workers.
     remote_sessions: Arc<agentranch::core::remote_sessions::RemoteSessions>,
-    sessions_ui: sessions::SessionsUi,
     /// 四页 IA 的当前页；诊断模式叠加其上，退出诊断回到该页。
     page: Page,
     /// 终端页（terminal_page 模块）：本地 shell 与远程 Worker 会话的真终端。
@@ -369,7 +368,7 @@ impl Workbench {
         #[cfg(test)]
         let settings_store = worker_settings::SettingsStore::with_vault(std::path::Path::new(&state_dir), Box::new(settings_vault::TestVault));
         let connection_settings_store = connection_settings::ConnectionSettingsStore::new(std::path::Path::new(&state_dir));
-        let mut app = Self { service, wait_for_stop_on_close, pending: Default::default(), receipts: VecDeque::new(), selected: None, template, onboarding_model_base_url: String::new(), onboarding_model_token: String::new(), onboarding_model: String::new(), configured_workers: Vec::new(), connection_settings_store, gateway_worker: String::new(), onboarding_form_open: false, settings_step: settings_wizard::Wizard::new(), onboarding_input_error: None, onboarding_failure: None, onboarding_reprepare_requested: false, settings_store, settings_notice: None, token_origin: String::new(), state_dir, notice: None, confirm_close: false, closing: false, close_requested: false, close_reason: None, projects: Default::default(), remote_sessions, sessions_ui: Default::default(), page: Default::default(), terminal_page: Default::default(), skills: Default::default(), diagnostics: false, project_diagnostics: false, abandon_reason: String::new(), abandon_force: false, abandon_for: None, #[cfg(test)] snapshot_override: None };
+        let mut app = Self { service, wait_for_stop_on_close, pending: Default::default(), receipts: VecDeque::new(), selected: None, template, onboarding_model_base_url: String::new(), onboarding_model_token: String::new(), onboarding_model: String::new(), configured_workers: Vec::new(), connection_settings_store, gateway_worker: String::new(), onboarding_form_open: false, settings_step: settings_wizard::Wizard::new(), onboarding_input_error: None, onboarding_failure: None, onboarding_reprepare_requested: false, settings_store, settings_notice: None, token_origin: String::new(), state_dir, notice: None, confirm_close: false, closing: false, close_requested: false, close_reason: None, projects: Default::default(), remote_sessions, page: Default::default(), terminal_page: Default::default(), skills: Default::default(), diagnostics: false, project_diagnostics: false, abandon_reason: String::new(), abandon_force: false, abandon_for: None, #[cfg(test)] snapshot_override: None };
         app.restore_connection_settings();
         // Re-arm non-terminal remote sessions from the ledger after a manager
         // restart. Lazy: only when the ledger file already exists — a first

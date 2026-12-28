@@ -91,18 +91,20 @@ impl FeedBuffer {
 }
 
 /// 账本状态 + 实时视图 + tmux 能力 → tab 可交互形态。
-/// 规则沿旧会话页口径：running/starting 有视图才可交互；
-/// disconnected 看重连能力；queued/unknown 一律占位（先查询/等待）。
+/// 规则沿旧会话页口径并按 2026-12-28 修订：running/starting 有视图才可交互；
+/// disconnected 看重连能力；终态一律只读（账本行本身就证明已结束，
+/// 无实时视图时由操作条给 diff 摘要、下方给留存说明）；queued/unknown 一律
+/// 占位（先查询/等待）。
 pub fn remote_tab_status(
     session_status: &str,
     run_status: &str,
     has_view: bool,
     reattachable: bool,
 ) -> TabAffordance {
-    let _ = run_status;
+    let _ = (run_status, has_view);
     match session_status {
         "starting" | "running" if has_view => TabAffordance::Interactive,
-        "exited" | "failed" | "stopped" | "abandoned" | "done" if has_view => TabAffordance::ReadOnly,
+        "exited" | "failed" | "stopped" | "abandoned" | "done" => TabAffordance::ReadOnly,
         "disconnected" if reattachable => TabAffordance::Reconnect,
         "disconnected" => TabAffordance::QueryOnly,
         _ => TabAffordance::Placeholder,
@@ -363,9 +365,11 @@ impl TerminalPage {
                     };
                     self.remote_status_bar(ui, sessions, &info, affordance, active_workers, commands);
                 }
+                // 操作条动作（查询/重连）被拒（如无密码回填）时，错误必须在
+                // 本帧对操作者可见——有实时视图与无实时视图两个分支都覆盖。
+                if let Some(error) = &self.error { ui.label(RichText::new(error).color(theme::WARN)); }
                 let Some(index) = self.remotes.iter().position(|tab| tab.session_id == session_id) else {
                     ui.label(RichText::new(remote_placeholder_text(row.map(|r| r.session_status.as_str()))).color(theme::MUTED));
-                    if let Some(error) = &self.error { ui.label(RichText::new(error).color(theme::WARN)); }
                     return;
                 };
                 ui.add_space(2.);
@@ -397,7 +401,7 @@ impl TerminalPage {
                 TabAffordance::Reconnect => {
                     ui.label("会话已断开：重连会接管现有 tmux 会话，不重新执行命令。");
                     if ui.button("重连").clicked() {
-                        if Self::refill_password(sessions, active_workers, info.host, info.username, info.session_id) {
+                        if self.refill_password(sessions, active_workers, info.host, info.username, info.session_id) {
                             commands.push((format!("remote-reconnect:{}", info.run_id), UiCommand::RemoteSessionReconnect { run_id: info.run_id.to_owned() }));
                         }
                     }
@@ -405,7 +409,7 @@ impl TerminalPage {
                 TabAffordance::QueryOnly => {
                     ui.label("会话已断开且该 Worker 无 tmux 能力：只能查询远端状态。");
                     if ui.button("查询远端").clicked() {
-                        if Self::refill_password(sessions, active_workers, info.host, info.username, info.session_id) {
+                        if self.refill_password(sessions, active_workers, info.host, info.username, info.session_id) {
                             commands.push((format!("remote-query:{}", info.run_id), UiCommand::RemoteSessionQuery { run_id: info.run_id.to_owned() }));
                         }
                     }
@@ -413,7 +417,7 @@ impl TerminalPage {
                 TabAffordance::Placeholder if info.session_status == "unknown" => {
                     ui.label(RichText::new("未知/需恢复：先“查询远端”确认真实状态，再决定重连或放弃。").color(theme::WARN));
                     if ui.button("查询远端").clicked() {
-                        if Self::refill_password(sessions, active_workers, info.host, info.username, info.session_id) {
+                        if self.refill_password(sessions, active_workers, info.host, info.username, info.session_id) {
                             commands.push((format!("remote-query:{}", info.run_id), UiCommand::RemoteSessionQuery { run_id: info.run_id.to_owned() }));
                         }
                     }
@@ -435,7 +439,10 @@ impl TerminalPage {
     }
 
     /// 恢复会话密码（账本只存 digest；明文从连接设置按 host+username 匹配）。
+    /// 匹配不到（无该 Worker 或密码为空）时置 `self.error` 告知操作者——
+    /// 无密码的查询/重连必须可见地停在本地，不得静默无效（沿旧会话页口径）。
     fn refill_password(
+        &mut self,
         sessions: &RemoteSessions,
         active_workers: &[&ConfiguredWorker],
         host: &str,
@@ -448,7 +455,10 @@ impl TerminalPage {
             Some(worker) if !worker.password.is_empty() => {
                 matches!(sessions.set_password(session_id, worker.password.trim()), Ok(()))
             }
-            _ => false,
+            _ => {
+                self.error = Some("连接设置里没有该 Worker 的密码；请先在连接设置填写并保存，再查询/重连。".into());
+                false
+            }
         }
     }
 
@@ -634,6 +644,15 @@ mod tests {
     fn tab_status_exited_with_view_is_read_only() {
         assert_eq!(remote_tab_status("exited", "done", true, true), TabAffordance::ReadOnly);
         assert_eq!(remote_tab_status("failed", "failed", true, true), TabAffordance::ReadOnly);
+    }
+
+    /// 账本说会话已终态，即使本机没有实时视图（如 manager 重启后的账本行），
+    /// 也不能显示成“排队/等待接管”——必须按只读结束态呈现（含 diff 摘要）。
+    #[test]
+    fn tab_status_terminal_without_view_is_still_read_only() {
+        assert_eq!(remote_tab_status("exited", "done", false, true), TabAffordance::ReadOnly);
+        assert_eq!(remote_tab_status("stopped", "stopped", false, true), TabAffordance::ReadOnly);
+        assert_eq!(remote_tab_status("abandoned", "abandoned", false, false), TabAffordance::ReadOnly);
     }
 
     #[test]

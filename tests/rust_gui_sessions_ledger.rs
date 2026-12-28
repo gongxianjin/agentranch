@@ -1,6 +1,15 @@
 #![cfg(feature="gui")]
-//! P4 UI 收口：会话页账本化 + 工作台首页收件箱。快照数据为唯一来源，
-//! 合成 AppSnapshot 驱动 egui 渲染，断言文案与按钮只提交明确 UiCommand。
+//! P4 UI 收口（Task 4 移植版）：旧会话页删除后，账本行的 UI 合同整体搬到
+//! 终端页（三支柱 IA）。快照数据为唯一来源，合成 AppSnapshot 驱动 egui
+//! 渲染，断言文案与按钮只提交明确 UiCommand。
+//!
+//! 与旧套件的差异：
+//! - 导航用 `set_page_for_test(Page::Terminal)`（Ruling 2026-12-28：跨
+//!   workbench 共享 egui Context 时页签点击语义不可靠）。
+//! - 退出码/查看 diff 文案随旧页删除；终态行改为 diff 摘要 + 只读留存说明。
+//! - 放弃（abandon）不在本套件：随待办页（Task 5）落地并在那里覆盖。
+//! - 已知缺口（记入终审）：QueryOnly 形态目前只有映射层单测可达——终端页
+//!   对所有断线行传 reattachable=true，Worker tmux 能力检测尚未接线。
 #[path="../src/desktop/mod.rs"]
 mod desktop;
 
@@ -72,6 +81,8 @@ fn click_label(app: &mut desktop::Workbench, context: &egui::Context, label: &st
     for _ in 0..3 { frame(app, context, vec![]); }
 }
 
+/// 账本行 JSON 构造。`non_reattachable: true` 只在账本形状层面生效：
+/// 终端页目前对所有断线行按可重连处理（tmux 能力检测未接线）。
 fn row(run_id: &str, session_id: &str, label: &str, session_status: &str, run_status: &str, mode: &str, exit_code: Option<i32>, diff: Option<&str>) -> serde_json::Value {
     json!({
         "run_id": run_id, "session_id": session_id, "label": label,
@@ -119,17 +130,15 @@ fn workbench(context: &egui::Context, rows: Vec<serde_json::Value>) -> (desktop:
     (app, root)
 }
 
-/// 注入快照落在项目详情；左栏点“会话”进入会话页（与真实用户路径一致）。
-fn open_sessions(app: &mut desktop::Workbench, context: &egui::Context) {
-    for _ in 0..6 {
-        if rendered(app, context).contains("新建远程会话") { return; }
-        click_label(app, context, "会话");
-    }
-    panic!("sessions page never opened");
+/// 三支柱 IA：测试用 set_page_for_test 直接落终端页（Ruling 2026-12-28：
+/// 跨 workbench 共享 egui Context 时页签点击语义不可靠）。
+fn go_to_terminal(app: &mut desktop::Workbench, context: &egui::Context) {
+    app.set_page_for_test(desktop::Page::Terminal);
+    for _ in 0..3 { frame(app, context, vec![]); }
 }
 
-/// 注入快照落在项目详情；左栏点“工作台”回到首页收件箱。
-fn open_home(app: &mut desktop::Workbench, context: &egui::Context) {
+/// 首页收件箱：注入快照自动选中项目详情；左栏点“工作台”回首页。
+fn open_inbox(app: &mut desktop::Workbench, context: &egui::Context) {
     click_label(app, context, "工作台");
     for _ in 0..3 { frame(app, context, vec![]); }
 }
@@ -148,12 +157,17 @@ fn history_lists_ledger_rows() {
         row("run-r1", "sess-r1", "实时会话", "running", "running", "interactive", None, None),
         row("run-u1", "sess-u1", "恢复会话", "unknown", "unknown", "interactive", None, None),
     ]);
-    open_sessions(&mut app, &context);
+    go_to_terminal(&mut app, &context);
     let text = rendered(&mut app, &context);
-    assert!(text.contains("实时会话"), "running ledger row must render in history: {text}");
-    assert!(text.contains("恢复会话"), "unknown ledger row must render in history: {text}");
-    // selected 默认第一行，界面不得崩溃且显示状态列。
-    assert!(text.contains("运行中") && text.contains("未知"), "status labels must render: {text}");
+    assert!(text.contains("实时会话"), "running ledger row must render in the terminal rail: {text}");
+    assert!(text.contains("恢复会话"), "unknown ledger row must render in the terminal rail: {text}");
+    // 启动时不自动选中行：中央给空态引导。
+    assert!(text.contains("选择左侧的远程会话"), "no row is auto-selected on entry: {text}");
+    // 点 unknown 行 → 中央给“未知/需恢复”操作条。
+    click_label(&mut app, &context, "○unknown 恢复会话");
+    let text = rendered(&mut app, &context);
+    assert!(text.contains("未知/需恢复") && text.contains("查询远端"),
+        "unknown row body must offer the query affordance: {text}");
 }
 
 #[test]
@@ -162,10 +176,11 @@ fn unknown_session_disables_input_and_shows_recover() {
     let (mut app, _root) = workbench(&context, vec![
         row("run-u1", "sess-u1", "恢复会话", "unknown", "unknown", "interactive", None, None),
     ]);
-    open_sessions(&mut app, &context);
+    go_to_terminal(&mut app, &context);
+    click_label(&mut app, &context, "○unknown 恢复会话");
     let text = rendered(&mut app, &context);
     assert!(text.contains("查询远端"), "unknown row must offer the query button: {text}");
-    assert!(text.contains("未知"), "unknown row must show the unknown/recover copy: {text}");
+    assert!(text.contains("未知/需恢复"), "unknown row must show the unknown/recover copy: {text}");
     assert!(!text.contains("发送"), "unknown row must not offer a send button: {text}");
     assert!(!text.contains("接管已证明"), "AO takeover claims must never show for unknown rows: {text}");
 }
@@ -176,9 +191,11 @@ fn disconnected_shows_reconnect_button() {
     let (mut app, _root) = workbench(&context, vec![
         row("run-d1", "sess-d1", "断线会话", "disconnected", "running", "interactive", None, None),
     ]);
-    open_sessions(&mut app, &context);
+    go_to_terminal(&mut app, &context);
+    click_label(&mut app, &context, "▲disconnected 断线会话");
     let text = rendered(&mut app, &context);
     assert!(text.contains("重连"), "disconnected row must offer reconnect: {text}");
+    assert!(text.contains("不重新执行命令"), "reconnect takes over the existing tmux session: {text}");
     assert!(!text.contains("发送"), "disconnected row must not offer a send button: {text}");
 }
 
@@ -189,12 +206,17 @@ fn simple_task_result_shows_diff_hash() {
         row("run-t1", "sess-t1", "简单任务", "exited", "done", "simple_task", Some(0),
             Some("abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890")),
     ]);
-    open_sessions(&mut app, &context);
+    go_to_terminal(&mut app, &context);
+    click_label(&mut app, &context, "■exited 简单任务");
     let text = rendered(&mut app, &context);
     assert!(text.contains("diff 摘要") && text.contains("abcdef123456"),
         "terminal simple_task row must show the 12-hex diff digest prefix: {text}");
-    assert!(text.contains("查看 diff"), "terminal simple_task row must offer the diff tail view: {text}");
-    assert!(text.contains("退出码 0"), "terminal row must show the exit code: {text}");
+    assert!(text.contains("会话已结束"),
+        "terminal row must present itself as read-only finished output: {text}");
+    // 合成快照没有实时视图：不得谎报“排队/等待接管”（tab_status 修订的
+    // 端到端回归点）。
+    assert!(!text.contains("排队/等待接管中"),
+        "a finished ledger row must never show the queued placeholder: {text}");
 }
 
 #[test]
@@ -214,23 +236,25 @@ fn inbox_lists_unknown_and_terminal_simple_tasks() {
             Some("abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890")),
         row("run-r1", "sess-r1", "实时会话", "running", "running", "interactive", None, None),
     ]));
-    open_home(&mut app, &context);
+    app.set_page_for_test(desktop::Page::Projects);
+    for _ in 0..3 { frame(&mut app, &context, vec![]); }
+    open_inbox(&mut app, &context);
     let text = rendered(&mut app, &context);
     assert!(text.contains("远程会话"), "home inbox must have the remote-session section: {text}");
     assert!(text.contains("恢复会话 · 需恢复"), "unknown run must appear as an inbox entry: {text}");
     assert!(text.contains("简单任务 · 已结束"), "terminal simple-task run must appear as an inbox entry: {text}");
-    // 点击 unknown 条目 → 导航到会话页并选中该行。
+    // 点击 unknown 条目 → 跳终端页并选中该行。
     click_label(&mut app, &context, "恢复会话 · 需恢复（查询远端）");
     let text = rendered(&mut app, &context);
-    assert!(text.contains("新建远程会话"), "inbox entry must navigate to the sessions page: {text}");
+    assert!(text.contains("新建远程会话"), "inbox entry must navigate to the terminal page: {text}");
     assert!(text.contains("查询远端"), "navigated page must select the unknown row: {text}");
-    assert!(text.contains("会话状态未知"), "navigated page must show the unknown copy for the selected row: {text}");
+    assert!(text.contains("未知/需恢复"), "navigated page must show the unknown copy for the selected row: {text}");
 }
 
 // ---------------------------------------------------------------------------
 // 修复轮：恢复条目的密码回填。Workbench 构造器在账本文件已存在时走真实
-// restore 路径；预建一条已回填身份的 disconnected 行，验证点击“重连”时
-// 从连接设置的明文密码回填条目（只落内存，不写账本）。
+// restore 路径；预建一条已回填身份的 disconnected 行，验证终端页点击
+// “重连”时从连接设置的明文密码回填条目（只落内存，不写账本）。
 // ---------------------------------------------------------------------------
 
 fn ledger_seed(ui_dir: &std::path::Path) -> String {
@@ -277,7 +301,9 @@ fn reconnect_refills_password_from_configured_worker() {
     app.set_snapshot_for_test(snapshot_with(vec![
         row(&run_id, "sess-d1", "断线会话", "disconnected", "running", "interactive", None, None),
     ]));
-    open_sessions(&mut app, &context);
+    go_to_terminal(&mut app, &context);
+    // 终端页不自动选中行：先点 rail 行，中央操作条（重连）才渲染。
+    click_label(&mut app, &context, "▲disconnected 断线会话");
     assert!(rendered(&mut app, &context).contains("重连"));
     click_label(&mut app, &context, "重连");
     let spec = app.remote_sessions_for_test().entry_spec("sess-d1")
@@ -297,7 +323,9 @@ fn query_without_worker_password_stays_local() {
     app.set_snapshot_for_test(snapshot_with(vec![
         row(&run_id, "sess-d1", "断线会话", "unknown", "unknown", "interactive", None, None),
     ]));
-    open_sessions(&mut app, &context);
+    go_to_terminal(&mut app, &context);
+    // 终端页不自动选中行：先点 rail 行，中央操作条（查询远端）才渲染。
+    click_label(&mut app, &context, "○unknown 断线会话");
     let text = rendered(&mut app, &context);
     assert!(text.contains("查询远端"));
     click_label(&mut app, &context, "查询远端");
@@ -305,35 +333,4 @@ fn query_without_worker_password_stays_local() {
     assert!(text.contains("该 Worker 的密码"), "the operator is told to fill the password first: {text}");
     let spec = app.remote_sessions_for_test().entry_spec("sess-d1").unwrap();
     assert_eq!(spec.password, "", "no refill without a configured password");
-}
-
-// ---------------------------------------------------------------------------
-// 修复轮：unknown / disconnected 行提供“放弃”（spec §5.3：unknown → 人工查询
-// / 放弃）。放弃是终态且不可自动重投，第一次点击只武装，第二次点击确认提交；
-// 切换选中行时解除武装。
-// ---------------------------------------------------------------------------
-
-#[test]
-fn unknown_and_disconnected_rows_offer_abandon() {
-    let context = egui::Context::default();
-    let (mut app, _root) = workbench(&context, vec![
-        row("run-u1", "sess-u1", "恢复会话", "unknown", "unknown", "interactive", None, None),
-        row("run-d1", "sess-d1", "断线会话", "disconnected", "running", "interactive", None, None),
-    ]);
-    open_sessions(&mut app, &context);
-    let text = rendered(&mut app, &context);
-    assert!(text.contains("放弃"), "unknown row must offer abandon: {text}");
-    // 第一次点击只武装为确认，不提交。
-    click_label(&mut app, &context, "放弃");
-    let text = rendered(&mut app, &context);
-    assert!(text.contains("确认放弃"), "abandon requires a second confirming click: {text}");
-    // 确认后武装解除（按钮回到“放弃”）。
-    click_label(&mut app, &context, "确认放弃");
-    let text = rendered(&mut app, &context);
-    assert!(!text.contains("确认放弃"), "the confirm re-arms away after submitting: {text}");
-    // 切到 disconnected 行：放弃可用，武装状态不跨行残留。
-    click_label(&mut app, &context, "断线会话\nworker-1 · 已断开");
-    let text = rendered(&mut app, &context);
-    assert!(text.contains("放弃"), "disconnected row must offer abandon: {text}");
-    assert!(!text.contains("确认放弃"), "switching rows must disarm a stale confirm: {text}");
 }
