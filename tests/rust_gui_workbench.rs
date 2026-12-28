@@ -79,6 +79,18 @@ fn seek_text(app: &mut desktop::Workbench, ctx: &egui::Context, needle: &str) ->
     }
     panic!("GUI text not reachable after bounded scrolling: {needle}");
 }
+// 用户裁定 2026-12-28：所有任务必须在远程机器上跑，本地机器只挂目录接收结果。
+// 终端页因此是纯远程会话页——不提供本地 shell 终端。
+#[test]
+fn terminal_page_is_remote_only_without_local_shell_tabs() {
+    let t = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = app(t.path(), Mode::Local);
+    let text = rendered_text(&render(&mut app, &ctx));
+    assert!(!text.contains("＋ 本地终端"), "local terminal must not be offered: {text}");
+    assert!(!text.contains("本地 shell"), "local shell copy must be gone: {text}");
+    assert!(text.contains("新建远程会话"), "remote session creation must remain the only path: {text}");
+}
+
 // 四页 IA：默认启动落在终端页（日常主入口）；项目工作流仍是设计文档驱动，
 // 不得退回固定样例任务派发。
 #[test]

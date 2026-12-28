@@ -1,4 +1,5 @@
-//! 三支柱之终端页：真实终端多 tab（本地 ConPTY + 远程 SSH/tmux）。
+//! 三支柱之终端页：远程会话真终端（SSH/tmux）。用户裁定（2026-12-28）：
+//! 所有任务必须在远程机器上跑，本地机器只挂目录接收结果——本页不提供本地终端。
 //!
 //! 设计见 docs/superpowers/specs/2026-12-28-three-pillars-ia-design.md；
 //! 底座复用分布式排队执行（RemoteSessions + 统一账本），不另起执行通道：
@@ -15,7 +16,6 @@ use agentranch::core::remote_sessions::{RemoteSessions, SessionSpec, SessionView
 use agentranch::core::service::{AppSnapshot, UiCommand};
 use eframe::egui::{self, RichText};
 use egui_xterm::{ScaleMode, TerminalConfig, TerminalInput, TerminalIoError, TerminalRuntime};
-use egui_xterm_pty::{PtyBackend, PtyConfig};
 
 use super::connection_settings::ConfiguredWorker;
 use super::components;
@@ -166,13 +166,6 @@ fn remote_config() -> TerminalConfig {
     TerminalConfig { scale_mode: ScaleMode::AutoScaleToFit { cols: 140, rows: 40 }, ..TerminalConfig::default() }
 }
 
-/// 本地 Windows 终端 tab（ConPTY 直驱）。
-struct LocalTab {
-    id: usize,
-    title: String,
-    runtime: TerminalRuntime<PtyBackend>,
-}
-
 /// 远程会话 tab（SSH/tmux 字节经 SshRelayInput 接入同一渲染器）。
 struct RemoteTab {
     session_id: String,
@@ -183,16 +176,13 @@ struct RemoteTab {
 
 #[derive(Clone)]
 enum Active {
-    Local(usize),
     Remote(String),
 }
 
-/// 终端页本体：左 rail（本地 tab + 账本远程会话）+ 中央真终端。
+/// 终端页本体：左 rail（账本远程会话）+ 中央真终端。
 pub struct TerminalPage {
-    locals: Vec<LocalTab>,
     remotes: Vec<RemoteTab>,
     active: Option<Active>,
-    next_local_id: usize,
     worker_index: usize,
     label: String,
     directory: String,
@@ -207,10 +197,8 @@ pub struct TerminalPage {
 impl Default for TerminalPage {
     fn default() -> Self {
         Self {
-            locals: Vec::new(),
             remotes: Vec::new(),
             active: None,
-            next_local_id: 0,
             worker_index: 0,
             label: String::new(),
             directory: String::new(),
@@ -258,31 +246,11 @@ impl TerminalPage {
         self.pump_remote(sessions, &views);
         let active_workers: Vec<&ConfiguredWorker> =
             workers.iter().filter(|worker| !worker.host.trim().is_empty()).collect();
-        let ctx = ui.ctx().clone();
 
         egui::Panel::left("terminal-tabs").resizable(true).default_size(280.).min_size(220.).show(ui, |ui| {
             ui.label(RichText::new("终端").size(16.).strong());
-            ui.small("本地 shell 与远程 Worker 会话共用同一渲染器。");
+            ui.small("所有任务都在远程 Worker 上执行；本地机器只接收结果。");
             ui.add_space(4.);
-            let mut spawn_error: Option<String> = None;
-            if ui.button("＋ 本地终端").clicked() {
-                if let Err(error) = Self::spawn_local(&mut self.locals, &mut self.next_local_id, &ctx) {
-                    spawn_error = Some(error);
-                } else {
-                    self.active = Some(Active::Local(self.next_local_id - 1));
-                }
-            }
-            if let Some(error) = spawn_error { self.error = Some(error); }
-            let mut open_local: Option<usize> = None;
-            for local in &self.locals {
-                let selected = matches!(&self.active, Some(Active::Local(id)) if *id == local.id);
-                if ui.selectable_label(selected, format!("⌘ {}", local.title)).clicked() {
-                    open_local = Some(local.id);
-                }
-            }
-            if let Some(id) = open_local {
-                self.active = Some(Active::Local(id));
-            }
             ui.separator();
             ui.label(RichText::new("远程会话").strong());
             ui.small("统一账本是唯一来源；超出 Worker 容量自动排队。");
@@ -365,26 +333,6 @@ impl TerminalPage {
         }
     }
 
-    /// 开一个本地 PowerShell tab（ConPTY；数据到达时请求重绘）。
-    fn spawn_local(
-        locals: &mut Vec<LocalTab>,
-        next_id: &mut usize,
-        ctx: &eframe::egui::Context,
-    ) -> Result<(), String> {
-        let id = *next_id;
-        let config = PtyConfig {
-            shell: Some(egui_xterm_pty::shell::default_shell()),
-            ..PtyConfig::default()
-        };
-        let mut backend = PtyBackend::spawn(config).map_err(|error| format!("本地终端启动失败：{error}"))?;
-        let repaint_ctx = ctx.clone();
-        backend.set_repaint_callback(Some(Box::new(move || repaint_ctx.request_repaint())));
-        let runtime = TerminalRuntime::with_config(backend, TerminalConfig::default());
-        *next_id += 1;
-        locals.push(LocalTab { id, title: format!("本地 {}", id + 1), runtime });
-        Ok(())
-    }
-
     /// 中央区：活动 tab 的真终端 + 状态操作条。
     fn central(
         &mut self,
@@ -395,19 +343,10 @@ impl TerminalPage {
         commands: &mut Vec<(String, UiCommand)>,
     ) {
         let Some(active) = self.active.clone() else {
-            ui.label(RichText::new("选择或新建一个终端：左侧“＋ 本地终端”，或在下方新建远程会话。").color(theme::MUTED));
+            ui.label(RichText::new("选择左侧的远程会话，或在左栏下方新建远程会话。").color(theme::MUTED));
             return;
         };
         match active {
-            Active::Local(id) => {
-                let Some(index) = self.locals.iter().position(|tab| tab.id == id) else {
-                    self.active = None;
-                    return;
-                };
-                ui.label(RichText::new(format!("⌘ {}", self.locals[index].title)).strong());
-                ui.separator();
-                self.locals[index].runtime.show(ui);
-            }
             Active::Remote(session_id) => {
                 let row = snapshot.remote_sessions.iter().find(|row| row.session_id == session_id);
                 if let Some(row) = row {
