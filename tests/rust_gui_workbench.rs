@@ -99,7 +99,7 @@ fn default_workbench_starts_on_terminal_and_projects_stay_design_led_not_sample_
     let t = tempfile::tempdir().unwrap();
     let (mut app, ctx) = app(t.path(), Mode::Local);
     let text = rendered_text(&render(&mut app, &ctx));
-    assert!(text.contains("远程会话"), "startup must land on the terminal page: {text}");
+    assert!(text.contains("主机"), "startup must land on the terminal page (Termius host rail): {text}");
     assert!(!text.contains("sum-native-v1"), "fixed diagnostic template must not be the primary workflow");
     app.set_page_for_test(desktop::Page::Projects);
     let text = rendered_text(&render(&mut app, &ctx));

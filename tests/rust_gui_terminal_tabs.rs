@@ -5,7 +5,7 @@
 //! 表单（Worker 选择/仓库目录/命令/启动排队）整体删除。
 #[path = "../src/desktop/mod.rs"]
 mod desktop;
-use agentranch::{config::Mode, connection_settings::{ConfiguredWorker, WorkerRole}, core::service::ServiceOptions};
+use agentranch::{config::Mode, connection_settings::{ConfiguredWorker, WorkerRole}, core::remote_ledger::RemoteSessionView, core::service::{AppSnapshot, Readiness, ServiceOptions}};
 use eframe::egui;
 use std::path::Path;
 
@@ -145,4 +145,86 @@ fn remote_shell_spec_rejects_empty_password_visibly() {
     let error = desktop::terminal_page::remote_shell_spec(&worker, String::new())
         .expect_err("empty password must be rejected");
     assert!(error.contains("密码"), "error must explain the missing password: {error}");
+    assert!(error.contains("172.28.8.221"), "error must name the affected host: {error}");
+}
+
+/// Termius 化（2026-12-28，用户裁定「Worker 即主机」）：rail 的主机列表
+/// 每台已配置 Worker 一行（状态点 + 主机名），点主机行零表单直连**该台**
+/// Worker；没有存密码时可见报错并点名该主机（证明路由到的是被点的那台）。
+#[test]
+fn host_rows_click_connects_that_specific_worker() {
+    let t = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = app(t.path(), Mode::Local);
+    app.set_configured_workers_for_test(["172.28.8.221", "192.0.2.50", "", ""], "");
+    app.set_page_for_test(desktop::Page::Terminal);
+    let text = rendered_text(&render(&mut app, &ctx));
+    assert!(text.contains("主机"), "host section header must render: {text}");
+    assert!(text.contains("○ 172.28.8.221"), "each configured worker must be a host row: {text}");
+    assert!(text.contains("○ 192.0.2.50"), "second worker must also be a host row: {text}");
+    click_label(&mut app, &ctx, "○ 192.0.2.50");
+    let after = rendered_text(&render(&mut app, &ctx));
+    assert!(after.contains("192.0.2.50 密码为空"), "clicking a host with no stored password must name that host: {after}");
+    assert!(!after.contains("172.28.8.221 密码为空"), "error must be about the clicked host only: {after}");
+}
+
+/// 会话行归属各自主机名下（Termius 分组）：主机的行先出现，其会话紧随；
+/// 没有 Worker 凭据的主机（203.0.113.9）也从会话派生并在其名下分组。
+#[test]
+fn sessions_render_grouped_under_their_host_rows() {
+    fn session_row(id: &str, host: &str, label: &str, status: &str) -> RemoteSessionView {
+        RemoteSessionView {
+            run_id: format!("run-{id}"),
+            session_id: id.into(),
+            label: label.into(),
+            host: host.into(),
+            port: 22,
+            username: "root".into(),
+            mode: "interactive".into(),
+            session_status: status.into(),
+            run_status: status.into(),
+            exit_code: None,
+            remote_session_id: None,
+            reconnect_count: 0,
+            last_output_seq: 0,
+            diff_sha256: None,
+            non_reattachable: false,
+            updated_at: 0,
+        }
+    }
+    let t = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = app(t.path(), Mode::Local);
+    app.set_configured_workers_for_test(["172.28.8.221", "", "", ""], "pw");
+    app.set_page_for_test(desktop::Page::Terminal);
+    app.set_snapshot_for_test(AppSnapshot {
+        mode: Mode::Local,
+        role: "test".into(),
+        readiness: Readiness::NotReady,
+        actor: None,
+        observed_at: 0,
+        running: true,
+        dependencies: vec![],
+        runs: vec![],
+        nodes: vec![],
+        approvals: vec![],
+        errors: vec![],
+        unfinished: 0,
+        projects: vec![],
+        gateways: vec![],
+        provision_ledger: None,
+        remote_sessions: vec![
+            session_row("sess-a", "172.28.8.221", "实时会话", "running"),
+            session_row("sess-b", "203.0.113.9", "恢复会话", "unknown"),
+        ],
+        queued_projects: vec![],
+    });
+    let text = rendered_text(&render(&mut app, &ctx));
+    assert!(text.contains("○ 172.28.8.221"), "configured worker renders as host row: {text}");
+    assert!(text.contains("○ 203.0.113.9"), "session host without credentials still appears: {text}");
+    let host_a = text.find("○ 172.28.8.221").unwrap();
+    let live = text.find("实时会话").unwrap();
+    let host_b = text.find("○ 203.0.113.9").unwrap();
+    let unknown = text.find("恢复会话").unwrap();
+    assert!(host_a < live, "worker host row precedes its sessions: {text}");
+    assert!(live < host_b, "session must render under its own host, before the next host: {text}");
+    assert!(host_b < unknown, "orphan host row precedes its sessions: {text}");
 }

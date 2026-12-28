@@ -2,6 +2,9 @@
 //! （2026-12-28 下午）：像 Windows Terminal——点「＋ 新建终端」直接开本地
 //! ConPTY shell，零表单；「＋ 远程终端」零表单直连 Worker 的登录 shell
 //! （claude/bobot 等工具本身在远程跑，tmux/断线重连机制保留）。
+//! 用户裁定（2026-12-28 傍晚，Termius 化）：rail 的「远程会话」flat 列表
+//! 升级为「主机」分组列表——每台已配置 Worker 一行（状态点 + 一键连接），
+//! 会话归属各自主机名下；无凭据的会话主机只读列出（不做任意主机录入）。
 //! 上午的 remote-only 裁定仍约束项目/作业编排：任务执行在远程 Worker 上。
 //!
 //! 设计见 docs/superpowers/specs/2026-12-28-three-pillars-ia-design.md；
@@ -14,8 +17,9 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+use agentranch::core::remote_ledger::RemoteSessionView;
 use agentranch::core::remote_sessions::{RemoteSessions, SessionSpec, SessionView};
-use agentranch::core::service::{AppSnapshot, UiCommand};
+use agentranch::core::service::{AppSnapshot, GatewayView, UiCommand};
 use eframe::egui::{self, RichText};
 use egui_xterm::{ScaleMode, TerminalConfig, TerminalInput, TerminalIoError, TerminalRuntime};
 use egui_xterm_pty::{PtyBackend, PtyConfig};
@@ -23,6 +27,96 @@ use egui_xterm_pty::{PtyBackend, PtyConfig};
 use super::connection_settings::ConfiguredWorker;
 use super::sessions::known_hosts_for;
 use super::theme;
+
+/// 主机行的在线状态（Termius 化：状态点 + 主机名）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostStatus {
+    /// 网关 preflight 通过且凭据在、名额空闲：●绿。
+    Ready,
+    /// 同上但名额被占用：●琥珀。
+    Busy,
+    /// 没有网关视图 / preflight 未过 / 凭据缺失：○灰。
+    NeedsConfig,
+}
+
+/// 一条会话行的渲染素材（账本行与未入账实时视图统一投影）。
+#[derive(Debug, Clone)]
+pub struct SessionRow {
+    pub session_id: String,
+    /// 渲染就绪的行文本：`{状态符}{session_status} {标题}`（与旧 flat 列表同款）。
+    pub label: String,
+}
+
+/// 一台主机的 rail 行：Worker 条目（可一键连接）或派生主机（只读）。
+#[derive(Debug)]
+pub struct HostRow<'a> {
+    pub host: String,
+    /// Some = 已配置 Worker（点击即连）；None = 仅从会话派生（无凭据，不可连）。
+    pub worker: Option<&'a ConfiguredWorker>,
+    pub status: HostStatus,
+    /// 该主机名下的会话（账本行在前，未入账实时视图随后，顺序保持）。
+    pub sessions: Vec<SessionRow>,
+}
+
+/// 状态点口径：网关 preflight 通过且凭据在 → 在线（占用与否分 Ready/Busy），
+/// 缺任何一项 → 待配置。
+pub fn host_status(host: &str, gateways: &[GatewayView]) -> HostStatus {
+    match gateways.iter().find(|gateway| gateway.host.trim() == host.trim()) {
+        Some(gateway) if gateway.preflight_passed && gateway.credentials_available => {
+            if gateway.used_slots > 0 { HostStatus::Busy } else { HostStatus::Ready }
+        }
+        _ => HostStatus::NeedsConfig,
+    }
+}
+
+/// 账本行的 rail 标题：label 为空时回退 `会话 {run_id 前 8 位}`。
+fn ledger_title(label: &str, run_id: &str) -> String {
+    if label.trim().is_empty() {
+        format!("会话 {}", run_id.chars().take(8).collect::<String>())
+    } else {
+        label.to_owned()
+    }
+}
+
+/// Termius 化（2026-12-28，用户裁定「Worker 即主机」）：每台已配置 Worker
+/// 一行主机（配置顺序），会话按 host 归到各自主机名下；没有 Worker 凭据的
+/// 会话主机也派生出来（只读展示，不能连接）。
+pub fn host_rows<'a>(
+    workers: &[&'a ConfiguredWorker],
+    gateways: &[GatewayView],
+    ledger: &[RemoteSessionView],
+    views: &[SessionView],
+) -> Vec<HostRow<'a>> {
+    let mut sessions_by_host: Vec<(String, Vec<SessionRow>)> = Vec::new();
+    let mut push_session = |host: &str, row: SessionRow| {
+        let key = host.trim();
+        if let Some(entry) = sessions_by_host.iter_mut().find(|(known, _)| known == key) {
+            entry.1.push(row);
+        } else {
+            sessions_by_host.push((key.to_owned(), vec![row]));
+        }
+    };
+    for row in ledger {
+        let has_view = views.iter().any(|view| view.id == row.session_id);
+        let affordance = remote_tab_status(&row.session_status, &row.run_status, has_view, true);
+        let label = format!("{} {}", status_chip(&row.session_status, affordance), ledger_title(&row.label, &row.run_id));
+        push_session(&row.host, SessionRow { session_id: row.session_id.clone(), label });
+    }
+    for view in views.iter().filter(|view| !ledger.iter().any(|row| row.session_id == view.id)) {
+        let label = format!("{} {}", status_chip(&view.status, TabAffordance::Interactive), view_label(view));
+        push_session(&view.host, SessionRow { session_id: view.id.clone(), label });
+    }
+    let mut rows: Vec<HostRow<'a>> = workers.iter().filter(|worker| !worker.host.trim().is_empty()).map(|worker| {
+        let key = worker.host.trim();
+        let sessions = sessions_by_host.iter().find(|(host, _)| host == key).map(|(_, sessions)| sessions.clone()).unwrap_or_default();
+        HostRow { host: key.to_owned(), worker: Some(worker), status: host_status(key, gateways), sessions }
+    }).collect();
+    for (host, sessions) in sessions_by_host {
+        if rows.iter().any(|row| row.host == host) { continue; }
+        rows.push(HostRow { host, worker: None, status: HostStatus::NeedsConfig, sessions });
+    }
+    rows
+}
 
 /// 远程 tab 的可交互形态（由账本状态 + 实时视图 + tmux 能力投影）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,7 +322,7 @@ struct RemoteBarInfo<'a> {
 /// label 可读（远程 {host}）。密码为空时失败并把原因写给操作者。
 pub fn remote_shell_spec(worker: &ConfiguredWorker, known_hosts: String) -> Result<SessionSpec, String> {
     if worker.password.is_empty() {
-        return Err("Worker 密码为空；请先在连接设置里重新填写并保存。".into());
+        return Err(format!("Worker {} 密码为空；请先在连接设置里重新填写并保存。", worker.host.trim()));
     }
     Ok(SessionSpec {
         label: format!("远程 {}", worker.host.trim()),
@@ -308,9 +402,11 @@ impl TerminalPage {
                 }
             }
             ui.separator();
-            // 零表单远程终端：直连第一个已配置 Worker 的登录 shell。
+            // 零表单远程终端：直连第一个已配置 Worker 的登录 shell（快捷键口径；
+            // 逐台主机走下方主机行）。
             if ui.button("＋ 远程终端").clicked() {
-                match self.start_remote_shell(sessions, snapshot, state_dir, &active_workers) {
+                let first = active_workers.first().copied().ok_or_else(|| "先在连接设置里配置 Worker。".to_owned());
+                match first.and_then(|worker| self.start_remote_shell_for(sessions, snapshot, state_dir, worker)) {
                     Ok(session_id) => {
                         self.error = None;
                         self.focus_session(&session_id);
@@ -320,28 +416,39 @@ impl TerminalPage {
             }
             ui.small("在 Worker 上打开 bash（claude 等工具在远程执行）；超出容量自动排队。");
             ui.add_space(2.);
-            ui.label(RichText::new("远程会话").strong());
-            // 账本行是唯一来源；尚未入账的实时会话临时并入（沿旧页口径）。
+            ui.label(RichText::new("主机").strong());
+            // Termius 化（2026-12-28，用户裁定「Worker 即主机」）：每台已配置
+            // Worker 一行（状态点 + 主机名），点行零表单直连该台；会话归属各自
+            // 主机名下；无凭据的会话主机只读列出。
+            let rows = host_rows(&active_workers, &snapshot.gateways, &snapshot.remote_sessions, &views);
             let mut open_remote: Option<String> = None;
-            for row in snapshot.remote_sessions.iter() {
-                let has_view = views.iter().any(|view| view.id == row.session_id);
-                let affordance = remote_tab_status(&row.session_status, &row.run_status, has_view, true);
-                let selected = matches!(&self.active, Some(Active::Remote(id)) if *id == row.session_id);
-                let title = if row.label.trim().is_empty() {
-                    format!("会话 {}", row.run_id.chars().take(8).collect::<String>())
-                } else {
-                    row.label.clone()
+            for row in &rows {
+                let (dot, color) = match row.status {
+                    HostStatus::Ready => ("●", theme::OK_GREEN),
+                    HostStatus::Busy => ("●", theme::WARN),
+                    HostStatus::NeedsConfig => ("○", theme::MUTED),
                 };
-                let chip = status_chip(&row.session_status, affordance);
-                if ui.selectable_label(selected, format!("{chip} {title}")).clicked() {
-                    open_remote = Some(row.session_id.clone());
+                match row.worker {
+                    Some(worker) => {
+                        if ui.selectable_label(false, RichText::new(format!("{dot} {}", row.host)).color(color)).clicked() {
+                            match self.start_remote_shell_for(sessions, snapshot, state_dir, worker) {
+                                Ok(session_id) => {
+                                    self.error = None;
+                                    open_remote = Some(session_id);
+                                }
+                                Err(error) => self.error = Some(error),
+                            }
+                        }
+                    }
+                    None => {
+                        ui.label(RichText::new(format!("{dot} {}", row.host)).color(theme::MUTED));
+                    }
                 }
-            }
-            for view in views.iter().filter(|view| !snapshot.remote_sessions.iter().any(|row| row.session_id == view.id)) {
-                let selected = matches!(&self.active, Some(Active::Remote(id)) if *id == view.id);
-                let chip = status_chip(&view.status, TabAffordance::Interactive);
-                if ui.selectable_label(selected, format!("{chip} {}", view_label(view))).clicked() {
-                    open_remote = Some(view.id.clone());
+                for session in &row.sessions {
+                    let selected = matches!(&self.active, Some(Active::Remote(id)) if *id == session.session_id);
+                    if ui.selectable_label(selected, &session.label).clicked() {
+                        open_remote = Some(session.session_id.clone());
+                    }
                 }
             }
             if let Some(id) = open_remote {
@@ -417,16 +524,15 @@ impl TerminalPage {
         Ok(())
     }
 
-    /// 零表单远程终端：直连第一个已配置 Worker 的登录 shell。
-    /// 密码为空/无 Worker 时可见地停在本地（错误写 self.error）。
-    fn start_remote_shell(
+    /// 零表单远程终端：直连指定 Worker 的登录 shell（主机行点击 / ＋ 远程终端
+    /// 快捷键都落到这里）。密码为空时 spec 构建失败（含主机名，操作者可见）。
+    fn start_remote_shell_for(
         &mut self,
         sessions: &RemoteSessions,
         snapshot: &AppSnapshot,
         state_dir: &str,
-        active_workers: &[&ConfiguredWorker],
+        worker: &ConfiguredWorker,
     ) -> Result<String, String> {
-        let worker = active_workers.first().copied().ok_or_else(|| "先在连接设置里配置 Worker。".to_owned())?;
         let spec = remote_shell_spec(worker, known_hosts_for(snapshot, state_dir))?;
         let session_id = sessions.start(spec).map_err(|error| format!("{error:#}"))?;
         let bridge = Rc::new(RefCell::new(RelayBridge::default()));
@@ -601,7 +707,126 @@ fn remote_placeholder_text(session_status: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{advance_cursor, remote_tab_status, FeedBuffer, SshRelayState, TabAffordance};
+    use super::{
+        advance_cursor, host_rows, host_status, remote_tab_status, ConfiguredWorker, FeedBuffer,
+        GatewayView, HostStatus, RemoteSessionView, SshRelayState, SessionView, TabAffordance,
+    };
+    use super::super::connection_settings::WorkerRole;
+
+    fn worker(host: &str) -> ConfiguredWorker {
+        ConfiguredWorker {
+            id: format!("id-{host}"),
+            role: WorkerRole::Develop,
+            host: host.into(),
+            username: "root".into(),
+            password: "pw".into(),
+        }
+    }
+
+    fn gateway(host: &str, used: u32, preflight: bool, creds: bool) -> GatewayView {
+        GatewayView {
+            worker_id: format!("id-{host}"),
+            host: host.into(),
+            remote_verified: true,
+            preflight_passed: preflight,
+            credentials_available: creds,
+            used_slots: used,
+            artifact_sha256: String::new(),
+        }
+    }
+
+    fn ledger(host: &str, session_id: &str, label: &str, status: &str) -> RemoteSessionView {
+        RemoteSessionView {
+            run_id: format!("run-{session_id}"),
+            session_id: session_id.into(),
+            label: label.into(),
+            host: host.into(),
+            port: 22,
+            username: "root".into(),
+            mode: "interactive".into(),
+            session_status: status.into(),
+            run_status: status.into(),
+            exit_code: None,
+            remote_session_id: None,
+            reconnect_count: 0,
+            last_output_seq: 0,
+            diff_sha256: None,
+            non_reattachable: false,
+            updated_at: 0,
+        }
+    }
+
+    fn view(id: &str, host: &str, status: &str) -> SessionView {
+        SessionView {
+            id: id.into(),
+            label: String::new(),
+            host: host.into(),
+            port: 22,
+            username: "root".into(),
+            command: String::new(),
+            mode: "interactive".into(),
+            status: status.into(),
+            exit_code: None,
+            output: String::new(),
+            truncated: false,
+            detail: String::new(),
+        }
+    }
+
+    /// Termius 化（2026-12-28）：每台已配置 Worker 一行主机；没有任何
+    /// Worker 凭据的会话主机也派生出来（只读展示，不能连接）。
+    #[test]
+    fn host_rows_list_configured_workers_then_derive_orphan_hosts() {
+        let w1 = worker("10.0.0.1");
+        let w2 = worker("10.0.0.2");
+        let rows = host_rows(&[&w1, &w2], &[], &[], &[]);
+        assert_eq!(rows.len(), 2, "configured workers are host rows even without sessions: {rows:?}");
+        assert_eq!(rows[0].host, "10.0.0.1");
+        assert!(rows[0].worker.is_some());
+        assert!(rows[0].sessions.is_empty());
+        assert_eq!(rows[0].status, HostStatus::NeedsConfig, "no gateway yet means needs-config");
+        assert_eq!(rows[1].host, "10.0.0.2");
+
+        let orphan = ledger("203.0.113.9", "s9", "恢复会话", "unknown");
+        let rows = host_rows(&[&w1], &[], &[orphan], &[]);
+        assert_eq!(rows.len(), 2, "session host without credentials must still appear: {rows:?}");
+        assert!(rows[1].worker.is_none());
+        assert_eq!(rows[1].host, "203.0.113.9");
+        assert_eq!(rows[1].sessions[0].session_id, "s9");
+    }
+
+    /// 会话行归属各自 host 名下（账本行 + 未入账实时视图合并），顺序保持。
+    #[test]
+    fn host_rows_group_sessions_under_their_host() {
+        let w1 = worker("10.0.0.1");
+        let w2 = worker("10.0.0.2");
+        let rows = vec![
+            ledger("10.0.0.2", "s2", "", "running"),
+            ledger("10.0.0.9", "s9", "恢复会话", "unknown"),
+            ledger("10.0.0.1", "s1", "", "exited"),
+        ];
+        let views = vec![view("v3", "10.0.0.1", "running")];
+        let grouped = host_rows(&[&w1, &w2], &[], &rows, &views);
+        let hosts: Vec<&str> = grouped.iter().map(|row| row.host.as_str()).collect();
+        assert_eq!(hosts, ["10.0.0.1", "10.0.0.2", "10.0.0.9"]);
+        let first: Vec<&str> = grouped[0].sessions.iter().map(|s| s.session_id.as_str()).collect();
+        assert_eq!(first, ["s1", "v3"], "ledger row then not-yet-ledgered live view: {grouped:?}");
+        assert_eq!(grouped[1].sessions[0].session_id, "s2");
+        assert_eq!(grouped[1].sessions.len(), 1);
+    }
+
+    /// 状态点口径：preflight+凭据 齐全为在线（占用与否分 Ready/Busy），
+    /// 缺任何一项为待配置。
+    #[test]
+    fn host_status_tracks_gateway_preflight_and_slots() {
+        assert_eq!(host_status("h", &[gateway("h", 0, true, true)]), HostStatus::Ready);
+        assert_eq!(host_status("h", &[gateway("h", 1, true, true)]), HostStatus::Busy);
+        assert_eq!(host_status("h", &[gateway("h", 0, false, true)]), HostStatus::NeedsConfig);
+        assert_eq!(host_status("h", &[gateway("h", 0, true, false)]), HostStatus::NeedsConfig);
+        assert_eq!(host_status("h", &[]), HostStatus::NeedsConfig);
+        assert_eq!(host_status("h", &[gateway("other", 0, true, true)]), HostStatus::NeedsConfig);
+    }
+
 
     #[test]
     fn feed_splits_utf8_across_chunks() {
