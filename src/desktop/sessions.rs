@@ -504,7 +504,7 @@ fn display_status<'a>(row: &'a LedgerRow<'a>) -> &'a str {
 }
 
 /// Prefer the provisioned gateway known_hosts; fall back to a local state file.
-fn known_hosts_for(snapshot: &AppSnapshot, state_dir: &str) -> String {
+pub(crate) fn known_hosts_for(snapshot: &AppSnapshot, state_dir: &str) -> String {
     if let Some(gateway_path) = snapshot.provision_ledger.as_ref().and_then(|ledger| ledger.gateway_path.as_ref()) {
         if let Ok(raw) = std::fs::read_to_string(gateway_path) {
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {

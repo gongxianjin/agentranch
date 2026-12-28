@@ -7,6 +7,7 @@ pub mod pending;
 pub mod projects;
 pub mod project_activity;
 pub mod sessions;
+pub mod terminal_page;
 pub mod skills;
 pub mod worker_settings;
 pub mod settings_wizard;
