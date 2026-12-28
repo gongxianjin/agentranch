@@ -151,8 +151,8 @@ fn history_lists_ledger_rows() {
     let text = rendered(&mut app, &context);
     assert!(text.contains("实时会话"), "running ledger row must render in the terminal rail: {text}");
     assert!(text.contains("恢复会话"), "unknown ledger row must render in the terminal rail: {text}");
-    // 启动时不自动选中行：中央给空态引导。
-    assert!(text.contains("选择左侧的远程会话"), "no row is auto-selected on entry: {text}");
+    // 启动时不自动选中行：中央给空态引导（新建终端 / 远程终端）。
+    assert!(text.contains("＋ 新建终端"), "no row is auto-selected on entry: {text}");
     // 点 unknown 行 → 中央给“未知/需恢复”操作条。
     click_label(&mut app, &context, "○unknown 恢复会话");
     let text = rendered(&mut app, &context);
@@ -377,7 +377,7 @@ fn todo_page_groups_and_navigates() {
     go_to_todo(&mut app, &context);
     click_label(&mut app, &context, "去终端");
     let text = rendered(&mut app, &context);
-    assert!(text.contains("新建远程会话"), "session nav lands on the terminal page: {text}");
+    assert!(text.contains("＋ 新建终端"), "session nav lands on the terminal page: {text}");
     assert!(text.contains("重连"), "focused disconnected row shows the reconnect bar: {text}");
 }
 

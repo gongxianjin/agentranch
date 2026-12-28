@@ -1,12 +1,14 @@
-//! 三支柱之终端页：远程会话真终端（SSH/tmux）。用户裁定（2026-12-28）：
-//! 所有任务必须在远程机器上跑，本地机器只挂目录接收结果——本页不提供本地终端。
+//! 三支柱之终端页：本地 shell + 远程 Worker 真终端，多 tab。用户裁定
+//! （2026-12-28 下午）：像 Windows Terminal——点「＋ 新建终端」直接开本地
+//! ConPTY shell，零表单；「＋ 远程终端」零表单直连 Worker 的登录 shell
+//! （claude/bobot 等工具本身在远程跑，tmux/断线重连机制保留）。
+//! 上午的 remote-only 裁定仍约束项目/作业编排：任务执行在远程 Worker 上。
 //!
 //! 设计见 docs/superpowers/specs/2026-12-28-three-pillars-ia-design.md；
-//! 底座复用分布式排队执行（RemoteSessions + 统一账本），不另起执行通道：
+//! 远程底座复用分布式排队执行（RemoteSessions + 统一账本），不另起执行通道：
 //! 远程 tab 的字节来自 `RemoteSessions::tail_since` 增量水位，键盘字节经
-//! `send_input` 回写；新建远程会话沿用 per-host 容量自动排队。
-//! 渲染用 egui_xterm（真终端模拟器，ANSI/颜色/光标/选区完整），
-//! 取代旧会话页的 strip_ansi 文本视图。
+//! `send_input` 回写；超出 per-host 容量自动排队。
+//! 两类 tab 渲染都用 egui_xterm（真终端模拟器，ANSI/颜色/光标/选区完整）。
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -16,10 +18,10 @@ use agentranch::core::remote_sessions::{RemoteSessions, SessionSpec, SessionView
 use agentranch::core::service::{AppSnapshot, UiCommand};
 use eframe::egui::{self, RichText};
 use egui_xterm::{ScaleMode, TerminalConfig, TerminalInput, TerminalIoError, TerminalRuntime};
+use egui_xterm_pty::{PtyBackend, PtyConfig};
 
 use super::connection_settings::ConfiguredWorker;
-use super::components;
-use super::sessions::{known_hosts_for, simple_task_command};
+use super::sessions::known_hosts_for;
 use super::theme;
 
 /// 远程 tab 的可交互形态（由账本状态 + 实时视图 + tmux 能力投影）。
@@ -168,6 +170,13 @@ fn remote_config() -> TerminalConfig {
     TerminalConfig { scale_mode: ScaleMode::AutoScaleToFit { cols: 140, rows: 40 }, ..TerminalConfig::default() }
 }
 
+/// 本地 Windows 终端 tab（ConPTY 直驱）。
+struct LocalTab {
+    id: usize,
+    title: String,
+    runtime: TerminalRuntime<PtyBackend>,
+}
+
 /// 远程会话 tab（SSH/tmux 字节经 SshRelayInput 接入同一渲染器）。
 struct RemoteTab {
     session_id: String,
@@ -178,36 +187,26 @@ struct RemoteTab {
 
 #[derive(Clone)]
 enum Active {
+    Local(usize),
     Remote(String),
 }
 
-/// 终端页本体：左 rail（账本远程会话）+ 中央真终端。
+/// 终端页本体：左 rail（本地 tab + 账本远程会话）+ 中央真终端。
 pub struct TerminalPage {
+    locals: Vec<LocalTab>,
+    next_local_id: usize,
     remotes: Vec<RemoteTab>,
     active: Option<Active>,
-    worker_index: usize,
-    label: String,
-    directory: String,
-    command: String,
-    /// 简单模式：一句话任务 → 非交互命令 → 附带 git diff（沿用旧页语义）。
-    simple_task: bool,
-    task_prompt: String,
-    template: String,
     error: Option<String>,
 }
 
 impl Default for TerminalPage {
     fn default() -> Self {
         Self {
+            locals: Vec::new(),
+            next_local_id: 0,
             remotes: Vec::new(),
             active: None,
-            worker_index: 0,
-            label: String::new(),
-            directory: String::new(),
-            command: "claude".into(),
-            simple_task: false,
-            task_prompt: String::new(),
-            template: "claude -p {prompt}".into(),
             error: None,
         }
     }
@@ -222,6 +221,27 @@ struct RemoteBarInfo<'a> {
     mode: &'a str,
     diff_sha256: Option<&'a str>,
     session_status: &'a str,
+}
+
+/// 零表单远程会话的 SessionSpec：打开该 Worker 的登录 shell
+/// （`bash -l`，claude 等工具在登录 PATH 里），interactive 模式 140×40，
+/// label 可读（远程 {host}）。密码为空时失败并把原因写给操作者。
+pub fn remote_shell_spec(worker: &ConfiguredWorker, known_hosts: String) -> Result<SessionSpec, String> {
+    if worker.password.is_empty() {
+        return Err("Worker 密码为空；请先在连接设置里重新填写并保存。".into());
+    }
+    Ok(SessionSpec {
+        label: format!("远程 {}", worker.host.trim()),
+        host: worker.host.trim().into(),
+        port: 22,
+        username: worker.username.trim().into(),
+        password: worker.password.clone(),
+        known_hosts,
+        command: "bash -l".into(),
+        cols: 140,
+        rows: 40,
+        mode: "interactive".into(),
+    })
 }
 
 impl TerminalPage {
@@ -248,15 +268,59 @@ impl TerminalPage {
         self.pump_remote(sessions, &views);
         let active_workers: Vec<&ConfiguredWorker> =
             workers.iter().filter(|worker| !worker.host.trim().is_empty()).collect();
+        let ctx = ui.ctx().clone();
 
         egui::Panel::left("terminal-tabs").resizable(true).default_size(280.).min_size(220.).show(ui, |ui| {
             ui.label(RichText::new("终端").size(16.).strong());
-            ui.small("所有任务都在远程 Worker 上执行；本地机器只接收结果。");
+            ui.small("本地 shell 与远程 Worker 终端共用同一渲染器。");
+            // 页级错误（新建/重连/查询失败的原因）放在 rail 顶部：无论当前
+            // 激活哪个 tab、中央给什么空态，操作者都能看到失败原因。
+            if let Some(error) = &self.error { ui.label(RichText::new(error).color(theme::WARN)); }
             ui.add_space(4.);
+            if ui.button("＋ 新建终端").clicked() {
+                if let Err(error) = Self::spawn_local(&mut self.locals, &mut self.next_local_id, &ctx) {
+                    self.error = Some(error);
+                } else {
+                    self.active = Some(Active::Local(self.next_local_id - 1));
+                }
+            }
+            // 本地 tab 行：标题 + ✕ 关闭（丢弃 runtime 即关闭 ConPTY）。
+            let mut open_local: Option<usize> = None;
+            let mut close_local: Option<usize> = None;
+            for local in &self.locals {
+                let selected = matches!(&self.active, Some(Active::Local(id)) if *id == local.id);
+                ui.horizontal(|ui| {
+                    if ui.selectable_label(selected, format!("⌘ {}", local.title)).clicked() {
+                        open_local = Some(local.id);
+                    }
+                    if ui.small_button("✕").clicked() {
+                        close_local = Some(local.id);
+                    }
+                });
+            }
+            if let Some(id) = open_local {
+                self.active = Some(Active::Local(id));
+            }
+            if let Some(id) = close_local {
+                self.locals.retain(|local| local.id != id);
+                if matches!(&self.active, Some(Active::Local(active)) if *active == id) {
+                    self.active = self.locals.first().map(|local| Active::Local(local.id));
+                }
+            }
             ui.separator();
-            ui.label(RichText::new("远程会话").strong());
-            ui.small("统一账本是唯一来源；超出 Worker 容量自动排队。");
+            // 零表单远程终端：直连第一个已配置 Worker 的登录 shell。
+            if ui.button("＋ 远程终端").clicked() {
+                match self.start_remote_shell(sessions, snapshot, state_dir, &active_workers) {
+                    Ok(session_id) => {
+                        self.error = None;
+                        self.focus_session(&session_id);
+                    }
+                    Err(error) => self.error = Some(error),
+                }
+            }
+            ui.small("在 Worker 上打开 bash（claude 等工具在远程执行）；超出容量自动排队。");
             ui.add_space(2.);
+            ui.label(RichText::new("远程会话").strong());
             // 账本行是唯一来源；尚未入账的实时会话临时并入（沿旧页口径）。
             let mut open_remote: Option<String> = None;
             for row in snapshot.remote_sessions.iter() {
@@ -283,8 +347,6 @@ impl TerminalPage {
             if let Some(id) = open_remote {
                 self.focus_session(&id);
             }
-            ui.separator();
-            self.creation_form(ui, sessions, snapshot, state_dir, &active_workers);
         });
 
         egui::CentralPanel::default().show(ui, |ui| {
@@ -335,6 +397,49 @@ impl TerminalPage {
         }
     }
 
+    /// 开一个本地终端 tab（ConPTY；数据到达时请求重绘）。
+    fn spawn_local(
+        locals: &mut Vec<LocalTab>,
+        next_id: &mut usize,
+        ctx: &eframe::egui::Context,
+    ) -> Result<(), String> {
+        let id = *next_id;
+        let config = PtyConfig {
+            shell: Some(egui_xterm_pty::shell::default_shell()),
+            ..PtyConfig::default()
+        };
+        let mut backend = PtyBackend::spawn(config).map_err(|error| format!("本地终端启动失败：{error}"))?;
+        let repaint_ctx = ctx.clone();
+        backend.set_repaint_callback(Some(Box::new(move || repaint_ctx.request_repaint())));
+        let runtime = TerminalRuntime::with_config(backend, TerminalConfig::default());
+        *next_id += 1;
+        locals.push(LocalTab { id, title: format!("本地 {}", id + 1), runtime });
+        Ok(())
+    }
+
+    /// 零表单远程终端：直连第一个已配置 Worker 的登录 shell。
+    /// 密码为空/无 Worker 时可见地停在本地（错误写 self.error）。
+    fn start_remote_shell(
+        &mut self,
+        sessions: &RemoteSessions,
+        snapshot: &AppSnapshot,
+        state_dir: &str,
+        active_workers: &[&ConfiguredWorker],
+    ) -> Result<String, String> {
+        let worker = active_workers.first().copied().ok_or_else(|| "先在连接设置里配置 Worker。".to_owned())?;
+        let spec = remote_shell_spec(worker, known_hosts_for(snapshot, state_dir))?;
+        let session_id = sessions.start(spec).map_err(|error| format!("{error:#}"))?;
+        let bridge = Rc::new(RefCell::new(RelayBridge::default()));
+        let runtime = TerminalRuntime::with_config(SshRelayInput::new(bridge.clone()), remote_config());
+        self.remotes.push(RemoteTab {
+            session_id: session_id.clone(),
+            runtime,
+            bridge,
+            state: SshRelayState::default(),
+        });
+        Ok(session_id)
+    }
+
     /// 中央区：活动 tab 的真终端 + 状态操作条。
     fn central(
         &mut self,
@@ -345,10 +450,17 @@ impl TerminalPage {
         commands: &mut Vec<(String, UiCommand)>,
     ) {
         let Some(active) = self.active.clone() else {
-            ui.label(RichText::new("选择左侧的远程会话，或在左栏下方新建远程会话。").color(theme::MUTED));
+            ui.label(RichText::new("点左侧“＋ 新建终端”打开本地 shell；或“＋ 远程终端”连到 Worker。").color(theme::MUTED));
             return;
         };
         match active {
+            Active::Local(id) => {
+                let Some(index) = self.locals.iter().position(|local| local.id == id) else {
+                    ui.label(RichText::new("该终端已关闭。").color(theme::MUTED));
+                    return;
+                };
+                self.locals[index].runtime.show(ui);
+            }
             Active::Remote(session_id) => {
                 let row = snapshot.remote_sessions.iter().find(|row| row.session_id == session_id);
                 if let Some(row) = row {
@@ -365,9 +477,6 @@ impl TerminalPage {
                     };
                     self.remote_status_bar(ui, sessions, &info, affordance, active_workers, commands);
                 }
-                // 操作条动作（查询/重连）被拒（如无密码回填）时，错误必须在
-                // 本帧对操作者可见——有实时视图与无实时视图两个分支都覆盖。
-                if let Some(error) = &self.error { ui.label(RichText::new(error).color(theme::WARN)); }
                 let Some(index) = self.remotes.iter().position(|tab| tab.session_id == session_id) else {
                     ui.label(RichText::new(remote_placeholder_text(row.map(|r| r.session_status.as_str()))).color(theme::MUTED));
                     return;
@@ -460,129 +569,6 @@ impl TerminalPage {
                 false
             }
         }
-    }
-
-    /// 新建远程会话表单：沿旧页字段与校验；提交进统一账本排队。
-    fn creation_form(
-        &mut self,
-        ui: &mut egui::Ui,
-        sessions: &RemoteSessions,
-        snapshot: &AppSnapshot,
-        state_dir: &str,
-        active_workers: &[&ConfiguredWorker],
-    ) {
-        components::quiet_section(ui, "新建远程会话", |ui| {
-            if active_workers.is_empty() {
-                ui.label(RichText::new("先在连接设置里配置 Worker。").color(theme::MUTED));
-                return;
-            }
-            egui::ComboBox::new("terminal-worker", "Worker")
-                .selected_text(active_workers.get(self.worker_index).map(|w| w.host.as_str()).unwrap_or("-"))
-                .show_ui(ui, |ui| {
-                    for (index, worker) in active_workers.iter().enumerate() {
-                        ui.selectable_value(&mut self.worker_index, index, worker.host.as_str());
-                    }
-                });
-            if let Some(worker) = active_workers.get(self.worker_index) {
-                let capacity = sessions.capacity(&worker.host);
-                ui.horizontal(|ui| {
-                    ui.label(format!("并发上限 {capacity}"));
-                    if ui.button("−").clicked() && capacity > 1 { sessions.set_capacity(&worker.host, capacity - 1); }
-                    if ui.button("＋").clicked() && capacity < 64 { sessions.set_capacity(&worker.host, capacity + 1); }
-                    ui.small("超出自动排队");
-                });
-            }
-            ui.horizontal(|ui| {
-                ui.label("名称");
-                ui.add(egui::TextEdit::singleline(&mut self.label).desired_width(140.));
-                ui.checkbox(&mut self.simple_task, "简单任务");
-            });
-            ui.horizontal(|ui| {
-                ui.label("远端仓库目录");
-                ui.add(egui::TextEdit::singleline(&mut self.directory).hint_text("/path/to/repo（可空）"));
-            });
-            if self.simple_task {
-                ui.horizontal(|ui| {
-                    ui.label("任务");
-                    ui.add(egui::TextEdit::singleline(&mut self.task_prompt).desired_width(220.));
-                });
-                ui.horizontal(|ui| {
-                    ui.label("模板");
-                    ui.add(egui::TextEdit::singleline(&mut self.template).desired_width(220.));
-                });
-            } else {
-                ui.horizontal(|ui| {
-                    ui.label("命令");
-                    ui.add(egui::TextEdit::singleline(&mut self.command).desired_width(220.));
-                });
-            }
-            if ui.button("启动（自动排队）").clicked() {
-                match self.start_session(sessions, snapshot, state_dir, active_workers) {
-                    Ok(session_id) => {
-                        self.error = None;
-                        self.focus_session(&session_id);
-                    }
-                    Err(error) => self.error = Some(error),
-                }
-            }
-        });
-    }
-
-    /// 构造 SessionSpec 并启动（校验与命令包装沿旧会话页语义）。
-    fn start_session(
-        &mut self,
-        sessions: &RemoteSessions,
-        snapshot: &AppSnapshot,
-        state_dir: &str,
-        active_workers: &[&ConfiguredWorker],
-    ) -> Result<String, String> {
-        let worker = active_workers.get(self.worker_index).copied().ok_or_else(|| "没有可用的 Worker 配置".to_owned())?;
-        if worker.password.is_empty() { return Err("Worker 密码为空；请先在连接设置里重新填写并保存。".into()); }
-        let directory = self.directory.trim();
-        if !directory.is_empty() {
-            if !directory.starts_with('/') || directory.split('/').any(|part| part == "..") {
-                return Err("远端仓库目录必须是绝对路径且不含 ..".into());
-            }
-            if !directory.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-~".contains(&b)) {
-                return Err("远端仓库目录包含不支持的字符".into());
-            }
-        }
-        let command = if self.simple_task {
-            simple_task_command(directory, self.template.trim(), self.task_prompt.trim())?
-        } else {
-            if self.command.trim().is_empty() { return Err("请填写远端命令，例如 claude".into()); }
-            let base = self.command.trim();
-            if directory.is_empty() { base.to_owned() } else { format!("cd '{directory}' && exec {base}") }
-        };
-        let label = if !self.label.trim().is_empty() {
-            self.label.trim().to_owned()
-        } else if self.simple_task && !self.task_prompt.trim().is_empty() {
-            self.task_prompt.trim().chars().take(60).collect()
-        } else {
-            worker.host.clone()
-        };
-        let spec = SessionSpec {
-            label,
-            host: worker.host.trim().into(),
-            port: 22,
-            username: worker.username.trim().into(),
-            password: worker.password.clone(),
-            known_hosts: known_hosts_for(snapshot, state_dir),
-            command,
-            cols: 140,
-            rows: 40,
-            mode: if self.simple_task { "simple_task".into() } else { "interactive".into() },
-        };
-        let session_id = sessions.start(spec).map_err(|error| format!("{error:#}"))?;
-        let bridge = Rc::new(RefCell::new(RelayBridge::default()));
-        let runtime = TerminalRuntime::with_config(SshRelayInput::new(bridge.clone()), remote_config());
-        self.remotes.push(RemoteTab {
-            session_id: session_id.clone(),
-            runtime,
-            bridge,
-            state: SshRelayState::default(),
-        });
-        Ok(session_id)
     }
 }
 

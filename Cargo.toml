@@ -9,15 +9,19 @@ default-run = "agentranch"
 
 [features]
 default = ["gui"]
-gui = ["dep:eframe", "egui_xterm"]
+gui = ["dep:eframe", "egui_xterm", "egui_xterm_pty", "portable-pty"]
 daemon = ["dep:bytes", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:tokio", "windows-sys/Win32_System_Console"]
 egui_xterm = ["dep:egui_xterm"]
+egui_xterm_pty = ["dep:egui_xterm_pty"]
+portable-pty = ["dep:portable-pty"]
 
 [dependencies]
 anyhow = "1"
 bytes = { version = "=1.12.1", optional = true }
 eframe = { version = "=0.37.0", optional = true, default-features = false, features = ["clipboard", "default_fonts", "system_fonts", "glow", "x11", "wayland"] }
 egui_xterm = { version = "0.3", optional = true }
+egui_xterm_pty = { version = "0.3", optional = true }
+portable-pty = { version = "0.9", optional = true }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 hex = "0.4"
 hmac = "0.12"

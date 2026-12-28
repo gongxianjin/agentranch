@@ -79,16 +79,17 @@ fn seek_text(app: &mut desktop::Workbench, ctx: &egui::Context, needle: &str) ->
     }
     panic!("GUI text not reachable after bounded scrolling: {needle}");
 }
-// 用户裁定 2026-12-28：所有任务必须在远程机器上跑，本地机器只挂目录接收结果。
-// 终端页因此是纯远程会话页——不提供本地 shell 终端。
+// 用户裁定 2026-12-28（下午）：终端页像 Windows Terminal——「＋ 新建终端」
+// 直接开本地 shell；远程终端零表单直连 Worker。旧「新建远程会话」表单删除。
+// （上午的 remote-only 裁定仍约束项目/作业编排：任务执行在远程 Worker 上。）
 #[test]
-fn terminal_page_is_remote_only_without_local_shell_tabs() {
+fn terminal_page_offers_instant_local_tabs_and_zero_form_remote() {
     let t = tempfile::tempdir().unwrap();
     let (mut app, ctx) = app(t.path(), Mode::Local);
     let text = rendered_text(&render(&mut app, &ctx));
-    assert!(!text.contains("＋ 本地终端"), "local terminal must not be offered: {text}");
-    assert!(!text.contains("本地 shell"), "local shell copy must be gone: {text}");
-    assert!(text.contains("新建远程会话"), "remote session creation must remain the only path: {text}");
+    assert!(text.contains("＋ 新建终端"), "instant local terminal entry must be offered: {text}");
+    assert!(text.contains("＋ 远程终端"), "zero-form remote terminal entry must be offered: {text}");
+    assert!(!text.contains("新建远程会话"), "the creation form must be gone: {text}");
 }
 
 // 四页 IA：默认启动落在终端页（日常主入口）；项目工作流仍是设计文档驱动，
@@ -697,7 +698,7 @@ fn toolbar_terminal_entry_opens_first_class_terminal_page_and_back_restores_proj
     assert!(projects.contains("新建项目"), "projects page must be open first: {projects}");
     click_label(&mut app, &ctx, "终端");
     let terminal = rendered_text(&render(&mut app, &ctx));
-    assert!(terminal.contains("新建远程会话"), "toolbar 终端 must open the first-class terminal page: {terminal}");
+    assert!(terminal.contains("＋ 新建终端"), "toolbar 终端 must open the first-class terminal page: {terminal}");
     assert!(!terminal.contains("新建项目"), "terminal page must be mutually exclusive with the project page: {terminal}");
     click_label(&mut app, &ctx, "项目");
     let restored = rendered_text(&render(&mut app, &ctx));
@@ -721,12 +722,12 @@ fn terminal_round_trip_preserves_selected_project_detail() {
     assert!(detail.contains("删除项目"), "the created project's detail page must be open first: {detail}");
     click_label(&mut app, &ctx, "终端");
     let terminal = rendered_text(&render(&mut app, &ctx));
-    assert!(terminal.contains("新建远程会话"), "terminal page must open over the project detail: {terminal}");
+    assert!(terminal.contains("＋ 新建终端"), "terminal page must open over the project detail: {terminal}");
     assert!(!terminal.contains("删除项目"), "terminal page must hide the project detail entirely: {terminal}");
     click_label(&mut app, &ctx, "项目");
     let restored = rendered_text(&render(&mut app, &ctx));
     assert!(restored.contains("删除项目"), "returning must restore the selected project's detail page: {restored}");
-    assert!(!restored.contains("新建远程会话"), "terminal page must be left after returning: {restored}");
+    assert!(!restored.contains("＋ 新建终端"), "terminal page must be left after returning: {restored}");
 }
 
 // 603b858 回归（四页 IA 版）：诊断视图打开时，顶栏“项目”页签必须真正退出诊断

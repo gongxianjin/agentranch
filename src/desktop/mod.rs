@@ -762,7 +762,7 @@ impl Workbench {
                 });
                 ui.vertical(|ui| {
                     ui.label(RichText::new("agentranch 工作台").color(theme::TEXT).size(18.).strong());
-                    ui.label(RichText::new(if self.diagnostics { "本地诊断 · 工程细节".to_owned() } else { match self.page { Page::Terminal => "终端 · 远程 AI 会话（任务全部在 Worker 上执行）".to_owned(), Page::Projects => "项目工作流 · 新建 → 确认 → 提交 → 结果".to_owned(), Page::Todo => "待办 · 需要您处理的事项".to_owned(), Page::Skills => "技能".to_owned() } }).color(theme::MUTED).size(12.));
+                    ui.label(RichText::new(if self.diagnostics { "本地诊断 · 工程细节".to_owned() } else { match self.page { Page::Terminal => "终端 · 本地 shell 与远程 Worker 终端".to_owned(), Page::Projects => "项目工作流 · 新建 → 确认 → 提交 → 结果".to_owned(), Page::Todo => "待办 · 需要您处理的事项".to_owned(), Page::Skills => "技能".to_owned() } }).color(theme::MUTED).size(12.));
                 });
                 ui.add_space(10.);
                 theme::pill(ui, if snapshot.mode == Mode::Local { "本地体验" } else { "真实模式" }, if snapshot.mode == Mode::Local { theme::WARN } else { theme::OK_GREEN });
