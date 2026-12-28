@@ -112,6 +112,14 @@ fn go_to_projects(app: &mut desktop::Workbench, ctx: &egui::Context) {
     app.set_page_for_test(desktop::Page::Projects);
     let _ = render(app, ctx);
 }
+fn dismiss_first_launch_settings(app: &mut desktop::Workbench, ctx: &egui::Context) {
+    // 真实模式 + 空 model base_url 会在启动时自动打开连接设置弹窗；其遮挡层
+    // 会吞掉工具栏点击，需要先关掉。Modal 首帧只注册不绘制，先暖帧再点。
+    if !app.onboarding_form_open_for_test() { return; }
+    for _ in 0..3 { render(app, ctx); }
+    click_label(app, ctx, "关闭设置");
+    for _ in 0..3 { render(app, ctx); }
+}
 
 fn click_label(app: &mut desktop::Workbench, ctx: &egui::Context, label: &str) -> egui::FullOutput {
     fn center(shape: &egui::epaint::Shape, label: &str) -> Option<egui::Pos2> {
@@ -930,10 +938,20 @@ fn fleet_rows_show_each_worker_usage_and_current_project() {
     state.projects.push(b6_project("project-b", "结算项目B", Some("worker-b"), false));
     app.set_snapshot_for_test(state);
     let text = rendered_text(&render(&mut app, &ctx));
-    assert!(text.contains("worker-a"), "fleet row for worker-a missing: {text}");
-    assert!(text.contains("占用中（1 个名额）"), "busy usage missing: {text}");
-    assert!(text.contains("当前项目：结算项目A"), "worker-a attribution missing: {text}");
-    assert!(text.contains("worker-b"), "fleet row for worker-b missing: {text}");
-    assert!(text.contains("空闲"), "idle usage missing: {text}");
-    assert!(text.contains("当前项目：结算项目B"), "worker-b attribution missing: {text}");
+    // 方案 A（2026-12-28）：主界面只剩顶栏状态点（有项目执行中 → “执行中”）；
+    // 机群行（每台名额占用与当前项目归属）整体移进连接设置弹窗。
+    assert!(text.contains("执行中"), "toolbar chip must show the executing state: {text}");
+    assert!(!text.contains("占用中（1 个名额）"), "fleet rows must move out of the main screen: {text}");
+    // 首启弹窗（空 model base_url 自动打开）会挡住工具栏点击，先关掉再点。
+    dismiss_first_launch_settings(&mut app, &ctx);
+    click_label(&mut app, &ctx, "连接设置");
+    // egui::Modal 首帧只注册不绘制内容，暖几帧后才能断言弹窗文本。
+    for _ in 0..3 { render(&mut app, &ctx); }
+    let modal = rendered_text(&render(&mut app, &ctx));
+    assert!(modal.contains("worker-a"), "fleet row for worker-a missing: {modal}");
+    assert!(modal.contains("占用中（1 个名额）"), "busy usage missing: {modal}");
+    assert!(modal.contains("当前项目：结算项目A"), "worker-a attribution missing: {modal}");
+    assert!(modal.contains("worker-b"), "fleet row for worker-b missing: {modal}");
+    assert!(modal.contains("空闲"), "idle usage missing: {modal}");
+    assert!(modal.contains("当前项目：结算项目B"), "worker-b attribution missing: {modal}");
 }

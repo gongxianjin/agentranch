@@ -700,7 +700,9 @@ impl Workbench {
         }
         self.onboarding_form_open = true;
         self.onboarding_reprepare_requested = true;
-        self.onboarding_failure = None;
+        // 方案 A（2026-12-28）：失败详情只在弹窗里展示，重开不再清空
+        // onboarding_failure（否则关掉弹窗再打开，失败原因会无痕消失）。
+        // 清空发生在新一次准备提交时（submit 路径）与 Connected 覆盖（mapper）。
         self.onboarding_input_error = None;
     }
 
@@ -768,6 +770,13 @@ impl Workbench {
                 theme::pill(ui, if snapshot.mode == Mode::Local { "本地体验" } else { "真实模式" }, if snapshot.mode == Mode::Local { theme::WARN } else { theme::OK_GREEN });
                 theme::pill(ui, &format!("服务：{}", if self.diagnostics { readiness(&snapshot.readiness) } else if snapshot.running { "后台运行" } else { "已停止" }), if snapshot.running { theme::OK_GREEN } else { theme::MUTED });
                 theme::pill(ui, &format!("等待回执：{}", self.pending_count()), if self.pending_count() > 0 { theme::WARN } else { theme::MUTED });
+                // 方案 A（2026-12-28 用户裁定）：Worker 状态收成顶栏一个短状态点；
+                // 完整状态、机群行与指导文案都在连接设置弹窗里（render_worker_status_section）。
+                if !self.diagnostics && snapshot.mode == Mode::Real {
+                    let (chip_copy, chip_tone) = self.worker_chip(&snapshot);
+                    theme::pill(ui, chip_copy, chip_tone);
+                    if ui.button("连接设置").clicked() { self.reopen_onboarding_form(); }
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("关闭工作台").clicked() {
                         if snapshot.unfinished > 0 || self.pending_count() > 0 { self.request_close_confirmation(snapshot.unfinished); }
@@ -815,9 +824,9 @@ impl Workbench {
         }
         if !self.diagnostics {
             if snapshot.mode == Mode::Real {
-                egui::Panel::top("worker-onboarding").show(ui, |ui| {
-                    self.render_onboarding(ui, &snapshot);
-                });
+                // 方案 A（2026-12-28）：原 worker-onboarding 顶板整行取消——状态并入
+                // 顶栏状态点与连接设置弹窗；这里只保留每帧的机群唯一选择副作用。
+                assign_unique_gateway_worker(&mut self.gateway_worker, &snapshot);
             }
             self.projects.set_skills_open(self.skills.open);
             match self.page {
@@ -985,30 +994,49 @@ impl Workbench {
             });
         }
     }
-    fn render_onboarding(&mut self, ui: &mut egui::Ui, snapshot: &AppSnapshot) {
-        assign_unique_gateway_worker(&mut self.gateway_worker, snapshot);
-        let state = if self.onboarding_form_open {
+    /// 当前帧的 onboarding 状态（含“弹窗开着且输入有错 → 输入待修正”覆盖）。
+    fn onboarding_state_now(&self, snapshot: &AppSnapshot) -> OnboardingUiState {
+        if self.onboarding_form_open {
             if let Some(error) = self.onboarding_input_error.as_deref() {
-                OnboardingUiState::InputCorrection(error.into())
-            } else {
-                onboarding_ui_state(snapshot, &self.pending, None, self.onboarding_failure.as_ref())
+                return OnboardingUiState::InputCorrection(error.into());
             }
-        } else {
-            onboarding_ui_state(snapshot, &self.pending, None, self.onboarding_failure.as_ref())
-        };
-        let status_copy = if self.onboarding_form_open && self.onboarding_input_error.is_some() {
+        }
+        onboarding_ui_state(snapshot, &self.pending, None, self.onboarding_failure.as_ref())
+    }
+
+    /// 顶栏 Worker 状态点（方案 A，2026-12-28）：短词 + 颜色；详情在连接设置弹窗。
+    fn worker_chip(&self, snapshot: &AppSnapshot) -> (&'static str, egui::Color32) {
+        match self.onboarding_state_now(snapshot) {
+            OnboardingUiState::NotStarted => ("未连接", theme::WARN),
+            OnboardingUiState::InputCorrection(_) => ("待修正", theme::WARN),
+            OnboardingUiState::Preparing => ("准备中", theme::WARN),
+            OnboardingUiState::Failed { .. } => ("准备失败", theme::WARN),
+            OnboardingUiState::WaitingRemote => ("等待就绪", theme::WARN),
+            OnboardingUiState::SessionExpired | OnboardingUiState::History => ("需重新认证", theme::WARN),
+            OnboardingUiState::Connected | OnboardingUiState::Admitted => ("已连接", theme::OK_GREEN),
+            OnboardingUiState::Executing => ("执行中", theme::OK_GREEN),
+            OnboardingUiState::Submitting => ("已提交", theme::OK_GREEN),
+            OnboardingUiState::Unknown => ("结果未知", theme::WARN),
+            OnboardingUiState::Occupied => ("名额占用", theme::OK_GREEN),
+        }
+    }
+
+    /// 连接设置弹窗顶部的 Worker 状态区（方案 A，2026-12-28 用户裁定）：完整状态、
+    /// 重新准备入口、机群行与指导文案都在这里；主界面只剩顶栏状态点。
+    fn render_worker_status_section(&mut self, ui: &mut egui::Ui, snapshot: &AppSnapshot) {
+        assign_unique_gateway_worker(&mut self.gateway_worker, snapshot);
+        let state = self.onboarding_state_now(snapshot);
+        let status_copy = if matches!(state, OnboardingUiState::InputCorrection(_)) {
             "输入待修正"
         } else {
             provisioning_status_copy(snapshot, &self.pending, None, self.onboarding_failure.as_ref())
         };
         ui.horizontal_wrapped(|ui| {
             ui.strong(format!("Worker：{status_copy}"));
-            if ui.button("连接设置").clicked() { self.reopen_onboarding_form(); }
             if matches!(state, OnboardingUiState::Connected) && ui.button("重新准备 Worker").clicked() { self.reopen_onboarding_form(); }
             // B6 机群行：每台已准备 Worker 一行——名额占用与当前项目归属。只读投影：
             // 数据来自 snapshot.gateways 与项目卡的持久钉定字段，不派发任何命令。
             // 当前项目取该机钉定项目里正在执行的；没有执行中的就显示队首钉定项目。
-            // 放进首行布局：egui 顶板在此环境只绘制首个视觉行，独立后续行被裁剪。
             let fleet = worker_submit::fleet_gateways(snapshot);
             if !fleet.is_empty() {
                 ui.vertical(|ui| {
@@ -1032,8 +1060,8 @@ impl Workbench {
             OnboardingUiState::NotStarted => {
                 ui.small("尚未连接 Worker；打开“连接设置”填写信息，准备完成后才能提交项目。");
             }
-            OnboardingUiState::InputCorrection(error) => {
-                ui.small(error);
+            OnboardingUiState::InputCorrection(_) => {
+                // 输入错误已由弹窗上方的红色提示展示（render_connection_settings）。
             }
             OnboardingUiState::Preparing => {
                 ui.small("正在验证 root / 安装 Worker / 生成配置 / 校验连接");
@@ -1095,6 +1123,9 @@ impl Workbench {
             let mut total = settings_wizard::Wizard::pages(worker_count).len();
             egui::ScrollArea::vertical().id_salt("connection-settings-body")
                 .max_height(body_height).show(ui, |ui| {
+            // 方案 A（2026-12-28）：原主界面第二行的状态/机群/指导整体迁入弹窗顶部。
+            self.render_worker_status_section(ui, snapshot);
+            ui.separator();
             if let Some(notice) = &self.settings_notice { ui.label(notice); }
             if let Some(error) = &self.onboarding_input_error { ui.colored_label(theme::WARN, error); }
             if let Some((code, next)) = &self.onboarding_failure { ui.label(format!("准备失败：{code}；下一步：{next}")); }

@@ -519,7 +519,11 @@ fn missing_bundled_helper_explains_package_repair_without_blaming_credentials() 
     assert!(workbench.snapshot().gateways.is_empty());
     click_label(&mut workbench, &context, "关闭设置");
     let compact = rendered(&mut workbench, &context);
-    assert!(compact.contains("完整程序包"), "repair guidance must remain visible outside the modal: {compact}");
+    // 方案 A（2026-12-28 用户裁定）：主界面只留顶栏状态点；修复指导收进连接设置弹窗。
+    assert!(compact.contains("准备失败"), "toolbar chip must flag the failed prepare: {compact}");
+    assert!(!compact.contains("完整程序包"), "repair guidance must move into the modal: {compact}");
+    open_settings(&mut workbench, &context);
+    assert!(rendered(&mut workbench, &context).contains("完整程序包"), "repair guidance must remain available inside the modal");
 }
 
 struct BlockingFailureProvisioner { entered: Arc<Barrier>, release: Arc<AtomicBool> }
@@ -737,11 +741,14 @@ fn expired_session_credentials_are_not_submit_ready() {
     dismiss_first_launch_settings(&mut workbench, &context);
     let text = rendered(&mut workbench, &context);
     assert_eq!(desktop::provisioning_status_copy(&workbench.snapshot(), &desktop::pending::Pending::default(), None, None), "会话凭据已超时，需要重新准备 Worker");
-    assert!(text.contains("会话凭据已超时，需要重新准备 Worker"), "expired credentials must be visible: {text}");
+    // 方案 A（2026-12-28 用户裁定）：主界面只有顶栏状态点短词；完整状态与指导在弹窗里。
+    assert!(text.contains("需重新认证"), "toolbar chip must flag expired credentials: {text}");
+    assert!(!text.contains("会话凭据已超时，需要重新准备 Worker"), "long status copy must move into the modal: {text}");
     assert!(text.contains("连接设置"), "expired credentials must offer explicit reauthentication: {text}");
     assert!(!text.contains("连接 Linux Worker"), "expired session must not automatically cover the workflow");
     open_settings(&mut workbench, &context);
-    assert!(rendered(&mut workbench, &context).contains("连接 Linux Worker"));
+    let modal = rendered(&mut workbench, &context);
+    assert!(modal.contains("会话凭据已超时，需要重新准备 Worker"), "expired details must live in the modal: {modal}");
     assert!(!text.contains("Worker 已连接，可提交项目"), "expired credentials must not look submit-ready: {text}");
 }
 
@@ -814,8 +821,13 @@ fn rendered_onboarding_cards_cover_pending_failure_waiting_and_connected() {
     workbench.set_snapshot_for_test(snapshot(Some(GatewayView { worker_id: "worker-a".into(), host: "192.0.2.1".into(), remote_verified: false, preflight_passed: true, credentials_available: true, used_slots: 0, artifact_sha256: "a".repeat(64) })));
     dismiss_first_launch_settings(&mut workbench, &context);
     let connected_text = rendered(&mut workbench, &context);
-    assert!(connected_text.contains("Worker 已连接，可提交项目"), "connected card missing: {connected_text}");
-    assert!(!connected_text.contains("连接 Linux Worker"), "connected card must hide onboarding form: {connected_text}");
+    // 方案 A（2026-12-28 用户裁定）：主界面只有状态点；connected 长卡片移进弹窗。
+    assert!(connected_text.contains("已连接"), "toolbar chip must show connected: {connected_text}");
+    assert!(!connected_text.contains("Worker 已连接，可提交项目"), "connected long copy must move into the modal: {connected_text}");
+    open_settings(&mut workbench, &context);
+    let modal_text = rendered(&mut workbench, &context);
+    assert!(modal_text.contains("Worker 已连接，可提交项目"), "connected card missing from the modal: {modal_text}");
+    assert!(modal_text.contains("连接 Linux Worker"), "settings modal opens for the connected card: {modal_text}");
 }
 
 #[test]
@@ -825,10 +837,12 @@ fn explicit_reprepare_reopens_form_without_submitting_a_second_request() {
     workbench.set_snapshot_for_test(snapshot(Some(GatewayView { worker_id: "worker-a".into(), host: "192.0.2.1".into(), remote_verified: false, preflight_passed: true, credentials_available: true, used_slots: 0, artifact_sha256: "a".repeat(64) })));
     dismiss_first_launch_settings(&mut workbench, &context);
     let connected_text = rendered(&mut workbench, &context);
-    assert!(connected_text.contains("重新准备 Worker"), "reprepare action missing: {connected_text}");
+    assert!(connected_text.contains("已连接"), "toolbar chip must show connected: {connected_text}");
+    assert!(!connected_text.contains("重新准备 Worker"), "reprepare action must move into the modal (方案 A): {connected_text}");
     assert!(!connected_text.contains("连接 Linux Worker"), "connected form must stay hidden: {connected_text}");
     assert_eq!(workbench.pending_count(), 0);
 
+    open_settings(&mut workbench, &context);
     click_label(&mut workbench, &context, "重新准备 Worker");
     let reopened_text = rendered(&mut workbench, &context);
     assert!(workbench.onboarding_form_open_for_test());
@@ -836,6 +850,27 @@ fn explicit_reprepare_reopens_form_without_submitting_a_second_request() {
     assert!(reopened_text.contains("连接 Linux Worker"), "reprepare must expose the form: {reopened_text}");
     assert!(reopened_text.contains("重新准备 Worker"), "reprepare control must remain available: {reopened_text}");
     assert_eq!(workbench.pending_count(), 0, "reprepare must not submit provisioning automatically");
+}
+
+// 方案 A（2026-12-28 用户裁定）：主界面第二行 Worker 状态整体取消——
+// 顶栏只留状态点 + 连接设置入口；完整状态、机群行、指导文案都在弹窗里。
+#[test]
+fn worker_status_collapses_into_toolbar_chip_and_connection_modal() {
+    let context = egui::Context::default();
+    let mut workbench = app(&context);
+    workbench.set_snapshot_for_test(snapshot(Some(GatewayView { worker_id: "worker-a".into(), host: "192.0.2.1".into(), remote_verified: false, preflight_passed: true, credentials_available: true, used_slots: 0, artifact_sha256: "a".repeat(64) })));
+    dismiss_first_launch_settings(&mut workbench, &context);
+    let main = rendered(&mut workbench, &context);
+    assert!(main.contains("已连接"), "toolbar chip must show the connection state: {main}");
+    assert!(main.contains("连接设置"), "toolbar must keep the settings entry: {main}");
+    assert!(!main.contains("Worker："), "the second worker row must be gone from the main screen: {main}");
+    assert!(!main.contains("下一步：新建项目或导入 design.md"), "guidance must move into the modal: {main}");
+    assert!(!main.contains("空闲"), "fleet rows must move into the modal: {main}");
+    open_settings(&mut workbench, &context);
+    let modal = rendered(&mut workbench, &context);
+    assert!(modal.contains("Worker：Worker 已连接，可提交项目"), "full status copy must live in the modal: {modal}");
+    assert!(modal.contains("下一步：新建项目或导入 design.md"), "guidance must live in the modal: {modal}");
+    assert!(modal.contains("空闲"), "fleet rows must live in the modal: {modal}");
 }
 
 #[test]
