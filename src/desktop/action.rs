@@ -25,7 +25,8 @@ fn render(ui: &mut egui::Ui, label: &str, enabled: bool, selector: &str, primary
 }
 
 /// Secondary (outline) action button. `enabled` is the authoritative core gate;
-/// this layer never widens it.
+/// this layer never widens it. Returns the response so callers can attach
+/// hover text (icon-only buttons explain themselves on hover).
 pub(crate) fn action(
     ui: &mut egui::Ui,
     pending: &Pending,
@@ -35,13 +36,14 @@ pub(crate) fn action(
     selector: &str,
     key: String,
     command: UiCommand,
-) {
+) -> egui::Response {
     let waiting = pending.contains(&key);
     let label = if waiting { format!("{label}（等待回执）") } else { label.into() };
     let response = render(ui, &label, enabled && !waiting, selector, false);
     if response.clicked() {
         commands.push((key, command));
     }
+    response
 }
 
 /// Primary (brand-filled) action button for the current step's main control.

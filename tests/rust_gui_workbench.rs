@@ -245,6 +245,116 @@ fn default_workbench_starts_on_terminal_and_projects_stay_design_led_not_sample_
     assert!(text.contains("定稿设计文档"), "document-led entry missing: {text}");
     assert!(!text.contains("sum-native-v1"), "fixed diagnostic template must not be the primary workflow");
 }
+/// 按 galley 全文精确匹配收集文本 shape（跨 Shape::Vec 递归）。
+/// 用于区分同前缀文本（如页签「3 提交项目」与 section 标题「提交项目」）。
+fn find_text_shapes(output: &egui::FullOutput, needle: &str) -> Vec<egui::epaint::TextShape> {
+    fn walk<'a>(shape: &'a egui::epaint::Shape, needle: &str, out: &mut Vec<&'a egui::epaint::TextShape>) {
+        match shape {
+            egui::epaint::Shape::Text(t) if t.galley.job.text == needle => out.push(t),
+            egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| walk(s, needle, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    output.shapes.iter().for_each(|c| walk(&c.shape, needle, &mut out));
+    out.into_iter().map(|t| t.clone()).collect()
+}
+
+/// 项目左栏简化（用户反馈 2026-12-29）：①左栏删「技能/会话」按钮——顶栏已直达
+/// 这两页，左栏按钮是重复入口（take_skills_toggle/take_sessions_toggle 机制保留）；
+/// ②导航与新项目入口图标化：⌂ 工作台 / ▦ 项目 / ✚ 新建（hover 显「新建项目」），
+/// 「项目名称」文字 label 收进输入框 hint_text；③项目行单行化：「● 名称」+
+/// hover tooltip 显阶段摘要（galley 单行不换行）。侧栏文本按位置过滤：
+/// 项目左栏 default_size 255，且排除顶部工具条（y ≤ 48）的页签。
+fn project_sidebar_texts(output: &egui::FullOutput) -> Vec<String> {
+    fn walk(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::epaint::Shape::Text(t) if t.pos.x < 255. && t.pos.y > 48. => out.push(t.galley.job.text.clone()),
+            egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    output.shapes.iter().for_each(|c| walk(&c.shape, &mut out));
+    out
+}
+
+#[test]
+fn project_sidebar_icons_drops_duplicate_entries_and_one_line_rows() {
+    let t = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = app(t.path(), Mode::Local);
+    app.send("project-create".into(), UiCommand::ProjectCreate { name: "左栏项目".into() });
+    wait(&mut app, |s| s.projects.len() == 1);
+    go_to_projects(&mut app, &ctx);
+    let output = render(&mut app, &ctx);
+    let sidebar = project_sidebar_texts(&output);
+    assert!(!sidebar.iter().any(|t| t.contains("技能")), "sidebar must drop the skills button (toolbar is the single entry): {sidebar:?}");
+    assert!(!sidebar.iter().any(|t| t.contains("会话")), "sidebar must drop the sessions button: {sidebar:?}");
+    assert!(sidebar.iter().any(|t| t == "⌂ 工作台"), "nav must be house icon + label: {sidebar:?}");
+    assert!(sidebar.iter().any(|t| t == "▦ 项目"), "nav must be grid icon + label: {sidebar:?}");
+    assert!(sidebar.iter().any(|t| t == "✚"), "creation entry must render the plus icon: {sidebar:?}");
+    // 「新建项目」只能是 ✚ 的 hover tooltip，不得再是文字按钮：action 按钮文本
+    // 显式 15px（action.rs render），tooltip 用 theme Body 字号 16。everything_is_visible
+    // 下 tooltip 无条件渲染，所以用字号区分两者。
+    for shape in find_text_shapes(&output, "新建项目") {
+        let size = shape.galley.job.sections.first().map(|s| s.format.font_id.size).unwrap_or_default();
+        assert!(size > 15., "「新建项目」must be a tooltip (theme body 16), not the old text button (15px): size={size}");
+    }
+    let hovered = hover_label(&mut app, &ctx, "✚");
+    assert!(rendered_text(&hovered).contains("新建项目"), "✚ must explain itself on hover");
+    let row = output.shapes.iter().find_map(|c| {
+        fn find(shape: &egui::epaint::Shape) -> Option<egui::epaint::TextShape> {
+            match shape {
+                egui::epaint::Shape::Text(t) if t.galley.job.text.contains("左栏项目") => Some(t.clone()),
+                egui::epaint::Shape::Vec(v) => v.iter().find_map(find),
+                _ => None,
+            }
+        }
+        find(&c.shape)
+    }).expect("project row must render");
+    assert_eq!(row.galley.rows.len(), 1, "project row must be single-line; details move to hover tooltip");
+    let tip = hover_label(&mut app, &ctx, "● 左栏项目");
+    let tip_text = rendered_text(&tip);
+    assert!(tip_text.contains("文档待确认") || tip_text.contains("等待导入设计文档") || tip_text.contains("文档已确认"), "hovering the row must show the phase summary: {tip_text}");
+}
+
+/// 项目页翻页向导（用户反馈 2026-12-29③）：右侧从一整页长滚动改为 4 页翻页——
+/// 「1 定稿设计 / 2 文件清单 / 3 提交项目 / 4 结果」；导航条（上一步/下一步/页签）
+/// 固定在滚动区外底部；新项目初始页 = 1 定稿设计；非当前页的 section 不渲染。
+#[test]
+fn novice_detail_becomes_a_four_page_wizard_with_bottom_nav() {
+    let t = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = app(t.path(), Mode::Local);
+    app.send("project-create".into(), UiCommand::ProjectCreate { name: "向导项目".into() });
+    wait(&mut app, |s| s.projects.len() == 1);
+    go_to_projects(&mut app, &ctx);
+    let output = render(&mut app, &ctx);
+    let text = rendered_text(&output);
+    // 四个页签 + 翻页按钮都要在（导航条固定底部，不随内容滚动）。
+    for tab in ["1 定稿设计", "2 文件清单", "3 提交项目", "4 结果"] {
+        assert!(text.contains(tab), "wizard tab missing: {tab} in {text}");
+    }
+    assert!(find_text_shapes(&output, "‹ 上一步").is_empty() == false || text.contains("‹ 上一步"), "prev button missing: {text}");
+    assert!(text.contains("下一步 ›"), "next button missing: {text}");
+    // 新项目初始页 = 1 定稿设计：本页 section 渲染、其余页 section 不渲染。
+    assert!(!find_text_shapes(&output, "定稿设计").is_empty(), "page 1 must render the design section: {text}");
+    assert!(find_text_shapes(&output, "产物").is_empty(), "artifacts section must stay on page 4, not page 1: {text}");
+    assert!(!text.contains("完成 Worker 准备并确认上传版本后，才能提交项目"), "page 3 guidance must not render on page 1: {text}");
+    // 下一步 → 页 2 文件清单：新项目尚未确认文档，页 2 显示引导而非清单编辑器。
+    click_label(&mut app, &ctx, "下一步 ›");
+    let page2 = rendered_text(&render(&mut app, &ctx));
+    assert!(page2.contains("先确认设计文档"), "page 2 must guide unconfirmed projects: {page2}");
+    // 再下一步 → 页 3 提交项目。
+    click_label(&mut app, &ctx, "下一步 ›");
+    let page3 = rendered_text(&render(&mut app, &ctx));
+    assert!(page3.contains("才能提交项目"), "page 3 must show submit guidance: {page3}");
+    // 再下一步 → 页 4 结果：产物 section 出现。
+    click_label(&mut app, &ctx, "下一步 ›");
+    let page4 = rendered_text(&render(&mut app, &ctx));
+    assert!(!find_text_shapes(&render(&mut app, &ctx), "产物").is_empty(), "page 4 must show artifacts: {page4}");
+    let _ = page4;
+}
+
 /// 四页 IA：启动落在终端页；断言项目工作流内容的测试先切到“项目”页。
 fn go_to_projects(app: &mut desktop::Workbench, ctx: &egui::Context) {
     app.set_page_for_test(desktop::Page::Projects);
@@ -467,7 +577,7 @@ fn clicking_new_project_reaches_real_persisted_core() {
     let output = render(&mut app, &ctx);
     fn label_center(shape: &egui::epaint::Shape) -> Option<egui::Pos2> {
         match shape {
-            egui::epaint::Shape::Text(s) if s.galley.job.text == "新建项目" => Some(s.pos + s.galley.size() / 2.),
+            egui::epaint::Shape::Text(s) if s.galley.job.text == "✚" => Some(s.pos + s.galley.size() / 2.),
             egui::epaint::Shape::Vec(shapes) => shapes.iter().find_map(label_center),
             _ => None,
         }

@@ -1218,7 +1218,13 @@ fn novice_project_card_exposes_wizard_gates_and_hides_internal_controls() {
     });
 
     go_to_projects(&mut workbench, &context);
-    let text = rendered(&mut workbench, &context);
+    // 翻页向导（2026-12-29）：文档未确认→初始页「1 定稿设计」；提交门在
+    // 「3 提交项目」页，点页签过去并把两页文本合并断言。
+    dismiss_first_launch_settings(&mut workbench, &context);
+    let mut text = rendered(&mut workbench, &context);
+    click_label(&mut workbench, &context, "3 提交项目");
+    text.push('\n');
+    text.push_str(&rendered(&mut workbench, &context));
     assert!(text.contains("新建项目"), "novice create gate missing: {text}");
     assert!(text.contains("导入设计文档"), "novice import gate missing: {text}");
     assert!(text.contains("确认此上传版本"), "novice confirmation gate missing: {text}");
@@ -1352,6 +1358,9 @@ fn readiness_click_submit(snapshot: &AppSnapshot, pending: &desktop::pending::Pe
     let context = egui::Context::default();
     let mut projects = desktop::projects::Projects::default();
     projects.selected = Some("fresh-project".into());
+    // 翻页向导（2026-12-29）：有 run 的项目初始页会推到「4 结果」；提交按钮固定
+    // 在「3 提交项目」页，这里固定页码再渲染。
+    projects.force_wizard_page_for_test(2);
     let mut paint = |events| {
         let mut commands = vec![];
         let mut output = context.run_ui(egui::RawInput {

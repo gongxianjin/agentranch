@@ -154,9 +154,10 @@ fn go_to_terminal(app: &mut desktop::Workbench, context: &egui::Context) {
     for _ in 0..3 { frame(app, context, vec![]); }
 }
 
-/// 首页收件箱：注入快照自动选中项目详情；左栏点“工作台”回首页。
+/// 首页收件箱：注入快照自动选中项目详情；左栏点“⌂ 工作台”回首页
+/// （2026-12-29 导航图标化后标签带图标前缀）。
 fn open_inbox(app: &mut desktop::Workbench, context: &egui::Context) {
-    click_label(app, context, "工作台");
+    click_label(app, context, "⌂ 工作台");
     for _ in 0..3 { frame(app, context, vec![]); }
 }
 

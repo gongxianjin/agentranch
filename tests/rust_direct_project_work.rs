@@ -582,6 +582,92 @@ fn click_text(app: &mut desktop::Workbench, ctx: &eframe::egui::Context, label: 
         output.textures_delta.clear();
     }
 }
+/// 点击翻页向导底部导航条里的页签（不带 click_text 的「SSE 已展开」守卫——
+/// 页签点击不能因 SSE 可见而跳过）。
+#[cfg(feature = "gui")]
+fn click_wizard_tab(app: &mut desktop::Workbench, ctx: &eframe::egui::Context, label: &str) {
+    use eframe::egui;
+    let raw = |events: Vec<egui::Event>| egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200., 6000.))), events, ..Default::default() };
+    let mut output = ctx.run_ui(raw(vec![]), |ui| {
+        egui::CentralPanel::default().show(ui, |ui| app.show(ui));
+    });
+    output.textures_delta.clear();
+    let position = output.shapes.iter().find_map(|shape| label_center(&shape.shape, label))
+        .unwrap_or_else(|| panic!("wizard tab did not render: {label}"));
+    // 单帧指针热身（防御性；点击失效的主因是连接设置弹窗遮挡层，见
+    // dismiss_first_launch_settings——2026-12-29 探针实证 hit_layer 命中该层）。
+    let mut output = ctx.run_ui(raw(vec![egui::Event::PointerMoved(position)]), |ui| {
+        egui::CentralPanel::default().show(ui, |ui| app.show(ui));
+    });
+    output.textures_delta.clear();
+    for pressed in [true, false] {
+        let mut output = ctx.run_ui(raw(vec![
+            egui::Event::PointerMoved(position),
+            egui::Event::PointerButton {
+                pos: position,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            },
+        ]), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| app.show(ui));
+        });
+        output.textures_delta.clear();
+    }
+}
+/// 真实模式 + 空 model base_url 时启动自动打开连接设置弹窗；其遮挡层
+/// （Foreground "connection-settings"）会吞掉后续所有指针点击（2026-12-29
+/// 探针实证：layer_id_at 命中该层、页签 hovered=false）。点击类测试前必须
+/// 先关掉——workbench 套件同款前置处理。
+#[cfg(feature = "gui")]
+fn dismiss_first_launch_settings(app: &mut desktop::Workbench, ctx: &eframe::egui::Context) {
+    use eframe::egui;
+    if !app.onboarding_form_open_for_test() { return; }
+    ctx.all_styles_mut(|style| style.animation_time = 0.0);
+    let raw = |events: Vec<egui::Event>| egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200., 6000.))), events, ..Default::default() };
+    let mut render = |app: &mut desktop::Workbench, events: Vec<egui::Event>| {
+        let mut output = ctx.run_ui(raw(events), |ui| { egui::CentralPanel::default().show(ui, |ui| app.show(ui)); });
+        output.textures_delta.clear();
+        output
+    };
+    for _ in 0..3 { render(app, vec![]); } // Modal 首帧只注册不绘制，先暖帧再点
+    let output = render(app, vec![]);
+    let position = output.shapes.iter().find_map(|shape| label_center(&shape.shape, "关闭设置"))
+        .unwrap_or_else(|| panic!("settings modal close button did not render"));
+    render(app, vec![egui::Event::PointerMoved(position)]);
+    render(app, vec![egui::Event::PointerButton { pos: position, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+    render(app, vec![egui::Event::PointerButton { pos: position, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+    for _ in 0..3 { render(app, vec![]); }
+    assert!(!app.onboarding_form_open_for_test(), "settings modal refused to close");
+}
+/// Workbench 整帧文本 + hover 指定列表行（列表行单行化后，任务状态摘要在
+/// hover tooltip；两帧定位 + 悬停，关掉 tooltip 两道时间门）。
+#[cfg(feature = "gui")]
+fn paint_text_hovering_row(app: &mut desktop::Workbench, ctx: &eframe::egui::Context, row_text: &str) -> String {
+    use eframe::egui;
+    ctx.all_styles_mut(|style| {
+        style.interaction.tooltip_delay = 0.0;
+        style.interaction.show_tooltips_only_when_still = false;
+    });
+    let paint = |app: &mut desktop::Workbench, events: Vec<egui::Event>| {
+        let mut output = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200., 6000.))),
+            events, ..Default::default()
+        }, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| app.show(ui));
+        });
+        output.textures_delta.clear();
+        output
+    };
+    let first = paint(app, vec![]);
+    let row = first.shapes.iter().find_map(|c| find_row_shape(&c.shape, row_text))
+        .unwrap_or_else(|| panic!("list row to hover did not render: {row_text}"));
+    paint(app, vec![egui::Event::PointerMoved(row.pos + egui::vec2(20., 8.))]);
+    // 探针实证（2026-12-29）：hover 事件帧本身不出 tooltip，随后的无事件帧才渲染
+    // （pointer 已就位、time_since_movement > 0）。返回第三帧。
+    let settled = paint(app, vec![]);
+    output_text(&settled)
+}
 #[cfg(feature = "gui")]
 #[test]
 fn workbench_paints_actual_text_before_final_receipt_and_keeps_it_after_completion_or_disconnect() {
@@ -660,14 +746,20 @@ fn live_result_materialization_error_does_not_replace_published_task_completion(
     );
     assert_eq!((done, reserved), (1, 0), "display repair must not change Store completion/release");
     assert_eq!(app.receipt_count(), 1);
+    // 连接设置弹窗遮挡层会吞掉点击（2026-12-29 探针实证），先关掉再点折叠头。
+    dismiss_first_launch_settings(&mut app, &ctx);
     // 折叠 IA：终态后「运行详情」默认收起，用户点击一次即可展开读 SSE 卡片。
     click_text(&mut app, &ctx, "运行详情");
     let text = paint_text(&mut app, &ctx);
     assert!(text.contains("project_work_blocked"), "actual Service command error was not retained: {text}");
     assert!(text.contains("首段 <html>第二段</html>"), "operation error lost received body: {text}");
-    assert!(text.contains("任务：已完成"));
+    // 列表行单行化（2026-12-29）：任务状态摘要（任务：已完成）在 hover tooltip。
+    assert!(paint_text_hovering_row(&mut app, &ctx, "● direct project work").contains("任务：已完成"));
     assert!(text.contains("产物目录：尚未物化"));
     assert!(text.contains("已返回完成状态但证据不完整"));
+    // 翻页向导（2026-12-29）：提交按钮固定在「3 提交项目」页；点页签过去再读。
+    click_wizard_tab(&mut app, &ctx, "3 提交项目");
+    let _ = paint_text(&mut app, &ctx);
     let button = ctx.read_response(eframe::egui::Id::unique(egui_id(&format!("project:{id}:work-submit")).value().wrapping_add(1))).unwrap();
     assert!(!button.enabled(), "a local materialization failure must not enable repeat submission");
     println!("local fault facts: Store done={done}, reserved={reserved}, artifact_dir absent, Service error retained, body retained, submit disabled");
@@ -701,6 +793,11 @@ fn model_finished_keeps_submit_disabled_and_store_assignment_reserved_until_fina
     assert_eq!(app.receipt_count(), 0);
     assert_eq!(app.pending_count(), 1);
     let scope = egui_id(&format!("project:{id}:work-submit"));
+    // 连接设置弹窗遮挡层会吞掉页签点击（2026-12-29 探针实证），先关掉。
+    dismiss_first_launch_settings(&mut app, &ctx);
+    // 翻页向导（2026-12-29）：提交按钮固定在「3 提交项目」页；点页签过去再读。
+    click_wizard_tab(&mut app, &ctx, "3 提交项目");
+    let _ = paint_text(&mut app, &ctx);
     let button = ctx.read_response(eframe::egui::Id::unique(scope.value().wrapping_add(1))).expect("real submit button");
     assert!(!button.enabled(), "model completion must not enable resubmission");
     let reserved: i64 = db.query_row("SELECT count(*) FROM assignments WHERE released=0", [], |row| row.get(0)).unwrap();
@@ -715,6 +812,8 @@ fn model_finished_keeps_submit_disabled_and_store_assignment_reserved_until_fina
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(2));
     }
+    // 上一步把向导切到了「3 提交项目」页读按钮；「任务终态已返回」在「4 结果」页。
+    click_wizard_tab(&mut app, &ctx, "4 结果");
     assert!(paint_text(&mut app, &ctx).contains("任务终态已返回"));
     let reserved: i64 = db.query_row("SELECT count(*) FROM assignments WHERE released=0", [], |row| row.get(0)).unwrap();
     assert_eq!(reserved, 0);
@@ -761,6 +860,7 @@ fn active_work_in_one_project_disables_submission_in_another_project() {
     let ctx = eframe::egui::Context::default();
     let mut projects = desktop::projects::Projects::default();
     projects.selected = Some("second-project".into());
+    projects.force_wizard_page_for_test(2); // 提交按钮在「3 提交项目」页
     let mut output = ctx.run_ui(eframe::egui::RawInput {screen_rect:Some(eframe::egui::Rect::from_min_size(eframe::egui::Pos2::ZERO, eframe::egui::vec2(1200.,1800.))),..Default::default()}, |ui| {
         projects.show(ui, &snapshot, &pending, &[], false);
     });
@@ -780,14 +880,20 @@ fn activity_is_visible_before_document_controls_in_ordinary_project_page() {
     snapshot.projects[0].document.as_mut().unwrap().text="Long confirmed design\n".repeat(200);
     let ctx=eframe::egui::Context::default();
     let mut projects=desktop::projects::Projects::default(); projects.begin_live(71,id);
-    let mut out=ctx.run_ui(eframe::egui::RawInput {screen_rect:Some(eframe::egui::Rect::from_min_size(eframe::egui::Pos2::ZERO,eframe::egui::vec2(1200.,900.))),..Default::default()},|ui| {projects.show(ui,&snapshot,&desktop::pending::Pending::default(),&[],false);});
-    out.textures_delta.clear();
-    let at=|label:&str|out.shapes.iter().find_map(|s|match &s.shape {eframe::egui::epaint::Shape::Text(t) if t.galley.job.text==label=>Some(t.pos.y),_=>None}).expect(label);
-    // 单列流后的活动不变量：「现在做」执行线在导入/预览控件之上且首屏可见；
-    // 实时正文收进「运行详情」折叠，有活跃任务时默认展开（begin_live 活跃）。
-    assert!(at("现在做")<at("定稿设计文档"),"activity cannot hide beneath import/preview controls");
-    assert!(at("现在做")<900.,"live status must sit above the fold");
-    at("模型实时输出（SSE）"); // 折叠已展开：正文可读；位置随规格让位于单列流
+    // 翻页向导（2026-12-29）：「现在做」是每页固定头部，位置断言在「1 定稿设计」页；
+    // SSE 实时正文在「4 结果」页的运行详情折叠内（begin_live 活跃 → 默认展开）。
+    let paint=|projects:&mut desktop::projects::Projects,page:usize| {
+        projects.force_wizard_page_for_test(page);
+        let mut out=ctx.run_ui(eframe::egui::RawInput {screen_rect:Some(eframe::egui::Rect::from_min_size(eframe::egui::Pos2::ZERO,eframe::egui::vec2(1200.,900.))),..Default::default()},|ui| {projects.show(ui,&snapshot,&desktop::pending::Pending::default(),&[],false);});
+        out.textures_delta.clear(); out
+    };
+    let page1=paint(&mut projects,0);
+    let at=|label:&str,output:&eframe::egui::FullOutput|output.shapes.iter().find_map(|s|match &s.shape {eframe::egui::epaint::Shape::Text(t) if t.galley.job.text==label=>Some(t.pos.y),_=>None}).expect(label);
+    // 单列流后的活动不变量：「现在做」执行线在导入/预览控件之上且首屏可见。
+    assert!(at("现在做",&page1)<at("定稿设计文档",&page1),"activity cannot hide beneath import/preview controls");
+    assert!(at("现在做",&page1)<900.,"live status must sit above the fold");
+    let page4=paint(&mut projects,3);
+    at("模型实时输出（SSE）",&page4); // 折叠已展开：正文可读；位置随规格让位于单列流
     service.stop();
 }
 #[cfg(feature = "gui")]
@@ -801,25 +907,27 @@ fn project_switch_keeps_running_badge_and_returns_to_actual_body() {
     projects.begin_live(71,id.clone());
     projects.selected=Some("second".into()); // user switches after the accepted submit selects its project
     let ctx=eframe::egui::Context::default();
-    let paint=|projects:&mut desktop::projects::Projects| {
-        let mut out=ctx.run_ui(eframe::egui::RawInput {screen_rect:Some(eframe::egui::Rect::from_min_size(eframe::egui::Pos2::ZERO,eframe::egui::vec2(1200.,1800.))),..Default::default()},|ui| {projects.show(ui,&snapshot,&desktop::pending::Pending::default(),&[],false);});
-        out.textures_delta.clear(); out.shapes.iter().filter_map(|s|match &s.shape {eframe::egui::epaint::Shape::Text(t)=>Some(t.galley.job.text.as_str()),_=>None}).collect::<Vec<_>>().join("\n")
+    // 翻页向导（2026-12-29）：列表「执行：…」状态在 hover tooltip（真实 hover
+    // 渲染），提交文案在「3 提交项目」页，SSE 正文在「4 结果」页的运行详情
+    // 折叠内（活跃任务默认展开）。
+    let paint=|projects:&mut desktop::projects::Projects,page:usize| {
+        output_text(&hover_frame_projects(projects, &snapshot, &ctx, "● direct project work", Some(page)))
     };
-    let waiting=paint(&mut projects);
+    let waiting=paint(&mut projects,2);
     assert!(waiting.contains("执行：已提交，等待模型响应"),"list must expose accepted request before first delta: {waiting}");
     assert!(waiting.contains("已有项目任务执行中"),"another project must explain disabled submit honestly");
     projects.apply_live(agentranch::core::service::LiveOutputEvent {request_id:71,project_id:id.clone(),output:agentranch::core::live_output::LiveOutput::Delta("actual project body".into()),received_at:Instant::now(),received_bytes:19,truncated:false});
-    let other=paint(&mut projects);
+    let other=paint(&mut projects,2);
     assert!(other.contains("执行：正在接收模型实际输出"));
     assert!(!other.contains("actual project body"),"body must stay in its project");
     projects.selected=Some(id.clone());
-    assert!(paint(&mut projects).contains("actual project body"));
+    assert!(paint(&mut projects,3).contains("actual project body"));
     projects.finish_live(71,&Ok(json!({"status":"unexpected"})));
-    let _=paint(&mut projects);
+    let _=paint(&mut projects,2);
     let unknown_button=ctx.read_response(eframe::egui::Id::unique(egui_id(&format!("project:{id}:work-submit")).value().wrapping_add(1))).expect("real submit button after unrecognized status");
     assert!(!unknown_button.enabled(),"unrecognized final status cannot enable duplicate submission");
     projects.finish_live(71,&Ok(json!({"status":"unknown"})));
-    let unknown=paint(&mut projects);
+    let unknown=paint(&mut projects,2);
     assert!(unknown.contains("执行：最终任务结果：结果未知"));
     assert!(!unknown.contains("现在做：完成 Worker 准备后再提交项目"));
     service.stop();
@@ -866,33 +974,18 @@ fn activity_guidance_survives_project_switch() {
     });
 
     let ctx = eframe::egui::Context::default();
-    let paint = |projects: &mut desktop::projects::Projects| {
-        let mut out = ctx.run_ui(
-            eframe::egui::RawInput {
-                screen_rect: Some(eframe::egui::Rect::from_min_size(eframe::egui::Pos2::ZERO, eframe::egui::vec2(1200., 1800.))),
-                ..Default::default()
-            },
-            |ui| {
-                projects.show(ui, &snapshot, &desktop::pending::Pending::default(), &[], false);
-            },
-        );
-        out.textures_delta.clear();
-        out.shapes
-            .iter()
-            .filter_map(|shape| match &shape.shape {
-                eframe::egui::epaint::Shape::Text(text) => Some(text.galley.job.text.clone()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+    // 翻页向导（2026-12-29）：列表「执行：…」状态在 hover tooltip（真实 hover
+    // 渲染）；通道/结果指引与 SSE 正文都在「4 结果」页。
+    let paint = |projects: &mut desktop::projects::Projects, page: usize| {
+        output_text(&hover_frame_projects(projects, &snapshot, &ctx, "● direct project work", Some(page)))
     };
 
-    let second_view = paint(&mut projects);
+    let second_view = paint(&mut projects, 3);
     assert!(second_view.contains("执行：输出已中断；保留已有输出。等待最终任务结果。"));
     assert!(!second_view.contains("first project body"));
 
     projects.selected = Some(first_id.clone());
-    let first_view = paint(&mut projects);
+    let first_view = paint(&mut projects, 3);
     assert!(first_view.contains("输出通道：中断"), "missing channel guidance: {first_view}");
     assert!(!first_view.contains("输出通道：输出通道"));
     assert!(first_view.contains("最终任务结果：尚未返回"), "missing pending result guidance: {first_view}");
@@ -974,7 +1067,21 @@ fn error_then_unknown_guidance_is_not_failed() {
 
 #[cfg(feature = "gui")]
 fn paint_projects_text(projects: &mut desktop::projects::Projects, snapshot: &agentranch::core::service::AppSnapshot) -> String {
-    paint_projects(projects, snapshot).0
+    // 摘要类断言的内容（结果核对/产物/运行详情）固定在「4 结果」页（翻页向导
+    // 2026-12-29）。不带提交按钮读取（按钮在「3 提交项目」页）。
+    projects.force_wizard_page_for_test(3);
+    let ctx = eframe::egui::Context::default();
+    let mut output = ctx.run_ui(
+        eframe::egui::RawInput {
+            screen_rect: Some(eframe::egui::Rect::from_min_size(eframe::egui::Pos2::ZERO, eframe::egui::vec2(1200., 1800.))),
+            ..Default::default()
+        },
+        |ui| {
+            projects.show(ui, snapshot, &desktop::pending::Pending::default(), &[], false);
+        },
+    );
+    output.textures_delta.clear();
+    output_text(&output)
 }
 
 /// 折叠 IA 的测试展开：「运行详情」在产品里只对活跃任务默认展开；
@@ -994,6 +1101,8 @@ fn click_run_details(
     ctx: &eframe::egui::Context,
 ) {
     ctx.all_styles_mut(|style| style.animation_time = 0.0);
+    // 翻页向导（2026-12-29）：「运行详情」折叠固定在「4 结果」页。
+    projects.force_wizard_page_for_test(3);
     let raw = |events: Vec<eframe::egui::Event>| eframe::egui::RawInput {
         screen_rect: Some(eframe::egui::Rect::from_min_size(eframe::egui::Pos2::ZERO, eframe::egui::vec2(1200., 6000.))),
         events, ..Default::default()
@@ -1029,7 +1138,23 @@ fn paint_projects_expanded(
     snapshot: &agentranch::core::service::AppSnapshot,
 ) -> (String, bool) {
     let ctx = eframe::egui::Context::default();
-    click_run_details(projects, snapshot, &ctx);
+    // 翻页向导（2026-12-29）：提交按钮固定在「3 提交项目」页——先在该页读
+    // 按钮状态，再切到「4 结果」页展开「运行详情」读 SSE 正文。
+    projects.force_wizard_page_for_test(2);
+    let mut output = ctx.run_ui(
+        eframe::egui::RawInput {
+            screen_rect: Some(eframe::egui::Rect::from_min_size(eframe::egui::Pos2::ZERO, eframe::egui::vec2(1200., 1800.))),
+            ..Default::default()
+        },
+        |ui| {
+            projects.show(ui, snapshot, &desktop::pending::Pending::default(), &[], false);
+        },
+    );
+    output.textures_delta.clear();
+    let selected = projects.selected.clone().expect("selected project");
+    let button_id = eframe::egui::Id::unique(egui_id(&format!("project:{selected}:work-submit")).value().wrapping_add(1));
+    let enabled = ctx.read_response(button_id).map(|response| response.enabled()).expect("project submit button");
+    click_run_details(projects, snapshot, &ctx); // 内部已 force 到「4 结果」页
     let mut output = ctx.run_ui(
         eframe::egui::RawInput {
             screen_rect: Some(eframe::egui::Rect::from_min_size(eframe::egui::Pos2::ZERO, eframe::egui::vec2(1200., 6000.))),
@@ -1049,9 +1174,6 @@ fn paint_projects_expanded(
     }
     let mut painted_text = Vec::new();
     for shape in output.shapes { collect(&shape.shape, &mut painted_text); }
-    let selected = projects.selected.clone().expect("selected project");
-    let button_id = eframe::egui::Id::unique(egui_id(&format!("project:{selected}:work-submit")).value().wrapping_add(1));
-    let enabled = ctx.read_response(button_id).map(|response| response.enabled()).expect("project submit button");
     (painted_text.join("\n"), enabled)
 }
 
@@ -1075,8 +1197,78 @@ fn paint_projects(
     projects: &mut desktop::projects::Projects,
     snapshot: &agentranch::core::service::AppSnapshot,
 ) -> (String, bool) {
+    // 翻页向导（2026-12-29）：提交按钮与提交文案固定在「3 提交项目」页。
+    projects.force_wizard_page_for_test(2);
     let (text, enabled, _) = paint_projects_frame(projects, snapshot);
     (text, enabled)
+}
+
+/// 找到行文本（全等）所在的 TextShape（嵌套 Shape 递归）。
+#[cfg(feature = "gui")]
+fn find_row_shape(shape: &eframe::egui::epaint::Shape, row_text: &str) -> Option<eframe::egui::epaint::TextShape> {
+    match shape {
+        eframe::egui::epaint::Shape::Text(t) if t.galley.job.text == row_text => Some(t.clone()),
+        eframe::egui::epaint::Shape::Vec(v) => v.iter().find_map(|s| find_row_shape(s, row_text)),
+        _ => None,
+    }
+}
+
+/// Projects 两帧渲染并 hover 指定列表行，返回 hover 帧的完整输出。
+/// 列表行单行化（2026-12-29 用户反馈②）后，阶段/进度/任务状态摘要在
+/// hover tooltip 里。tooltip 有两道默认时间门（tooltip_delay=0.5s、
+/// show_tooltips_only_when_still），帧间 input.time 不前进永不达标，
+/// 这里关掉；不开 everything_is_visible——它让所有 tooltip 无条件渲染，
+/// 多项目时无法区分是哪一行的摘要。page 传 Some 时先固定翻页向导页码。
+#[cfg(feature = "gui")]
+fn hover_frame_projects(
+    projects: &mut desktop::projects::Projects,
+    snapshot: &agentranch::core::service::AppSnapshot,
+    ctx: &eframe::egui::Context,
+    row_text: &str,
+    page: Option<usize>,
+) -> eframe::egui::FullOutput {
+    ctx.all_styles_mut(|style| {
+        style.interaction.tooltip_delay = 0.0;
+        style.interaction.show_tooltips_only_when_still = false;
+    });
+    let paint = |projects: &mut desktop::projects::Projects, events: Vec<eframe::egui::Event>| {
+        if let Some(page) = page {
+            projects.force_wizard_page_for_test(page);
+        }
+        let mut output = ctx.run_ui(
+            eframe::egui::RawInput {
+                screen_rect: Some(eframe::egui::Rect::from_min_size(eframe::egui::Pos2::ZERO, eframe::egui::vec2(1200., 1800.))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                projects.show(ui, snapshot, &desktop::pending::Pending::default(), &[], false);
+            },
+        );
+        output.textures_delta.clear();
+        output
+    };
+    let first = paint(projects, vec![]);
+    let row = first.shapes.iter().find_map(|c| find_row_shape(&c.shape, row_text))
+        .unwrap_or_else(|| panic!("painted project list row {row_text}"));
+    paint(projects, vec![eframe::egui::Event::PointerMoved(row.pos + eframe::egui::vec2(20., 8.))]);
+    // 探针实证（2026-12-29）：hover 事件帧本身不出 tooltip，随后的无事件帧才渲染。
+    paint(projects, vec![])
+}
+
+/// hover 帧输出 → 全帧文本（嵌套 Shape 递归收集，逐行拼接）。
+#[cfg(feature = "gui")]
+fn output_text(output: &eframe::egui::FullOutput) -> String {
+    fn collect(shape: &eframe::egui::epaint::Shape, text: &mut Vec<String>) {
+        match shape {
+            eframe::egui::epaint::Shape::Text(t) => text.push(t.galley.job.text.clone()),
+            eframe::egui::epaint::Shape::Vec(v) => for s in v { collect(s, text); },
+            _ => {}
+        }
+    }
+    let mut parts = Vec::new();
+    for clipped in &output.shapes { collect(&clipped.shape, &mut parts); }
+    parts.join("\n")
 }
 
 #[cfg(feature = "gui")]
@@ -1086,10 +1278,29 @@ fn paint_project_list_item(
     project_id: &str,
 ) -> String {
     let project = snapshot.projects.iter().find(|project| project.id == project_id).expect("fixture project");
-    let prefix = format!("{}\n", project.name);
-    paint_projects_frame(projects, snapshot).2.into_iter()
-        .find(|text| text.starts_with(&prefix))
-        .expect("painted project list item")
+    // 行文本「● {名称}」+ 该行 hover tooltip（阶段/进度/任务状态摘要），
+    // 保持「列表行暴露该项目状态」的断言语义不变。
+    let row_text = format!("● {}", project.name);
+    let ctx = eframe::egui::Context::default();
+    let output = hover_frame_projects(projects, snapshot, &ctx, &row_text, None);
+    let row = output.shapes.iter().find_map(|c| find_row_shape(&c.shape, &row_text)).expect("painted project list item (hover frame)");
+    let mut parts = vec![row.galley.job.text.clone()];
+    fn walk_tip(shape: &eframe::egui::epaint::Shape, out: &mut Vec<String>) {
+        match shape {
+            eframe::egui::epaint::Shape::Text(t)
+                if ["等待导入设计文档", "文档待确认", "文档已确认"].iter().any(|prefix| t.galley.job.text.starts_with(prefix))
+                    && t.galley.job.text.contains("已完成") =>
+            {
+                out.push(t.galley.job.text.clone())
+            }
+            eframe::egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| walk_tip(s, out)),
+            _ => {}
+        }
+    }
+    for clipped in &output.shapes {
+        walk_tip(&clipped.shape, &mut parts);
+    }
+    parts.join("\n")
 }
 
 #[cfg(feature = "gui")]
@@ -1145,6 +1356,36 @@ fn workbench_submit_enabled(app: &mut desktop::Workbench, ctx: &eframe::egui::Co
 fn workbench_submit_state(app: &mut desktop::Workbench, ctx: &eframe::egui::Context, project_id: &str) -> Option<bool> {
     let _ = paint_text(app, ctx);
     let button_id = eframe::egui::Id::unique(egui_id(&format!("project:{project_id}:work-submit")).value().wrapping_add(1));
+    if let Some(enabled) = ctx.read_response(button_id).map(|response| response.enabled()) {
+        return Some(enabled);
+    }
+    // 翻页向导（2026-12-29）：提交按钮固定在「3 提交项目」页。按钮不在当前帧时
+    // 点该页签再读一次；页签本身不存在（非项目页）时按钮 response 仍为 None，
+    // 「该项目页面不在屏」的语义保持不变。
+    let viewport = eframe::egui::Rect::from_min_size(eframe::egui::Pos2::ZERO, eframe::egui::vec2(1200., 6000.));
+    let output = ctx.run_ui(eframe::egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+        eframe::egui::CentralPanel::default().show(ui, |ui| app.show(ui));
+    });
+    if let Some(pos) = output.shapes.iter().find_map(|shape| label_center(&shape.shape, "3 提交项目")) {
+        // 指针热身帧（2026-12-29 探针实证）：冷指针时按压帧点击不注册。
+        let mut output = ctx.run_ui(eframe::egui::RawInput {
+            screen_rect: Some(viewport),
+            events: vec![eframe::egui::Event::PointerMoved(pos)],
+            ..Default::default()
+        }, |ui| { eframe::egui::CentralPanel::default().show(ui, |ui| app.show(ui)); });
+        output.textures_delta.clear();
+        for pressed in [true, false] {
+            let mut output = ctx.run_ui(eframe::egui::RawInput {
+                screen_rect: Some(viewport),
+                events: vec![eframe::egui::Event::PointerMoved(pos), eframe::egui::Event::PointerButton {
+                    pos, button: eframe::egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+                }],
+                ..Default::default()
+            }, |ui| { eframe::egui::CentralPanel::default().show(ui, |ui| app.show(ui)); });
+            output.textures_delta.clear();
+        }
+        let _ = paint_text(app, ctx);
+    }
     ctx.read_response(button_id).map(|response| response.enabled())
 }
 
@@ -1206,14 +1447,19 @@ fn project_page_reports_an_abandoned_task_and_names_the_next_step() {
     let snapshot = wait_for_run_status(&mut service, &run_id, "abandoned");
     let mut projects = desktop::projects::Projects::default();
     projects.selected = Some(id.clone());
+    // 翻页向导（2026-12-29）：任务状态摘要在列表行 hover tooltip；提交指引在
+    // 「3 提交项目」页；最终结果/回执提示在「4 结果」页。合并三个视图断言。
     let (text, enabled) = paint_projects(&mut projects, &snapshot);
-    assert!(text.contains("任务：已放弃，名额已释放"), "the list must not call an abandoned task running: {text}");
-    assert!(text.contains("最终任务结果：已放弃"), "missing abandoned result: {text}");
-    assert!(text.contains("回执提示：名额已释放；可直接提交继续未完成步骤（需等旧任务结束）"), "missing abandoned receipt guidance: {text}");
-    assert!(text.contains("现在做：点“提交项目”继续未完成步骤；若旧任务仍在 Worker 上，会等待其结束（最多 750 秒）"), "the page must name the recovery step: {text}");
-    assert!(text.contains("该任务已放弃或取消，Worker 名额已释放。提交会从第一个未完成步骤继续；若旧任务仍在 Worker 上运行，提交会被挡住并显示剩余等待时间（最多 750 秒）。"), "missing abandoned submit guidance: {text}");
+    let detail = paint_projects_text(&mut projects, &snapshot);
+    let item = paint_project_list_item(&mut projects, &snapshot, &id);
+    let merged = format!("{text}\n{detail}\n{item}");
+    assert!(merged.contains("任务：已放弃，名额已释放"), "the list must not call an abandoned task running: {merged}");
+    assert!(merged.contains("最终任务结果：已放弃"), "missing abandoned result: {merged}");
+    assert!(merged.contains("回执提示：名额已释放；可直接提交继续未完成步骤（需等旧任务结束）"), "missing abandoned receipt guidance: {merged}");
+    assert!(merged.contains("现在做：点“提交项目”继续未完成步骤；若旧任务仍在 Worker 上，会等待其结束（最多 750 秒）"), "the page must name the recovery step: {merged}");
+    assert!(merged.contains("该任务已放弃或取消，Worker 名额已释放。提交会从第一个未完成步骤继续；若旧任务仍在 Worker 上运行，提交会被挡住并显示剩余等待时间（最多 750 秒）。"), "missing abandoned submit guidance: {merged}");
     for stale in ["执行中", "结果未知", "名额保留", "放弃任务并释放名额", "请新建项目"] {
-        assert!(!text.contains(stale), "an abandoned page must not say {stale:?}: {text}");
+        assert!(!merged.contains(stale), "an abandoned page must not say {stale:?}: {merged}");
     }
     assert!(enabled, "an abandoned run may resume without re-preparing the Worker");
     assert_eq!(snapshot.runs.len(), 1, "control: the fixture ledger holds exactly the abandoned run");
@@ -1239,6 +1485,7 @@ fn abandoned_project_task_stops_blocking_and_resubmits_after_the_worker_is_repre
     let unknown = paint_text(&mut app, &ctx);
     assert!(unknown.contains("结果未知"), "control: the task must be unknown before abandon: {unknown}");
     assert!(unknown.contains("名额保留；不要手动释放或自动重跑"), "control: an unknown task keeps its slot: {unknown}");
+    dismiss_first_launch_settings(&mut app, &ctx); // 遮挡层吞点击，先关掉再读按钮
     assert!(!workbench_submit_enabled(&mut app, &ctx, &id), "control: an unknown task blocks submission");
 
     app.send(format!("abandon:{run_id}"), UiCommand::RunAbandon {
@@ -1288,6 +1535,7 @@ fn abandoning_keeps_the_page_on_the_project_whose_task_was_abandoned() {
     app.send(format!("work-submit:{id}"), UiCommand::ProjectWorkSubmit { project_id: id.clone() });
     let run_id = poll_until_run_status(&mut app, &id, "unknown");
     poll_until_settled(&mut app);
+    dismiss_first_launch_settings(&mut app, &ctx); // 遮挡层吞点击；否则 None 是被弹窗吞出来的假通过
     assert_eq!(workbench_submit_state(&mut app, &ctx, &earlier), None, "control: only the submitted project's page is on screen");
 
     app.send(format!("abandon:{run_id}"), UiCommand::RunAbandon {
@@ -1322,6 +1570,8 @@ fn project_page_abandon_button_releases_only_a_slot_holding_task() {
         let mut projects = desktop::projects::Projects::default();
         projects.selected = Some(id.clone());
         let paint = |projects: &mut desktop::projects::Projects, events: Vec<eframe::egui::Event>| {
+            // 翻页向导（2026-12-29）：恢复按钮（放弃任务并释放名额）固定在「3 提交项目」页。
+            projects.force_wizard_page_for_test(2);
             let mut commands = vec![];
             let mut output = ctx.run_ui(eframe::egui::RawInput {
                 screen_rect: Some(eframe::egui::Rect::from_min_size(eframe::egui::Pos2::ZERO, eframe::egui::vec2(1200., 1800.))),
@@ -1740,8 +1990,11 @@ fn unknown_project_run_keeps_duplicate_submission_disabled() {
     let snapshot = (*wait_for_scoped_run(&mut service, run_id, "unknown")).clone();
     let mut projects = desktop::projects::Projects::default();
     projects.selected = Some(id);
-    let (text, enabled) = paint_projects(&mut projects, &snapshot);
-    assert!(text.contains("名额保留；不要手动释放或自动重跑"), "unknown safety guidance missing: {text}");
+    // 翻页向导（2026-12-29）：unknown 安全指引在「4 结果」页的结果核对里，
+    // 提交按钮状态在「3 提交项目」页。
+    let (_text, enabled) = paint_projects(&mut projects, &snapshot);
+    let detail = paint_projects_text(&mut projects, &snapshot);
+    assert!(detail.contains("名额保留；不要手动释放或自动重跑"), "unknown safety guidance missing: {detail}");
     assert!(!enabled, "unknown result must disable duplicate submission");
     service.stop();
 }
@@ -2075,6 +2328,7 @@ fn output_area_is_visible_before_project_creation_and_submission() {
     service.stop();
     let mut projects = desktop::projects::Projects::default();
     projects.selected = Some(id.clone());
+    projects.force_wizard_page_for_test(3); // 运行详情折叠固定在「4 结果」页（翻页向导 2026-12-29）
     let ctx = eframe::egui::Context::default();
     // 折叠 IA：未提交时输出区收进「运行详情」（一次点击可达、位置固定）；
     // 先断言折叠头在场且输出区收起，再模拟点击展开后读占位文案。
@@ -2804,4 +3058,5 @@ fn abandoning_the_unknown_run_lets_the_worker_be_reprepared_in_the_same_session(
     assert_eq!(calls.load(Ordering::SeqCst), 2, "the project must reach transport again");
     service.stop();
 }
+
 

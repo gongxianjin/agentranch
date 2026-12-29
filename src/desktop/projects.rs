@@ -329,6 +329,10 @@ fn rail_block(ui: &mut egui::Ui, phase: &str) {
 /// novice_project_card_exposes_wizard_gates_and_hides_internal_controls）；
 /// 省去 rail_now 行：紧随其后的“现在做”执行线就是它。
 const NOVICE_RAIL_STEPS: [&str; 5] = ["新建项目", "定稿设计", "提交项目", "开发", "结果"];
+
+/// 翻页向导的页名（2026-12-29 用户反馈③：右侧改步骤翻页，一页一个焦点，
+/// 页签 + 上一步/下一步导航固定在滚动区外底部）。
+const NOVICE_WIZARD_PAGES: [&str; 4] = ["定稿设计", "文件清单", "提交项目", "结果"];
 fn novice_rail_block(ui: &mut egui::Ui, phase: &str) {
     ui.group(|ui| {
         ui.set_min_width(ui.available_width());
@@ -423,12 +427,16 @@ pub struct Projects {
     reveal_output: bool,
     /// 待确认删除的项目 id（打开删除确认弹窗）。
     confirm_delete: Option<String>,
+    /// 翻页向导当前页（0-3）：详情右侧从长滚动改为四页翻页（2026-12-29 用户反馈③）。
+    wizard_page: usize,
+    /// 上次推导向导初始页的项目 id；selected 变化时重推一次（open_project 无 snapshot）。
+    wizard_seed: Option<String>,
     #[cfg(windows)]
     picker: Option<std::sync::mpsc::Receiver<(String, Option<PathBuf>)>>,
 }
 impl Default for Projects {
     fn default() -> Self {
-        Self { selected: None, home: false, skills_open: false, skills_toggle: false, sessions_toggle: false, todo_toggle: false, sessions_focus: None, name: "新项目".into(), path: String::new(), config_path: String::new(), review_reasons: BTreeMap::new(), repair_reason: String::new(), plan_edits: BTreeMap::new(), receipts_view: Vec::new(), output: None, reveal_output: false, confirm_delete: None, #[cfg(windows)] picker: None }
+        Self { selected: None, home: false, skills_open: false, skills_toggle: false, sessions_toggle: false, todo_toggle: false, sessions_focus: None, name: "新项目".into(), path: String::new(), config_path: String::new(), review_reasons: BTreeMap::new(), repair_reason: String::new(), plan_edits: BTreeMap::new(), receipts_view: Vec::new(), output: None, reveal_output: false, confirm_delete: None, wizard_page: 0, wizard_seed: None, #[cfg(windows)] picker: None }
     }
 }
 
@@ -443,6 +451,35 @@ impl Projects {
         self.home = false;
         self.path.clear();
         self.repair_reason.clear();
+    }
+    /// 翻页向导初始页：未确认文档 → 定稿设计；已有任务或执行活动 → 结果；
+    /// 其余 → 提交项目。selected 变化时由 show() 调一次（open_project 无 snapshot）。
+    fn wizard_initial_page(&self, project: &ProjectSnapshot, snapshot: &AppSnapshot) -> usize {
+        let document_ready = project.document.as_ref().is_some_and(|document| document.confirmed);
+        if !document_ready { return 0; }
+        let has_run = snapshot.runs.iter().any(|view| {
+            view.run.template == "project-work-v1" && view.run.detail["project_work"]["project_id"] == project.id
+        });
+        let live_here = self.output.as_ref().is_some_and(|output| output.project_id == project.id);
+        if has_run || live_here { 3 } else { 2 }
+    }
+    /// 翻页向导导航条：固定在详情滚动区外底部（不随内容滚动）。
+    fn wizard_nav(&mut self, ui: &mut egui::Ui) {
+        self.wizard_page = self.wizard_page.min(NOVICE_WIZARD_PAGES.len() - 1);
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.add_enabled(self.wizard_page > 0, egui::Button::new("‹ 上一步")).clicked() {
+                self.wizard_page -= 1;
+            }
+            for (index, label) in NOVICE_WIZARD_PAGES.iter().enumerate() {
+                if ui.selectable_label(self.wizard_page == index, format!("{} {label}", index + 1)).clicked() {
+                    self.wizard_page = index;
+                }
+            }
+            if ui.add_enabled(self.wizard_page < NOVICE_WIZARD_PAGES.len() - 1, egui::Button::new("下一步 ›")).clicked() {
+                self.wizard_page += 1;
+            }
+        });
     }
     /// Workbench 每帧同步技能面板状态，确保左栏按钮文案与实际面板一致。
     pub fn set_skills_open(&mut self, open: bool) {
@@ -473,6 +510,14 @@ impl Projects {
     #[cfg(test)]
     pub fn show_detail_for_test(&mut self) {
         self.home = false;
+    }
+    /// 测试接缝：翻页向导的页跳转。paint 类测试直接构造 Projects 快照，
+    /// show() 的 seed 推导只认「selected 变化」；这里先吃掉 seed 再设页，
+    /// 后续帧不会被重推覆盖。
+    #[cfg(test)]
+    pub fn force_wizard_page_for_test(&mut self, page: usize) {
+        self.wizard_seed = self.selected.clone();
+        self.wizard_page = page;
     }
     pub fn begin_live(&mut self, request_id: u64, project_id: String) {
         self.home = false;
@@ -638,35 +683,40 @@ impl Projects {
         if self.confirm_delete.as_ref().is_some_and(|id| !snapshot.projects.iter().any(|p| &p.id == id)) {
             self.confirm_delete = None;
         }
+        // 翻页向导：切换选中项目时按项目状态重推初始页（文档未确认→定稿设计，
+        // 已有任务/执行活动→结果，其余→提交项目）。
+        if self.selected != self.wizard_seed {
+            if let Some(project) = snapshot.projects.iter().find(|p| self.selected.as_deref() == Some(&p.id)) {
+                self.wizard_page = self.wizard_initial_page(project, snapshot);
+            }
+            self.wizard_seed = self.selected.clone();
+        }
         // File drops are path-only input. Route them to the selected project's
         // editable import field before layout/culling decides which step body
         // is painted; never inspect bytes or dispatch an import implicitly.
         if let Some(path) = ui.ctx().input(|input| input.raw.dropped_files.first().map(|file| file.path().to_path_buf())) {
             if self.selected.is_some() { self.path = path.display().to_string(); }
         }
+        // 项目左栏第三轮简化（2026-12-29 用户反馈）：顶栏已直达技能/终端，
+        // 左栏不再重复「技能/会话」按钮（take_skills_toggle/take_sessions_toggle
+        // 机制保留，终端页的会话列表自足）；导航与新项目入口图标化；
+        // 项目行单行化（阶段/进度摘要移到 hover tooltip）。
         egui::Panel::left("project-list").resizable(true).default_size(255.).min_size(200.).show(ui, |ui| {
             ui.add_space(2.);
-            ui.horizontal_wrapped(|ui| {
-                if ui.selectable_label(self.home, "工作台").clicked() {
+            ui.horizontal(|ui| {
+                if ui.selectable_label(self.home, "⌂ 工作台").clicked() {
                     self.open_home();
                 }
-                if ui.selectable_label(!self.home, "项目").clicked() {
+                if ui.selectable_label(!self.home, "▦ 项目").clicked() {
                     self.home = false;
-                }
-                let skills_label = if self.skills_open { "收起技能" } else { "技能" };
-                if ui.selectable_label(self.skills_open, skills_label).clicked() {
-                    self.skills_toggle = true;
-                }
-                if ui.selectable_label(false, "会话").clicked() {
-                    self.sessions_toggle = true;
                 }
             });
             components::hairline(ui);
             ui.add_space(6.);
-            ui.label("项目名称");
-            ui.text_edit_singleline(&mut self.name);
+            ui.add(egui::TextEdit::singleline(&mut self.name).hint_text("项目名称"));
             let before = commands.len();
-            action(ui, pending, &mut commands, "新建项目", !self.name.trim().is_empty(), "project-create", "project-create".into(), UiCommand::ProjectCreate { name: self.name.trim().into() });
+            action(ui, pending, &mut commands, "✚", !self.name.trim().is_empty(), "project-create", "project-create".into(), UiCommand::ProjectCreate { name: self.name.trim().into() })
+                .on_hover_text("新建项目");
             // 创建成功后直接进入该项目的详情（方案 A 空态指引的落点）。
             if commands.len() > before {
                 self.home = false;
@@ -697,7 +747,30 @@ impl Projects {
                     };
                     let pinned = project.direct.as_ref().and_then(|progress| progress.pinned_worker.as_deref())
                         .map(|worker| format!("\n钉定 {worker}")).unwrap_or_default();
-                    if ui.selectable_label(self.selected.as_deref() == Some(&project.id) && !self.home, format!("{}\n{phase}\n已完成 {done_count}/{total} 步{status}{pinned}", project.name)).clicked() {
+                    if diagnostics {
+                        // 诊断模式保留旧多行行文本（完整信息视图不简化）。
+                        if ui.selectable_label(self.selected.as_deref() == Some(&project.id) && !self.home, format!("{}\n{phase}\n已完成 {done_count}/{total} 步{status}{pinned}", project.name)).clicked() {
+                            self.open_project(&project.id);
+                        }
+                        continue;
+                    }
+                    // 单行「● 名称」：色点编码状态（灰=未开始、橙=需注意、蓝=推进中、绿=完成），
+                    // 阶段/进度/钉定摘要放 hover tooltip；窄栏下截断不换行。
+                    let dot = if work_run.is_some_and(|view| view.run.status == "done") {
+                        theme::OK_GREEN
+                    } else if work_run.is_some_and(|view| matches!(view.run.status.as_str(), "failed" | "unknown" | "abandoned")) {
+                        theme::WARN
+                    } else if activity.is_some() || work_run.is_some() || phase == "文档已确认" {
+                        theme::BRAND
+                    } else {
+                        theme::MUTED
+                    };
+                    let mut row_text = egui::text::LayoutJob::default();
+                    row_text.append("● ", 0., egui::text::TextFormat { font_id: egui::FontId::proportional(13.), color: dot, ..Default::default() });
+                    row_text.append(&project.name, 0., egui::text::TextFormat { font_id: egui::FontId::proportional(13.), color: theme::TEXT, ..Default::default() });
+                    let row = egui::Button::selectable(self.selected.as_deref() == Some(&project.id) && !self.home, row_text)
+                        .wrap_mode(egui::TextWrapMode::Truncate);
+                    if ui.add(row).on_hover_text(format!("{phase}\n已完成 {done_count}/{total} 步{status}{pinned}")).clicked() {
                         self.open_project(&project.id);
                     }
                 }
@@ -709,8 +782,10 @@ impl Projects {
             if std::mem::take(&mut self.reveal_output) {
                 detail_scroll = detail_scroll.vertical_scroll_offset(0.);
             }
+            let show_home = !diagnostics && self.home && !snapshot.projects.is_empty();
+            let wizard_open = !diagnostics && !show_home
+                && snapshot.projects.iter().any(|p| self.selected.as_deref() == Some(&p.id));
             detail_scroll.show(ui, |ui| {
-                let show_home = !diagnostics && self.home && !snapshot.projects.is_empty();
                 if show_home {
                     self.home_page(ui, snapshot);
                 } else if let Some(project) = snapshot.projects.iter().find(|p| self.selected.as_deref() == Some(&p.id)) {
@@ -725,6 +800,11 @@ impl Projects {
                     ui.label(format!("下一步：{}", error.next_step));
                 }
             });
+            // 翻页向导导航条在滚动区外固定底部（2026-12-29 用户反馈③）：
+            // 内容换页，导航不滚走。
+            if wizard_open {
+                self.wizard_nav(ui);
+            }
         });
         if let Some(target) = self.confirm_delete.clone() {
             let name = snapshot.projects.iter().find(|p| p.id == target).map(|p| p.name.clone()).unwrap_or_default();
@@ -949,17 +1029,25 @@ impl Projects {
         });
         ui.add_space(6.);
 
-        // The current step's controls come right under “现在做” so the main
-        // action stays above the fold.
-        components::quiet_section(ui, "定稿设计", |ui| {
-            self.step_body(ui, 1, project, pending, commands);
-        });
-
-        // §6.1: the file plan is the step list. Each step writes exactly one
-        // planned file; paths are fixed before execution starts.
-        if document_ready {
-            components::quiet_section(ui, "文件清单（每步只写一个文件）", |ui| {
-                let progress = project.direct.as_ref();
+        // 翻页向导（2026-12-29 用户反馈③）：一页一个焦点，导航条在滚动区外底部。
+        // 全局头部（标题/状态行/五步轨/现在做）每页都在；非当前页的 section 不渲染。
+        match self.wizard_page.min(NOVICE_WIZARD_PAGES.len() - 1) {
+            0 => {
+                // The current step's controls come right under “现在做” so the main
+                // action stays above the fold.
+                components::quiet_section(ui, "定稿设计", |ui| {
+                    self.step_body(ui, 1, project, pending, commands);
+                });
+            }
+            1 => {
+                // §6.1: the file plan is the step list. Each step writes exactly one
+                // planned file; paths are fixed before execution starts.
+                components::quiet_section(ui, "文件清单（每步只写一个文件）", |ui| {
+                    if !document_ready {
+                        ui.label(RichText::new("先确认设计文档，再来填写文件清单。").color(theme::MUTED));
+                        return;
+                    }
+                    let progress = project.direct.as_ref();
                 if display_plan.is_empty() {
                     ui.label(RichText::new("尚未生成文件清单；请在下方每行填一个文件路径。").color(theme::WARN));
                 }
@@ -1013,9 +1101,9 @@ impl Projects {
                         UiCommand::ProjectPlanSet { project_id: id.clone(), paths });
                 }
             });
-        }
-
-        components::quiet_section(ui, "项目提交", |ui| {
+            }
+            2 => {
+                components::quiet_section(ui, "项目提交", |ui| {
             // §6.4 文档中途被改: the submission stays on its pinned version.
             if project.newer_document {
                 ui.label(RichText::new("有更新的文档版本：本次继续使用提交时的版本；新版本只用于新的提交。").color(theme::WARN));
@@ -1050,11 +1138,11 @@ impl Projects {
             if can_restore && ui.button("恢复本机已准入产物").clicked() {
                 commands.push((format!("restore-artifacts:{id}"), UiCommand::ProjectWorkSubmit { project_id: id.clone() }));
             }
-        });
-        // Recovery path for a slot that the ledger still holds. Without this a
-        // novice can be stuck: submission is disabled and re-preparing the
-        // Worker is refused until the slot is released.
-        if let Some(run) = work_run {
+            });
+            // Recovery path for a slot that the ledger still holds. Without this a
+            // novice can be stuck: submission is disabled and re-preparing the
+            // Worker is refused until the slot is released.
+            if let Some(run) = work_run {
             let status = run.run.status.as_str();
             let retry_safe = run.run.detail.get("retry_safe").and_then(|value| value.as_bool()).unwrap_or(false);
             if run.can_retry {
@@ -1085,21 +1173,25 @@ impl Projects {
                 });
             }
         }
-        if project.project_path.is_empty() || project.product_path.is_empty() {
-            components::quiet_section(ui, "项目目录", |ui| {
-                ui.label("旧项目尚未准备受管目录；刷新只准备本机目录，不会启动开发。");
-                action(ui, pending, commands, "刷新项目", true, &format!("project:{id}:refresh"), format!("refresh:{id}"), UiCommand::ProjectRefresh { project_id: id.clone() });
-            });
+            if project.project_path.is_empty() || project.product_path.is_empty() {
+                components::quiet_section(ui, "项目目录", |ui| {
+                    ui.label("旧项目尚未准备受管目录；刷新只准备本机目录，不会启动开发。");
+                    action(ui, pending, commands, "刷新项目", true, &format!("project:{id}:refresh"), format!("refresh:{id}"), UiCommand::ProjectRefresh { project_id: id.clone() });
+                });
+            }
+            }
+            _ => {
+                // 运行详情折叠层：SSE 实时输出收进折叠；默认展开仅当有活跃任务或结果未知。
+                egui::CollapsingHeader::new("运行详情")
+                    .id_salt(("project-run-details", id))
+                    .default_open(any_live_task || active_work)
+                    .show(ui, |ui| self.render_live(ui, id, work_run));
+                // 产物与结果核对自成一区（结果摘要自“项目提交”移出）。
+                components::quiet_section(ui, "产物", |ui| {
+                    Self::render_result_summary(ui, work_run);
+                });
+            }
         }
-        // 运行详情折叠层：SSE 实时输出收进折叠；默认展开仅当有活跃任务或结果未知。
-        egui::CollapsingHeader::new("运行详情")
-            .id_salt(("project-run-details", id))
-            .default_open(any_live_task || active_work)
-            .show(ui, |ui| self.render_live(ui, id, work_run));
-        // 产物与结果核对自成一区（结果摘要自“项目提交”移出）。
-        components::quiet_section(ui, "产物", |ui| {
-            Self::render_result_summary(ui, work_run);
-        });
         self.render_receipts(ui);
     }
 
