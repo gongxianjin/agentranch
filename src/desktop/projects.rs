@@ -713,14 +713,30 @@ impl Projects {
             });
             components::hairline(ui);
             ui.add_space(6.);
-            ui.add(egui::TextEdit::singleline(&mut self.name).hint_text("项目名称"));
-            let before = commands.len();
-            action(ui, pending, &mut commands, "✚", !self.name.trim().is_empty(), "project-create", "project-create".into(), UiCommand::ProjectCreate { name: self.name.trim().into() })
-                .on_hover_text("新建项目");
-            // 创建成功后直接进入该项目的详情（方案 A 空态指引的落点）。
-            if commands.len() > before {
-                self.home = false;
-            }
+            // 名称输入 + 两个 painter 图标同排（2026-12-29 用户反馈①②）：
+            // ＋ 新建（名字非空可用）、垃圾桶删除（选中详情可用，点击弹确认框）。
+            // egui 默认字体缺 ✚ 字形，真机渲染空白——图标一律画笔绘制。
+            ui.horizontal(|ui| {
+                // 72 = 26×2 图标 + 2×10 item_spacing：预留不足会让行溢出，
+                // egui 0.37 面板每帧把扩大的 outer_rect 存回状态 → 左栏每帧涨 14px。
+                let field_width = (ui.available_width() - 72.).max(60.);
+                ui.add(egui::TextEdit::singleline(&mut self.name).hint_text("项目名称").desired_width(field_width));
+                let waiting = pending.contains("project-create");
+                let create_enabled = !self.name.trim().is_empty() && !waiting;
+                let create = components::icon_button(ui, "project-create-icon", components::IconKind::Plus, create_enabled,
+                    if waiting { "新建中：等待回执" } else { "新建项目" });
+                let delete_enabled = !self.home
+                    && self.selected.as_deref().is_some_and(|id| snapshot.projects.iter().any(|p| &p.id == id));
+                let delete = components::icon_button(ui, "project-delete-icon", components::IconKind::Trash, delete_enabled, "删除项目");
+                if create.clicked() && create_enabled {
+                    commands.push(("project-create".into(), UiCommand::ProjectCreate { name: self.name.trim().into() }));
+                    // 创建成功后直接进入该项目的详情（方案 A 空态指引的落点）。
+                    self.home = false;
+                }
+                if delete.clicked() && delete_enabled {
+                    if let Some(id) = self.selected.clone() { self.confirm_delete = Some(id); }
+                }
+            });
             ui.separator();
             egui::ScrollArea::vertical().id_salt("project-list-scroll").show(ui, |ui| {
                 for project in &snapshot.projects {
@@ -811,9 +827,9 @@ impl Projects {
             let mut decision: Option<Option<bool>> = None;
             egui::Modal::new(egui::Id::unique("confirm-delete-project")).show(ui.ctx(), |ui| {
                 ui.heading("删除项目");
-                ui.label(format!("将删除项目“{name}”及其设计文档、文件清单和产物目录，删除后不可恢复。"));
-                ui.label("暂停并删除：先取消/放弃该项目仍在执行或结果未知的任务并释放名额，再删除。");
-                ui.label("强制清空删除：即使任务仍在执行或结果未知，也直接清空并删除。");
+                ui.label(format!("删除“{name}”：设计文档、文件清单与产物目录一并清除，不可恢复。"));
+                ui.label("未结束的任务会挡住删除；强制清空则直接删除并释放名额。")
+                    .on_hover_text("暂停并删除：先取消/放弃仍在执行或结果未知的任务；强制清空：不再等待，直接删除。");
                 ui.add_space(6.);
                 ui.horizontal(|ui| {
                     if ui.button("暂停并删除").clicked() { decision = Some(Some(false)); }
@@ -841,17 +857,17 @@ impl Projects {
     /// The create form itself lives only in the left rail (single widget id);
     /// this card duplicates no control, it orients and points there.
     fn welcome(&mut self, ui: &mut egui::Ui) {
-        components::page_header(ui, "欢迎使用 agentranch", "从定稿设计文档开始：把已经写好的设计交给系统，它负责拆分、真实执行开发与测试，你负责审核和最终验收。");
+        components::page_header(ui, "欢迎使用 agentranch", "从定稿设计文档开始：系统拆分并真实执行，你负责审核与验收。");
         components::section(ui, "第 1 步 · 新建项目", |ui| {
             ui.label(step_intro(0));
-            ui.label(RichText::new("现在做：在左侧“项目名称”填入名字，点“新建项目”").color(theme::BRAND));
+            ui.label(RichText::new("现在做：在左侧填项目名称，点 + 图标新建项目").color(theme::BRAND));
         });
         Self::render_output_empty(ui, None);
     }
     /// 方案 A：工作台首页。四个只读分区全部由快照派生，行内按钮只做导航
     /// （打开项目），不派发任何 `UiCommand`。
     fn home_page(&mut self, ui: &mut egui::Ui, snapshot: &AppSnapshot) {
-        components::page_header(ui, "工作台", "现在最值得做什么：先处理需要您的项目；排队与会话事件在待办页。");
+        components::page_header(ui, "工作台", "先处理需要您的事项；排队与会话明细在待办页。");
         let mut action_rows = Vec::new();
         let mut running_rows = Vec::new();
         for project in &snapshot.projects {
@@ -915,11 +931,7 @@ impl Projects {
             }
             ui.label(RichText::new(&project.name).color(theme::TEXT).size(22.).strong());
             theme::pill(ui, &short_phase(project), if document_ready { theme::OK_GREEN } else { theme::WARN });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("删除项目").clicked() {
-                    self.confirm_delete = Some(id.clone());
-                }
-            });
+            // 删除入口已移到左栏垃圾桶图标（2026-12-29 用户反馈②）；头部不再放第二个入口。
         });
         let work_run = snapshot.runs.iter().filter(|run| {
             run.run.template == "project-work-v1"
@@ -1007,15 +1019,15 @@ impl Projects {
         let now_text = if !document_ready {
             "现在做：导入设计文档，核对内容后确认上传版本"
         } else if !plan_ok {
-            "现在做：修正“文件清单”中的路径，再做提交（每步只写一个文件，1–8 个文件）"
+            "现在做：修正文件清单路径（每行一个文件，1–8 个）"
         } else if any_live_task || active_work {
-            "现在做：已有项目任务执行中或结果未知；查看项目列表的执行状态，不会自动重跑"
+            "现在做：任务执行中或结果未知；查看运行详情，不会自动重跑"
         } else if resumable {
-            "现在做：点“提交项目”继续未完成步骤；若旧任务仍在 Worker 上，会等待其结束（最多 750 秒）"
+            "现在做：点“提交项目”从未完成步骤继续（旧任务未结束时最多等 750 秒）"
         } else if has_unfinished_progress {
-            "现在做：继续开发当前文档版本的剩余步骤；已完成步骤不会重跑"
+            "现在做：继续开发剩余步骤（已完成的不重跑）"
         } else if work_run.is_some() {
-            "现在做：查看结果核对和操作回执；已完成版本不会自动重跑"
+            "现在做：查看结果与操作回执（完成版本不自动重跑）"
         } else if worker_gate != WorkerSubmitGate::Ready {
             worker_gate.blocking_guidance()
         } else {
@@ -1049,7 +1061,7 @@ impl Projects {
                     }
                     let progress = project.direct.as_ref();
                 if display_plan.is_empty() {
-                    ui.label(RichText::new("尚未生成文件清单；请在下方每行填一个文件路径。").color(theme::WARN));
+                    ui.label(RichText::new("每行填一个文件路径：").color(theme::MUTED));
                 }
                 ui.horizontal_wrapped(|ui| {
                     for (index, step) in display_plan.iter().enumerate() {
@@ -1094,7 +1106,8 @@ impl Projects {
                             && seen.insert(path.to_ascii_lowercase()))
                     };
                     if !paths_valid {
-                        ui.label(RichText::new("清单需要 1–8 个合法且不重复的路径：字母数字和 . _ -，可用 / 分目录，不能以 / 开头。").color(theme::WARN));
+                        ui.label(RichText::new("路径不合法：悬停查看规则。").color(theme::WARN))
+                            .on_hover_text("需要 1–8 个合法且不重复的路径：字母数字和 . _ -，可用 / 分目录，不能以 / 开头。");
                     }
                     action(ui, pending, commands, "保存文件清单", paths_valid,
                         &format!("project:{id}:plan"), format!("plan-save:{id}"),
@@ -1106,23 +1119,26 @@ impl Projects {
                 components::quiet_section(ui, "项目提交", |ui| {
             // §6.4 文档中途被改: the submission stays on its pinned version.
             if project.newer_document {
-                ui.label(RichText::new("有更新的文档版本：本次继续使用提交时的版本；新版本只用于新的提交。").color(theme::WARN));
+                ui.label(RichText::new("文档有新版本：本次仍用提交时版本。").color(theme::WARN))
+                    .on_hover_text("新版本只用于新的提交。");
             }
             if queued_here {
-                ui.label(RichText::new("已排队：所有电脑名额已占用，等待有空位的电脑后自动开始；钉定的电脑不会换机。").color(theme::WARN));
+                ui.label(RichText::new("已排队：等待空闲名额自动开始。").color(theme::WARN))
+                    .on_hover_text("钉定的电脑不会换机。");
             }
             if work_run.is_none() && can_submit {
                 if worker_gate == WorkerSubmitGate::Occupied {
-                    ui.label("所有电脑名额已占用；提交项目会进入等待队列，有空位的电脑后自动开始（已排队）。");
+                    ui.label("名额已占用：提交后自动排队，有空位即开始。");
                 } else {
-                    ui.label("Worker 已连接，可提交项目。使用已确认的上传版本提交到当前 Worker。");
+                    ui.label("Worker 已连接，可提交项目。")
+                        .on_hover_text("使用已确认的上传版本提交到当前 Worker。");
                 }
             } else if active_work || any_live_task {
-                ui.label("已有项目任务执行中或结果未知；请查看执行活动，当前不能再次提交。");
+                ui.label("任务执行中或结果未知，暂不能再次提交。");
             } else if resumable {
-                ui.label("该任务已放弃或取消，Worker 名额已释放。提交会从第一个未完成步骤继续；若旧任务仍在 Worker 上运行，提交会被挡住并显示剩余等待时间（最多 750 秒）。");
+                ui.label("该任务已放弃或取消，Worker 名额已释放；提交从未完成步骤继续（旧任务未结束时最多等 750 秒）。");
             } else if has_unfinished_progress {
-                ui.label("当前版本仍有未完成步骤；提交会继续开发，不会重跑已准入步骤。");
+                ui.label("继续开发：不会重跑已完成步骤。");
             } else if work_run.is_some() {
                 if work_run.is_some_and(|run| run.can_retry) {
                     ui.label("本项目已有可安全重试的失败步骤；只重试当前步骤，不会自动重跑未知任务。");
@@ -1147,7 +1163,7 @@ impl Projects {
             let retry_safe = run.run.detail.get("retry_safe").and_then(|value| value.as_bool()).unwrap_or(false);
             if run.can_retry {
                 components::quiet_section(ui, "任务恢复", |ui| {
-                    ui.label("该任务已有精确退出证据，可安全重试；重试会创建新的 attempt，不会重放旧结果。");
+                    ui.label("已有精确退出证据：可安全重试（新建 attempt，不重放旧结果）。");
                     if ui.button("重试项目").clicked() {
                         commands.push((format!("retry:{}", run.run.id), UiCommand::Retry { run_id: run.run.id.clone(), attempt: run.run.attempt }));
                     }
@@ -1157,11 +1173,12 @@ impl Projects {
             {
                 components::quiet_section(ui, "任务恢复", |ui| {
                     ui.label(if status == "unknown" {
-                        "任务结果未知，且仍在占用 Worker 名额；系统不会自动重跑。"
+                        "任务结果未知，名额仍占用。"
                     } else {
-                        "任务已终止，但名额尚未释放；系统不会自动重跑。"
+                        "任务已终止，名额尚未释放。"
                     });
-                    ui.label("确认不再需要该结果后，可释放名额，然后重新准备 Worker 或提交新任务。");
+                    ui.label("确认不再需要结果后，释放名额再重新准备或提交。")
+                        .on_hover_text("系统不会自动重跑未知任务；放弃前请确认结果已不需要。");
                     if ui.button("放弃任务并释放名额").clicked() {
                         commands.push((format!("abandon:{}", run.run.id), UiCommand::RunAbandon {
                             run_id: run.run.id.clone(),
@@ -1175,7 +1192,8 @@ impl Projects {
         }
             if project.project_path.is_empty() || project.product_path.is_empty() {
                 components::quiet_section(ui, "项目目录", |ui| {
-                    ui.label("旧项目尚未准备受管目录；刷新只准备本机目录，不会启动开发。");
+                    ui.label("旧项目缺受管目录：刷新准备本机目录，不启动开发。")
+                        .on_hover_text("刷新只准备本机目录，不会派发任何开发任务。");
                     action(ui, pending, commands, "刷新项目", true, &format!("project:{id}:refresh"), format!("refresh:{id}"), UiCommand::ProjectRefresh { project_id: id.clone() });
                 });
             }
@@ -1285,7 +1303,8 @@ impl Projects {
                         _ => { ui.label("远端任务执行中；尚未收到可准入的终态证据。"); }
                     }
                 } else if can_submit {
-                    ui.label("Worker 已连接，可提交项目。使用已确认的上传版本提交到当前 Worker。");
+                    ui.label("Worker 已连接，可提交项目。")
+                        .on_hover_text("使用已确认的上传版本提交到当前 Worker。");
                 } else {
                     ui.label("完成 Worker 准备并确认上传版本后，才能提交项目。");
                 }
@@ -1345,8 +1364,9 @@ impl Projects {
                     ui.label(format!("U{} · {} · 已确认", document.version, document.filename));
                     return;
                 }
-                ui.label("UTF-8 .md / .txt，不超过 256 KiB；输入路径或把文件拖到窗口。");
-                ui.text_edit_singleline(&mut self.path);
+                ui.small(RichText::new(".md / .txt ≤ 256 KiB；也可以直接把文件拖进窗口").color(theme::MUTED))
+                    .on_hover_text("UTF-8 编码；超过 256 KiB 的文件会被拒绝。");
+                ui.add(egui::TextEdit::singleline(&mut self.path).hint_text("设计文档路径（或把文件拖进窗口）").desired_width(f32::INFINITY));
                 ui.horizontal_wrapped(|ui| {
                     #[cfg(windows)]
                     if ui.add_enabled(self.picker.is_none(), egui::Button::new("选择设计文件…")).clicked() {

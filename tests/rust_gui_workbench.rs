@@ -292,16 +292,38 @@ fn project_sidebar_icons_drops_duplicate_entries_and_one_line_rows() {
     assert!(!sidebar.iter().any(|t| t.contains("会话")), "sidebar must drop the sessions button: {sidebar:?}");
     assert!(sidebar.iter().any(|t| t == "⌂ 工作台"), "nav must be house icon + label: {sidebar:?}");
     assert!(sidebar.iter().any(|t| t == "▦ 项目"), "nav must be grid icon + label: {sidebar:?}");
-    assert!(sidebar.iter().any(|t| t == "✚"), "creation entry must render the plus icon: {sidebar:?}");
-    // 「新建项目」只能是 ✚ 的 hover tooltip，不得再是文字按钮：action 按钮文本
+    // 新建入口是 painter 画的加号图标（egui 默认字体缺 ✚ 字形，真机渲染成空白
+    // ——2026-12-29 用户反馈），不再是文本按钮：侧栏不得出现 "✚" 文本形状。
+    assert!(sidebar.iter().all(|t| t != "✚"), "creation entry must be a painted icon, not a text glyph: {sidebar:?}");
+    // ＋新建 与 删除 两个图标都在左栏注册固定 id 的可点击 response。
+    let plus_rect = ctx.read_response(egui::Id::new("project-create-icon")).expect("plus icon must register its response").rect;
+    assert!(plus_rect.left() < 255., "plus icon must live in the sidebar: {plus_rect:?}");
+    let trash_rect = ctx.read_response(egui::Id::new("project-delete-icon")).expect("delete icon must register its response").rect;
+    assert!(trash_rect.left() < 255., "delete icon must live in the sidebar: {trash_rect:?}");
+    // 加号由 ≥2 条线段画成（横+竖）：遍历形状找穿过加号矩形的 Line。
+    fn strokes_through(shape: &egui::epaint::Shape, rect: egui::Rect) -> usize {
+        match shape {
+            egui::epaint::Shape::LineSegment { points, .. } => usize::from(points.iter().any(|p| rect.contains(*p))),
+            egui::epaint::Shape::Vec(shapes) => shapes.iter().map(|s| strokes_through(s, rect)).sum(),
+            _ => 0,
+        }
+    }
+    let strokes = output.shapes.iter().map(|c| strokes_through(&c.shape, plus_rect)).sum::<usize>();
+    assert!(strokes >= 2, "plus icon must be painted with at least two strokes: {strokes}");
+    // 左栏宽度必须逐帧稳定：图标行预留宽度不足会溢出，egui 0.37 面板把扩大的
+    // outer_rect 存回状态 → 每帧涨 14px（2026-12-29 真实回归，修于 reserve 72）。
+    for _ in 0..3 {
+        let _ = render(&mut app, &ctx);
+        let plus_now = ctx.read_response(egui::Id::new("project-create-icon")).expect("plus icon must keep rendering").rect;
+        assert_eq!(plus_now, plus_rect, "sidebar width must not drift between frames (panel size feedback loop): {plus_rect:?} -> {plus_now:?}");
+    }
+    // 「新建项目」只能是图标的 hover tooltip，不得再是文字按钮：action 按钮文本
     // 显式 15px（action.rs render），tooltip 用 theme Body 字号 16。everything_is_visible
     // 下 tooltip 无条件渲染，所以用字号区分两者。
     for shape in find_text_shapes(&output, "新建项目") {
         let size = shape.galley.job.sections.first().map(|s| s.format.font_id.size).unwrap_or_default();
         assert!(size > 15., "「新建项目」must be a tooltip (theme body 16), not the old text button (15px): size={size}");
     }
-    let hovered = hover_label(&mut app, &ctx, "✚");
-    assert!(rendered_text(&hovered).contains("新建项目"), "✚ must explain itself on hover");
     let row = output.shapes.iter().find_map(|c| {
         fn find(shape: &egui::epaint::Shape) -> Option<egui::epaint::TextShape> {
             match shape {
@@ -574,15 +596,10 @@ fn clicking_new_project_reaches_real_persisted_core() {
     let t = tempfile::tempdir().unwrap();
     let (mut app, ctx) = app(t.path(), Mode::Local);
     go_to_projects(&mut app, &ctx);
-    let output = render(&mut app, &ctx);
-    fn label_center(shape: &egui::epaint::Shape) -> Option<egui::Pos2> {
-        match shape {
-            egui::epaint::Shape::Text(s) if s.galley.job.text == "✚" => Some(s.pos + s.galley.size() / 2.),
-            egui::epaint::Shape::Vec(shapes) => shapes.iter().find_map(label_center),
-            _ => None,
-        }
-    }
-    let pos = output.shapes.iter().find_map(|s| label_center(&s.shape)).expect("new project button must render");
+    render(&mut app, &ctx);
+    // 创建入口是 painter 图标（无文本形状）：按 id 读回 response，点矩形中心。
+    // 默认名「新项目」已填好，图标 enabled，点击即派发 ProjectCreate。
+    let pos = ctx.read_response(egui::Id::new("project-create-icon")).expect("new project icon must render").rect.center();
     for pressed in [true, false] {
         let mut output = ctx.run_ui(egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024., 768.))),
@@ -973,14 +990,15 @@ fn toolbar_terminal_entry_opens_first_class_terminal_page_and_back_restores_proj
     let (mut app, ctx) = app(t.path(), Mode::Local);
     go_to_projects(&mut app, &ctx);
     let projects = rendered_text(&render(&mut app, &ctx));
-    assert!(projects.contains("新建项目"), "projects page must be open first: {projects}");
+    // 新建入口改为图标后（无文本形状），项目页标记改用左栏名称输入框的 hint。
+    assert!(projects.contains("项目名称"), "projects page must be open first: {projects}");
     click_label(&mut app, &ctx, "终端");
     let terminal = rendered_text(&render(&mut app, &ctx));
     assert!(terminal.contains("☁"), "toolbar 终端 must open the first-class terminal page: {terminal}");
-    assert!(!terminal.contains("新建项目"), "terminal page must be mutually exclusive with the project page: {terminal}");
+    assert!(!terminal.contains("项目名称"), "terminal page must be mutually exclusive with the project page: {terminal}");
     click_label(&mut app, &ctx, "项目");
     let restored = rendered_text(&render(&mut app, &ctx));
-    assert!(restored.contains("新建项目"), "returning from terminal must restore the project workflow: {restored}");
+    assert!(restored.contains("项目名称"), "returning from terminal must restore the project workflow: {restored}");
     // The diagnostics entry lives at the 待办 page bottom since the four-page IA.
     click_label(&mut app, &ctx, "待办");
     let todo = rendered_text(&render(&mut app, &ctx));
@@ -997,14 +1015,15 @@ fn terminal_round_trip_preserves_selected_project_detail() {
     wait(&mut app, |s| s.projects.len() == 1);
     go_to_projects(&mut app, &ctx);
     let detail = rendered_text(&render(&mut app, &ctx));
-    assert!(detail.contains("删除项目"), "the created project's detail page must be open first: {detail}");
+    // 删除入口移到左栏图标后，详情页标记改用头部渲染的项目名。
+    assert!(detail.contains("保留态项目"), "the created project's detail page must be open first: {detail}");
     click_label(&mut app, &ctx, "终端");
     let terminal = rendered_text(&render(&mut app, &ctx));
     assert!(terminal.contains("☁"), "terminal page must open over the project detail: {terminal}");
-    assert!(!terminal.contains("删除项目"), "terminal page must hide the project detail entirely: {terminal}");
+    assert!(!terminal.contains("保留态项目"), "terminal page must hide the project detail entirely: {terminal}");
     click_label(&mut app, &ctx, "项目");
     let restored = rendered_text(&render(&mut app, &ctx));
-    assert!(restored.contains("删除项目"), "returning must restore the selected project's detail page: {restored}");
+    assert!(restored.contains("保留态项目"), "returning must restore the selected project's detail page: {restored}");
     assert!(!restored.contains("☁"), "terminal page must be left after returning: {restored}");
 }
 
@@ -1017,10 +1036,10 @@ fn toolbar_project_tab_exits_diagnostics_back_to_projects() {
     app.set_diagnostics_for_test(true);
     let diagnostics = rendered_text(&render(&mut app, &ctx));
     assert!(diagnostics.contains("任务诊断"), "diagnostics mode must be open first: {diagnostics}");
-    assert!(!diagnostics.contains("新建项目"), "diagnostics must hide the novice project page: {diagnostics}");
+    assert!(!diagnostics.contains("项目名称"), "diagnostics must hide the novice project page: {diagnostics}");
     click_label(&mut app, &ctx, "项目");
     let restored = rendered_text(&render(&mut app, &ctx));
-    assert!(restored.contains("新建项目"), "项目 tab must return to the project workflow: {restored}");
+    assert!(restored.contains("项目名称"), "项目 tab must return to the project workflow: {restored}");
     assert!(!restored.contains("任务诊断"), "diagnostics must be closed by the 项目 tab: {restored}");
 }
 
@@ -1033,11 +1052,37 @@ fn delete_project_button_opens_confirmation_and_clears_the_project() {
     wait(&mut app, |s| s.projects.len() == 1);
     let id = app.snapshot().projects[0].id.clone();
     let root = std::path::PathBuf::from(&app.snapshot().projects[0].project_path);
-    // The delete entry is a compact button in the detail header (no scrolling).
-    click_label(&mut app, &ctx, "删除项目");
+    // 删除入口移到左栏图标（2026-12-29 用户反馈②）：点图标弹确认框。
+    // Modal 首帧只注册不绘制（egui Modal 坑），先渲染一帧再读文本。
+    let trash = ctx.read_response(egui::Id::new("project-delete-icon")).expect("delete icon must render").rect.center();
+    for pressed in [true, false] {
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(workbench_viewport()),
+            events: vec![
+                egui::Event::PointerMoved(trash),
+                egui::Event::PointerButton { pos: trash, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+            ],
+            ..Default::default()
+        }, |ui| { egui::CentralPanel::default().show(ui, |ui| app.show(ui)); });
+        out.textures_delta.clear();
+    }
     let modal = rendered_text(&render(&mut app, &ctx));
     assert!(modal.contains("暂停并删除"), "confirmation must offer pause-then-delete: {modal}");
     assert!(modal.contains("强制清空删除"), "confirmation must offer force-clear: {modal}");
+    click_label(&mut app, &ctx, "取消删除");
+    assert!(!rendered_text(&render(&mut app, &ctx)).contains("强制清空删除"), "cancel must close the modal");
+    // 点图标重新打开，再走完删除。
+    for pressed in [true, false] {
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(workbench_viewport()),
+            events: vec![
+                egui::Event::PointerMoved(trash),
+                egui::Event::PointerButton { pos: trash, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+            ],
+            ..Default::default()
+        }, |ui| { egui::CentralPanel::default().show(ui, |ui| app.show(ui)); });
+        out.textures_delta.clear();
+    }
     click_label(&mut app, &ctx, "暂停并删除");
     wait(&mut app, |s| s.projects.iter().all(|p| p.id != id));
     assert!(!root.exists(), "managed directory must be cleared after delete");

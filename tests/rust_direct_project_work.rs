@@ -915,7 +915,7 @@ fn project_switch_keeps_running_badge_and_returns_to_actual_body() {
     };
     let waiting=paint(&mut projects,2);
     assert!(waiting.contains("执行：已提交，等待模型响应"),"list must expose accepted request before first delta: {waiting}");
-    assert!(waiting.contains("已有项目任务执行中"),"another project must explain disabled submit honestly");
+    assert!(waiting.contains("任务执行中或结果未知"),"another project must explain disabled submit honestly: {waiting}");
     projects.apply_live(agentranch::core::service::LiveOutputEvent {request_id:71,project_id:id.clone(),output:agentranch::core::live_output::LiveOutput::Delta("actual project body".into()),received_at:Instant::now(),received_bytes:19,truncated:false});
     let other=paint(&mut projects,2);
     assert!(other.contains("执行：正在接收模型实际输出"));
@@ -1456,8 +1456,8 @@ fn project_page_reports_an_abandoned_task_and_names_the_next_step() {
     assert!(merged.contains("任务：已放弃，名额已释放"), "the list must not call an abandoned task running: {merged}");
     assert!(merged.contains("最终任务结果：已放弃"), "missing abandoned result: {merged}");
     assert!(merged.contains("回执提示：名额已释放；可直接提交继续未完成步骤（需等旧任务结束）"), "missing abandoned receipt guidance: {merged}");
-    assert!(merged.contains("现在做：点“提交项目”继续未完成步骤；若旧任务仍在 Worker 上，会等待其结束（最多 750 秒）"), "the page must name the recovery step: {merged}");
-    assert!(merged.contains("该任务已放弃或取消，Worker 名额已释放。提交会从第一个未完成步骤继续；若旧任务仍在 Worker 上运行，提交会被挡住并显示剩余等待时间（最多 750 秒）。"), "missing abandoned submit guidance: {merged}");
+    assert!(merged.contains("现在做：点“提交项目”从未完成步骤继续（旧任务未结束时最多等 750 秒）"), "the page must name the recovery step: {merged}");
+    assert!(merged.contains("该任务已放弃或取消，Worker 名额已释放；提交从未完成步骤继续（旧任务未结束时最多等 750 秒）。"), "missing abandoned submit guidance: {merged}");
     for stale in ["执行中", "结果未知", "名额保留", "放弃任务并释放名额", "请新建项目"] {
         assert!(!merged.contains(stale), "an abandoned page must not say {stale:?}: {merged}");
     }
@@ -1702,7 +1702,7 @@ fn guidance_document_card_is_single_without_losing_confirmation_control() {
     snapshot.projects[0].can_confirm = true;
     let (text, ctx) = paint_guidance(&snapshot, false);
     assert_eq!(text.iter().filter(|text| *text == "定稿设计文档").count(), 1, "duplicated card: {text:?}");
-    assert_eq!(text.iter().filter(|text| text.starts_with("UTF-8 .md / .txt")).count(), 1);
+    assert_eq!(text.iter().filter(|text| text.starts_with(".md / .txt ≤ 256 KiB")).count(), 1);
     for (selector, enabled) in [(format!("project:{id}:import"), false), (format!("project:{id}:confirm:1"), true)] {
         let button = ctx.read_response(eframe::egui::Id::unique(egui_id(&selector).value().wrapping_add(1))).expect("real document action remains registered");
         assert_eq!(button.enabled(), enabled, "gate changed for {selector}");
@@ -2009,6 +2009,10 @@ fn no_project_run_keeps_submit_enabled() {
     projects.selected = Some(id);
     let (text, enabled) = paint_projects(&mut projects, &snapshot);
     assert!(text.contains("Worker 已连接，可提交项目"), "first-submit guidance missing: {text}");
+    // 文字精简（2026-12-29 用户反馈③）：长句收成短句+悬停提示，页面不再整段铺开。
+    assert!(!text.contains("使用已确认的上传版本提交到当前 Worker"), "long submit copy must move to hover: {text}");
+    assert!(!text.contains("所有电脑名额已占用；提交项目会进入等待队列"), "occupied-slot long copy must be trimmed: {text}");
+    assert!(!text.contains("提交会从第一个未完成步骤继续；若旧任务仍在 Worker 上运行"), "resumable long copy must be trimmed: {text}");
     assert!(enabled, "first submission must remain enabled when no project run exists");
     service.stop();
 }

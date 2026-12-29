@@ -68,7 +68,7 @@ impl TodoPage {
         let mut nav = Vec::new();
         let mut open_project: Option<String> = None;
         let mut open_session: Option<String> = None;
-        components::page_header(ui, "待办", "什么在等我处理：先确认，再解阻，最后看排队与会话事件。");
+        components::page_header(ui, "待办", "先确认，再解阻；排队与会话事件靠后。");
         for (group, label, empty_copy) in [
             (TodoGroup::Confirm, "需要您确认", "当前没有需要您确认的事项。"),
             (TodoGroup::Blocked, "被阻塞", "当前没有被阻塞的项目。"),

@@ -218,9 +218,12 @@ fn unattended_gui_reaches_admitted_deliverable() {
         "real provisioning must pass preflight: {:?}", app.snapshot().gateways);
 
     // 2) Create the project: type the name into the project-name field, click the
-    //    rail "新建项目".
+    //    rail plus icon (painter-drawn, no text shape; read back by fixed id).
     focus_field_and_type(&mut app, &ctx, "项目名称", "GUI 自动回归");
-    assert!(click_label(&mut app, &ctx, "新建项目"), "new-project button present");
+    let plus = ctx.read_response(egui::Id::new("project-create-icon"))
+        .unwrap_or_else(|| panic!("new-project icon must render"))
+        .rect.center();
+    click_pos(&mut app, &ctx, plus);
     assert!(wait_snapshot(&mut app, &ctx, 30, |s| !s.projects.is_empty()), "project created from the GUI");
     let project_id = app.snapshot().projects[0].id.clone();
 

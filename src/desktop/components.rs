@@ -73,3 +73,48 @@ pub(crate) fn exec_line(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) 
         content(ui);
     });
 }
+
+/// Painter-drawn sidebar icons. egui's bundled fonts lack glyphs like ✚, so
+/// the text version rendered blank on the real app (user feedback 2026-12-29);
+/// stroking the icon directly has no font dependency and keeps the stroke
+/// weight consistent. Same approach as the rail icon round: `Ui::interact` +
+/// painter, never a Button (Button's padding/min-size fights small glyphs).
+pub(crate) enum IconKind {
+    /// Plus sign: create a new project.
+    Plus,
+    /// Trash can: delete the selected project.
+    Trash,
+}
+
+/// Fixed-`id_salt` click target in a 26×26 box; the caller dispatches on
+/// `response.clicked()` and also gates it with its own `enabled` (a disabled
+/// icon only dims, the hover text still explains what it would do).
+pub(crate) fn icon_button(ui: &mut egui::Ui, id_salt: &str, kind: IconKind, enabled: bool, tooltip: &str) -> egui::Response {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(26., 26.), egui::Sense::hover());
+    let response = ui.interact(rect, egui::Id::new(id_salt), egui::Sense::click()).on_hover_text(tooltip);
+    let stroke = if enabled {
+        egui::Stroke::new(1.8, ui.style().interact(&response).text_color())
+    } else {
+        egui::Stroke::new(1.8, theme::MUTED.gamma_multiply(0.55))
+    };
+    let painter = ui.painter();
+    match kind {
+        IconKind::Plus => {
+            let center = rect.center();
+            let radius = 6.;
+            painter.line_segment([center - egui::vec2(radius, 0.), center + egui::vec2(radius, 0.)], stroke);
+            painter.line_segment([center - egui::vec2(0., radius), center + egui::vec2(0., radius)], stroke);
+        }
+        IconKind::Trash => {
+            // 提手 + 盖板 + 桶身 + 两道内筋：五笔一个可辨识的垃圾桶。
+            let (top, bottom, left, right) = (rect.top(), rect.bottom(), rect.left(), rect.right());
+            let cx = rect.center().x;
+            painter.line_segment([egui::pos2(cx - 3., top + 4.), egui::pos2(cx + 3., top + 4.)], stroke);
+            painter.line_segment([egui::pos2(left + 4., top + 7.), egui::pos2(right - 4., top + 7.)], stroke);
+            painter.rect_stroke(egui::Rect::from_min_max(egui::pos2(left + 6., top + 9.), egui::pos2(right - 6., bottom - 3.)), 2., stroke, egui::StrokeKind::Outside);
+            painter.line_segment([egui::pos2(cx - 2.5, top + 12.), egui::pos2(cx - 2.5, bottom - 6.)], stroke);
+            painter.line_segment([egui::pos2(cx + 2.5, top + 12.), egui::pos2(cx + 2.5, bottom - 6.)], stroke);
+        }
+    }
+    response
+}
