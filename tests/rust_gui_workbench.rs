@@ -1434,6 +1434,76 @@ fn wizard_page_rasterizes_to_inspectable_png_when_requested() {
         write_png(&out_path, &img).expect("write settings png");
         println!("PNG written: {out_path}; settings step {steps}");
     }
+    // 欢迎页（AR_WELCOME_PNG_OUT）：「其他页面依次推理」的剩余目视面。
+    if let Some(out_path) = std::env::var("AR_WELCOME_PNG_OUT").ok() {
+        let t = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = fixture(&t.path().join("state"), Mode::Local);
+        dismiss_first_launch_settings(&mut app, &ctx);
+        let output = render(&mut app, &ctx);
+        let viewport = workbench_viewport();
+        let img = rasterize_output(&output, viewport.width() as usize, viewport.height() as usize);
+        write_png(&out_path, &img).expect("write welcome png");
+        println!("PNG written: {out_path}; welcome page");
+    }
+    // 终端页（AR_TERMINAL_PNG_OUT）：空会话态。
+    if let Some(out_path) = std::env::var("AR_TERMINAL_PNG_OUT").ok() {
+        let t = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = fixture(&t.path().join("state"), Mode::Local);
+        dismiss_first_launch_settings(&mut app, &ctx);
+        app.set_page_for_test(desktop::Page::Terminal);
+        let output = render(&mut app, &ctx);
+        let viewport = workbench_viewport();
+        let img = rasterize_output(&output, viewport.width() as usize, viewport.height() as usize);
+        write_png(&out_path, &img).expect("write terminal png");
+        println!("PNG written: {out_path}; terminal page");
+    }
+    // 技能页（AR_SKILLS_PNG_OUT）。
+    if let Some(out_path) = std::env::var("AR_SKILLS_PNG_OUT").ok() {
+        let t = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = fixture(&t.path().join("state"), Mode::Local);
+        dismiss_first_launch_settings(&mut app, &ctx);
+        app.set_page_for_test(desktop::Page::Skills);
+        let output = render(&mut app, &ctx);
+        let viewport = workbench_viewport();
+        let img = rasterize_output(&output, viewport.width() as usize, viewport.height() as usize);
+        write_png(&out_path, &img).expect("write skills png");
+        println!("PNG written: {out_path}; skills page");
+    }
+    // 任务诊断放弃输入（AR_ABANDON_PNG_OUT）：本轮 fe4d0c4 刚改的视图，目视核对面。
+    if let Some(out_path) = std::env::var("AR_ABANDON_PNG_OUT").ok() {
+        let ctx = egui::Context::default();
+        let mut app = b6_app(&ctx);
+        dismiss_first_launch_settings(&mut app, &ctx);
+        let mut run = b6_run("pinned-project", "running");
+        run.can_abandon = true;
+        let mut state = b6_snapshot(vec![]);
+        state.runs.push(run);
+        app.set_snapshot_for_test(state);
+        app.set_diagnostics_for_test(true);
+        click_label(&mut app, &ctx, "project-work-v1\nrunning  第 1 次\nrun-running");
+        click_label(&mut app, &ctx, "放弃任务…");
+        let output = render(&mut app, &ctx);
+        let viewport = workbench_viewport();
+        let img = rasterize_output(&output, viewport.width() as usize, viewport.height() as usize);
+        write_png(&out_path, &img).expect("write abandon png");
+        println!("PNG written: {out_path}; abandon reason view");
+    }
+    // 项目诊断 config 区（AR_CONFIG_PNG_OUT）：本轮 fe4d0c4 刚改的视图。
+    if let Some(out_path) = std::env::var("AR_CONFIG_PNG_OUT").ok() {
+        let t = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = fixture(&t.path().join("state"), Mode::Local);
+        dismiss_first_launch_settings(&mut app, &ctx);
+        app.send("create".into(), UiCommand::ProjectCreate { name: "输入观感".into() });
+        go_to_projects(&mut app, &ctx);
+        wait(&mut app, |s| s.projects.len() == 1);
+        expand_project_directories(&mut app, &ctx);
+        click_label(&mut app, &ctx, "执行依赖配置");
+        let output = render(&mut app, &ctx);
+        let viewport = workbench_viewport();
+        let img = rasterize_output(&output, viewport.width() as usize, viewport.height() as usize);
+        write_png(&out_path, &img).expect("write config png");
+        println!("PNG written: {out_path}; config section");
+    }
     let Some(out_path) = std::env::var("AR_WIZARD_PNG_OUT").ok() else { return };
     let t = tempfile::tempdir().unwrap();
     let (mut app, ctx) = app(&t.path().join("state"), Mode::Local);
