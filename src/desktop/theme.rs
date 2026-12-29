@@ -67,7 +67,7 @@ pub(crate) fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
 }
 
 /// Compact status pill used for the live stage and terminal result.
-pub(crate) fn pill(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
+pub(crate) fn pill(ui: &mut egui::Ui, text: &str, color: egui::Color32) -> egui::Response {
     egui::Frame::new()
         .fill(color.gamma_multiply(0.18))
         .stroke(egui::Stroke::new(1., color.gamma_multiply(0.55)))
@@ -75,5 +75,6 @@ pub(crate) fn pill(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
         .inner_margin(egui::Margin::symmetric(10, 4))
         .show(ui, |ui| {
             ui.label(egui::RichText::new(text).color(color).strong());
-        });
+        })
+        .response
 }

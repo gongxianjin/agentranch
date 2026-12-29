@@ -203,10 +203,10 @@ fn unattended_gui_reaches_admitted_deliverable() {
     // design); open the wizard the way a user does.
     let initial = rendered(&mut app, &ctx);
     assert!(!initial.contains("连接 Linux Worker"), "restored settings do not auto-open the modal");
-    if !initial.contains("连接设置") {
-        panic!("status bar must offer 连接设置 when not yet connected: {initial}");
+    if !initial.contains("设置") {
+        panic!("status bar must offer 设置 when not yet connected: {initial}");
     }
-    assert!(click_label(&mut app, &ctx, "连接设置"), "open settings button reachable");
+    assert!(click_label(&mut app, &ctx, "设置"), "open settings button reachable");
     let modal = rendered(&mut app, &ctx);
     assert!(modal.contains("连接 Linux Worker"), "settings modal opens");
     assert!(modal.contains("模型配置"), "opens on the model page");

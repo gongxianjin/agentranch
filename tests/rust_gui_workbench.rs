@@ -99,21 +99,33 @@ fn immersive_mode_hides_toolbar_and_rail_until_restore_is_clicked() {
     let t = tempfile::tempdir().unwrap();
     let (mut app, ctx) = app(t.path(), Mode::Local);
     let text = rendered_text(&render(&mut app, &ctx));
-    assert!(text.contains("agentranch 工作台"), "toolbar starts visible: {text}");
+    assert!(text.contains("agentranch"), "toolbar starts visible: {text}");
     assert!(text.contains("本地 shell 与远程 Worker 终端共用同一渲染器"), "terminal rail starts visible: {text}");
     assert!(text.contains("节点与依赖"), "bottom status strip starts visible: {text}");
 
-    click_label(&mut app, &ctx, "沉浸模式");
+    click_label(&mut app, &ctx, "沉浸");
     let text = rendered_text(&render(&mut app, &ctx));
-    assert!(!text.contains("agentranch 工作台"), "toolbar must hide in immersive mode: {text}");
+    assert!(!text.contains("agentranch"), "toolbar must hide in immersive mode: {text}");
     assert!(!text.contains("本地 shell 与远程 Worker 终端共用同一渲染器"), "terminal rail must hide in immersive mode: {text}");
     assert!(!text.contains("节点与依赖"), "bottom status strip must hide too: {text}");
     assert!(text.contains("显示界面"), "a mouse-reachable restore control must remain: {text}");
 
     click_label(&mut app, &ctx, "显示界面");
     let text = rendered_text(&render(&mut app, &ctx));
-    assert!(text.contains("agentranch 工作台"), "toolbar must come back after restore: {text}");
+    assert!(text.contains("agentranch"), "toolbar must come back after restore: {text}");
     assert!(text.contains("本地 shell 与远程 Worker 终端共用同一渲染器"), "rail must come back after restore: {text}");
+}
+
+// 用户 bug 实测 2026-12-29：沉浸模式只应隐藏顶栏和左栏，不能连「没有终端
+// 可看」的指引一起吞掉——无活动 tab 时中央区不能是一块全黑。
+#[test]
+fn immersive_mode_without_open_terminal_still_shows_guidance() {
+    let t = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = app(t.path(), Mode::Local);
+    click_label(&mut app, &ctx, "沉浸");
+    let text = rendered_text(&render(&mut app, &ctx));
+    assert!(text.contains("显示界面"), "restore control stays reachable: {text}");
+    assert!(text.contains("没有打开的终端"), "immersive mode with no terminal must still guide the user instead of a black pane: {text}");
 }
 
 // 四页 IA：默认启动落在终端页（日常主入口）；项目工作流仍是设计文档驱动，
@@ -403,7 +415,7 @@ fn real_service_ui_actions_retain_unknown_sum_until_owner_admission() {
     let (mut app, ctx) = app(t.path(), Mode::Local);
     assert_eq!(app.snapshot().readiness, Readiness::NotStarted);
     let output = render(&mut app, &ctx);
-    assert!(rendered_text(&output).contains("本地体验"), "local mode must be visible before startup");
+    assert!(rendered_text(&output).contains("● 本地"), "local mode must be visible before startup");
     app.send("start".into(), UiCommand::StartLocal);
     assert_eq!(app.pending_count(), 1);
     wait(&mut app, |s| s.readiness == Readiness::Ready);
@@ -968,7 +980,7 @@ fn fleet_rows_show_each_worker_usage_and_current_project() {
     assert!(!text.contains("占用中（1 个名额）"), "fleet rows must move out of the main screen: {text}");
     // 首启弹窗（空 model base_url 自动打开）会挡住工具栏点击，先关掉再点。
     dismiss_first_launch_settings(&mut app, &ctx);
-    click_label(&mut app, &ctx, "连接设置");
+    click_label(&mut app, &ctx, "设置");
     // egui::Modal 首帧只注册不绘制内容，暖几帧后才能断言弹窗文本。
     for _ in 0..3 { render(&mut app, &ctx); }
     let modal = rendered_text(&render(&mut app, &ctx));

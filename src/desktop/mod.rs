@@ -501,6 +501,13 @@ impl Workbench {
                     self.onboarding_failure = None;
                     self.onboarding_form_open = false;
                     self.onboarding_reprepare_requested = false;
+                    // 凭据恢复（用户实测 bug 2026-12-29）：提交时内存密码按防泄漏
+                    // 约定立即清空，但保存配置已把明文写入本机 SQLite；成功回执
+                    // 落地时从配置库重载 Worker 列表，远程终端才能零表单直连。
+                    // 失败路径不清库、照旧要求重填（见 Err 分支）。
+                    if let Ok(Some(saved)) = self.connection_settings_store.load() {
+                        self.configured_workers = saved.workers;
+                    }
                 }
                 if let Some(id) = value.get("id").and_then(|v| v.as_str()) { self.selected = Some(id.into()); self.projects.selected = Some(id.into()); }
                 let safe_detail = if is_provision {
@@ -771,46 +778,55 @@ impl Workbench {
         // 非诊断模式、终端页可进入；恢复走中央区的「显示界面」按钮。
         let hide_chrome = self.chrome_hidden && !self.diagnostics && matches!(self.page, Page::Terminal);
         if !hide_chrome {
-        egui::Panel::top("mode-toolbar").frame(egui::Frame::new().fill(theme::CARD_BG).stroke(egui::Stroke::new(1., theme::CARD_STROKE)).inner_margin(egui::Margin::symmetric(18, 12))).show(ui, |ui| {
+        egui::Panel::top("mode-toolbar").frame(egui::Frame::new().fill(theme::CARD_BG).stroke(egui::Stroke::new(1., theme::CARD_STROKE)).inner_margin(egui::Margin::symmetric(12, 6))).show(ui, |ui| {
+            // 紧凑单行顶栏（用户反馈 2026-12-29：原两行大标题字太多，全部精简）：
+            // 品牌 + 页面导航 + 状态点（悬停看全称），右侧动作只剩「设置」「沉浸」✕。
             ui.horizontal(|ui| {
-                egui::Frame::new().fill(theme::BRAND).corner_radius(egui::CornerRadius::same(8)).inner_margin(egui::Margin::symmetric(9, 5)).show(ui, |ui| {
-                    ui.label(RichText::new("A").color(egui::Color32::WHITE).size(18.).strong());
+                egui::Frame::new().fill(theme::BRAND).corner_radius(egui::CornerRadius::same(6)).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
+                    ui.label(RichText::new("A").color(egui::Color32::WHITE).size(13.).strong());
                 });
-                ui.vertical(|ui| {
-                    ui.label(RichText::new("agentranch 工作台").color(theme::TEXT).size(18.).strong());
-                    ui.label(RichText::new(if self.diagnostics { "本地诊断 · 工程细节".to_owned() } else { match self.page { Page::Terminal => "终端 · 本地 shell 与远程 Worker 终端".to_owned(), Page::Projects => "项目工作流 · 新建 → 确认 → 提交 → 结果".to_owned(), Page::Todo => "待办 · 需要您处理的事项".to_owned(), Page::Skills => "技能".to_owned() } }).color(theme::MUTED).size(12.));
-                });
-                ui.add_space(10.);
-                theme::pill(ui, if snapshot.mode == Mode::Local { "本地体验" } else { "真实模式" }, if snapshot.mode == Mode::Local { theme::WARN } else { theme::OK_GREEN });
-                theme::pill(ui, &format!("服务：{}", if self.diagnostics { readiness(&snapshot.readiness) } else if snapshot.running { "后台运行" } else { "已停止" }), if snapshot.running { theme::OK_GREEN } else { theme::MUTED });
-                theme::pill(ui, &format!("等待回执：{}", self.pending_count()), if self.pending_count() > 0 { theme::WARN } else { theme::MUTED });
+                ui.label(RichText::new("agentranch").color(theme::TEXT).size(13.).strong());
+                ui.add_space(6.);
+                for (label, page) in PAGE_LABELS.iter() {
+                    let selected = std::mem::discriminant(&self.page) == std::mem::discriminant(page);
+                    if ui.selectable_label(selected, RichText::new(*label).color(if selected { theme::TEXT } else { theme::MUTED }).strong()).clicked() {
+                        self.page = *page; self.diagnostics = false; self.project_diagnostics = false;
+                    }
+                }
+                ui.add_space(6.);
+                theme::pill(ui, if snapshot.mode == Mode::Local { "● 本地" } else { "● 真实" }, if snapshot.mode == Mode::Local { theme::WARN } else { theme::OK_GREEN });
+                if self.diagnostics {
+                    theme::pill(ui, &format!("服务：{}", readiness(&snapshot.readiness)), if snapshot.running { theme::OK_GREEN } else { theme::MUTED });
+                } else {
+                    let (dot, tone, state) = if snapshot.running { ("●", theme::OK_GREEN, "后台运行") } else { ("○", theme::MUTED, "已停止") };
+                    ui.label(RichText::new(dot).color(tone)).on_hover_text(format!("服务：{state}"));
+                }
+                let pending = self.pending_count();
+                if pending > 0 {
+                    theme::pill(ui, &format!("回执 {pending}"), theme::WARN).on_hover_text(format!("等待回执：{pending}"));
+                }
                 // 方案 A（2026-12-28 用户裁定）：Worker 状态收成顶栏一个短状态点；
                 // 完整状态、机群行与指导文案都在连接设置弹窗里（render_worker_status_section）。
                 if !self.diagnostics && snapshot.mode == Mode::Real {
                     let (chip_copy, chip_tone) = self.worker_chip(&snapshot);
                     theme::pill(ui, chip_copy, chip_tone);
-                    if ui.button("连接设置").clicked() { self.reopen_onboarding_form(); }
+                    if ui.small_button("设置").clicked() { self.reopen_onboarding_form(); }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // 沉浸模式入口（用户需求 2026-12-28）：一键藏起顶栏 + 底部
-                    // 状态条 + 终端 rail。只在终端页显示，避免其他页面隐藏后
-                    // 失去导航。
-                    if !self.diagnostics && matches!(self.page, Page::Terminal) && ui.button("沉浸模式").clicked() {
+                    // 沉浸入口（用户需求 2026-12-28）：一键藏起顶栏 + 底部状态条
+                    // + 终端 rail。只在终端页显示，避免其他页面隐藏后失去导航。
+                    if !self.diagnostics && matches!(self.page, Page::Terminal) && ui.small_button("沉浸").clicked() {
                         self.chrome_hidden = true;
                     }
-                    if ui.button("关闭工作台").clicked() {
+                    if ui.small_button("×").on_hover_text("关闭工作台").clicked() {
                         if snapshot.unfinished > 0 || self.pending_count() > 0 { self.request_close_confirmation(snapshot.unfinished); }
                         else { self.begin_close(exit_status::CloseReason::Normal, snapshot.unfinished); }
-                    }
-                    for (label, page) in PAGE_LABELS.iter().rev() {
-                        if ui.button(*label).clicked() { self.page = *page; self.diagnostics = false; self.project_diagnostics = false; }
                     }
                     if self.diagnostics && snapshot.mode == Mode::Local {
                         self.button(ui, "启动本地体验", matches!(snapshot.readiness, Readiness::NotStarted | Readiness::NotReady), "start".into(), UiCommand::StartLocal);
                     }
                 });
             });
-            if !self.diagnostics && snapshot.mode == Mode::Local { ui.small("本地体验仅用于可选诊断；项目真实执行不会回退到模拟 AO / Reason / 模型。"); }
             if self.diagnostics { ui.small(format!("状态目录：{}", self.state_dir)); }
             if let Some(notice) = &self.notice { ui.strong(RichText::new(notice).color(theme::WARN)); }
         });
@@ -1080,7 +1096,7 @@ impl Workbench {
         });
         match &state {
             OnboardingUiState::NotStarted => {
-                ui.small("尚未连接 Worker；打开“连接设置”填写信息，准备完成后才能提交项目。");
+                ui.small("尚未连接 Worker；打开“设置”填写信息，准备完成后才能提交项目。");
             }
             OnboardingUiState::InputCorrection(_) => {
                 // 输入错误已由弹窗上方的红色提示展示（render_connection_settings）。

@@ -333,7 +333,7 @@ struct RemoteBarInfo<'a> {
 /// label 可读（远程 {host}）。密码为空时失败并把原因写给操作者。
 pub fn remote_shell_spec(worker: &ConfiguredWorker, known_hosts: String) -> Result<SessionSpec, String> {
     if worker.password.is_empty() {
-        return Err(format!("Worker {} 密码为空；请先在连接设置里重新填写并保存。", worker.host.trim()));
+        return Err(format!("Worker {} 密码为空；请在“设置”里重新填写并保存。", worker.host.trim()));
     }
     Ok(SessionSpec {
         label: format!("远程 {}", worker.host.trim()),
@@ -465,7 +465,7 @@ impl TerminalPage {
             // 零表单远程终端：直连第一个已配置 Worker 的登录 shell（快捷键口径；
             // 逐台主机走下方主机行）。
             if ui.button("＋ 远程终端").clicked() {
-                let first = active_workers.first().copied().ok_or_else(|| "先在连接设置里配置 Worker。".to_owned());
+                let first = active_workers.first().copied().ok_or_else(|| "先在“设置”里配置 Worker。".to_owned());
                 match first.and_then(|worker| self.start_remote_shell_for(sessions, snapshot, state_dir, worker)) {
                     Ok(session_id) => {
                         self.error = None;
@@ -649,7 +649,11 @@ impl TerminalPage {
             });
         }
         let Some(active) = self.active.clone() else {
-            if !chrome_hidden {
+            if chrome_hidden {
+                // 沉浸模式只隐藏顶栏和左栏；左栏不可见时「点左侧」指引不成立，
+                // 必须仍给一条出路（用户实测 bug 2026-12-29：否则中央全黑）。
+                ui.label(RichText::new("没有打开的终端。点右上“显示界面”返回完整界面，再从左侧新建终端。").color(theme::MUTED));
+            } else {
                 ui.label(RichText::new("点左侧“＋ 新建终端”打开本地 shell；或“＋ 远程终端”连到 Worker。").color(theme::MUTED));
             }
             return;
@@ -783,7 +787,7 @@ impl TerminalPage {
                 matches!(sessions.set_password(session_id, worker.password.trim()), Ok(()))
             }
             _ => {
-                self.error = Some("连接设置里没有该 Worker 的密码；请先在连接设置填写并保存，再查询/重连。".into());
+                self.error = Some("“设置”里没有该 Worker 的密码；请先在“设置”填写并保存，再查询/重连。".into());
                 false
             }
         }

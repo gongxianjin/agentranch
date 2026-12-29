@@ -41,7 +41,7 @@ fn rendered(app: &mut desktop::Workbench, context: &egui::Context) -> String {
 }
 
 fn open_settings(app: &mut desktop::Workbench, context: &egui::Context) {
-    if !app.onboarding_form_open_for_test() { click_label(app, context, "连接设置"); }
+    if !app.onboarding_form_open_for_test() { click_label(app, context, "设置"); }
     for _ in 0..3 { frame(app, context, vec![]); }
 }
 
@@ -118,7 +118,7 @@ fn first_real_workbench_opens_settings_with_model_and_worker_sections_without_st
     assert!(workbench.snapshot().gateways.is_empty());
     click_label(&mut workbench, &context, "关闭设置");
     assert!(!rendered(&mut workbench, &context).contains("连接 Linux Worker"));
-    click_label(&mut workbench, &context, "连接设置");
+    click_label(&mut workbench, &context, "设置");
     assert!(rendered(&mut workbench, &context).contains("连接 Linux Worker"));
     assert!(rendered(&mut workbench, &context).contains("模型服务地址"), "reopening starts on the model page again");
     click_label(&mut workbench, &context, "关闭设置");
@@ -744,7 +744,7 @@ fn expired_session_credentials_are_not_submit_ready() {
     // 方案 A（2026-12-28 用户裁定）：主界面只有顶栏状态点短词；完整状态与指导在弹窗里。
     assert!(text.contains("需重新认证"), "toolbar chip must flag expired credentials: {text}");
     assert!(!text.contains("会话凭据已超时，需要重新准备 Worker"), "long status copy must move into the modal: {text}");
-    assert!(text.contains("连接设置"), "expired credentials must offer explicit reauthentication: {text}");
+    assert!(text.contains("设置"), "expired credentials must offer explicit reauthentication: {text}");
     assert!(!text.contains("连接 Linux Worker"), "expired session must not automatically cover the workflow");
     open_settings(&mut workbench, &context);
     let modal = rendered(&mut workbench, &context);
@@ -862,7 +862,7 @@ fn worker_status_collapses_into_toolbar_chip_and_connection_modal() {
     dismiss_first_launch_settings(&mut workbench, &context);
     let main = rendered(&mut workbench, &context);
     assert!(main.contains("已连接"), "toolbar chip must show the connection state: {main}");
-    assert!(main.contains("连接设置"), "toolbar must keep the settings entry: {main}");
+    assert!(main.contains("设置"), "toolbar must keep the settings entry: {main}");
     assert!(!main.contains("Worker："), "the second worker row must be gone from the main screen: {main}");
     assert!(!main.contains("下一步：新建项目或导入 design.md"), "guidance must move into the modal: {main}");
     assert!(!main.contains("空闲"), "fleet rows must move into the modal: {main}");
@@ -904,6 +904,38 @@ fn secret_fields_clear_after_accepted_submit_and_failure_receipt() {
         assert!(!visible.contains("synthetic-token"), "token leaked: {visible}");
     }
     assert!(text.contains("准备失败"), "failure receipt must render after the fields clear: {text}");
+}
+
+#[test]
+fn accepted_provision_receipt_restores_worker_password_for_remote_terminal() {
+    // Bug（用户实测 2026-12-29）：提交「自动准备并连接 Worker」后内存密码按防泄漏
+    // 约定立即清空，但连接设置已把明文存入本机 SQLite；成功回执落地时必须从
+    // 配置库重载 Worker 列表，否则「＋ 远程终端」和主机行永远报「密码为空」。
+    // 失败路径不受影响（secret_fields_clear_after_accepted_submit_and_failure_receipt 继续钉住）。
+    let context = egui::Context::default();
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(AtomicBool::new(false));
+    let mut workbench = app_with_failure_provisioner(&context, entered.clone(), release.clone());
+    valid_onboarding_fields(&mut workbench);
+    open_settings(&mut workbench, &context);
+    click_label(&mut workbench, &context, "自动准备并连接 Worker");
+    assert!(workbench.onboarding_secrets_empty_for_test(), "precondition: accepted submit clears secrets immediately");
+    // Provision 成功回执落地（真实链路由 service 送回；测试注入同一入口 record_result）。
+    workbench.inject_receipt_for_test(serde_json::json!({
+        "state": "worker_preflight",
+        "preflight": true,
+        "remote_verified": false,
+        "worker_id": "worker-a",
+    }));
+    let workers = workbench.configured_workers_for_test();
+    assert_eq!(workers.len(), 1, "reload must not change the worker count");
+    assert_eq!(workers[0].3, "synthetic-password", "success receipt must restore the saved password from the connection settings store so remote terminals can start");
+    // 操作者可见结果：终端页「＋ 远程终端」不再报「密码为空」。
+    click_label(&mut workbench, &context, "＋ 远程终端");
+    let text = rendered(&mut workbench, &context);
+    assert!(!text.contains("密码为空"), "remote terminal must start after a successful provision: {text}");
+    release.store(true, Ordering::Release);
+    entered.wait();
 }
 
 #[test]
@@ -1006,7 +1038,7 @@ fn novice_onboarding_starts_with_unstarted_status_card() {
     let mut workbench = app(&context);
     let text = rendered(&mut workbench, &context);
     assert!(text.contains("未开始"), "initial onboarding state missing: {text}");
-    assert!(text.contains("打开“连接设置”填写信息"), "initial onboarding guidance missing: {text}");
+    assert!(text.contains("打开“设置”填写信息"), "initial onboarding guidance missing: {text}");
 }
 
 #[test]

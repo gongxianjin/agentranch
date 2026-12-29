@@ -104,7 +104,7 @@ fn remote_terminal_without_worker_reports_visibly() {
     let (mut app, ctx) = app(t.path(), Mode::Local);
     click_label(&mut app, &ctx, "＋ 远程终端");
     let text = rendered_text(&render(&mut app, &ctx));
-    assert!(text.contains("先在连接设置"), "missing-worker click must surface the reason: {text}");
+    assert!(text.contains("先在“设置”"), "missing-worker click must surface the reason: {text}");
 }
 
 /// 零表单远程会话的 SessionSpec：登录 shell（claude 等工具在其 PATH 里）、
