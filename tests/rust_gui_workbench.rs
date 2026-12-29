@@ -688,6 +688,19 @@ fn diagnostics_config_path_input_is_roomy() {
     eprintln!("DEBUG config rect {rect:?}");
     assert!(rect.height() >= 39., "diagnostics config path input must be roomy, not a default strip: {rect:?}");
 }
+// 文字精简盘点（2026-12-29）唯一候选：技能页底部 changelog 式导航说明
+// （「入口保留/直达此页」是开发者措辞，对用户无操作价值），必须收短。
+#[test]
+fn skills_page_footer_copy_is_trimmed() {
+    let t = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = app(&t.path().join("state"), Mode::Local);
+    dismiss_first_launch_settings(&mut app, &ctx);
+    app.set_page_for_test(desktop::Page::Skills);
+    let text = rendered_text(&render(&mut app, &ctx));
+    assert!(text.contains("技能导入、列表与绑定。"), "skills footer must keep the functional line: {text}");
+    assert!(!text.contains("左栏入口保留"), "skills footer must drop changelog-speak navigation note: {text}");
+    assert!(!text.contains("直达此页"), "skills footer must drop changelog-speak navigation note: {text}");
+}
 // A dropped file must become an explicit import action, never an automatic
 // import/confirmation or a sample dispatch. File content still comes from core.
 #[test]
@@ -1532,6 +1545,111 @@ fn wizard_page_rasterizes_to_inspectable_png_when_requested() {
         let mut texts: Vec<_> = texts.into_iter().filter(|(pos, _)| pos.y >= 430. && pos.y <= 950.).collect();
         texts.sort_by_key(|(pos, _)| (pos.y as i32, pos.x as i32));
         for (pos, text) in texts { println!("text@({:.0},{:.0}) {text:?}", pos.x, pos.y); }
+    }
+}
+
+// 「文字精简」与「选框左侧」的系统性盘点（2026-12-29）：一个 env 门控测试遍历
+// 全部界面面，把每面可见文本按 (y,x) 排序写出文件，供逐字审查冗余文案与对齐。
+// 设 AR_TEXT_DUMP_DIR 才生效，平时零开销。
+#[test]
+fn text_inventory_when_requested() {
+    let Some(dir) = std::env::var("AR_TEXT_DUMP_DIR").ok() else { return };
+    std::fs::create_dir_all(&dir).unwrap();
+    fn dump(app: &mut desktop::Workbench, ctx: &egui::Context, dir: &str, face: &str) {
+        let output = render(app, ctx);
+        fn walk(shape: &egui::epaint::Shape, out: &mut Vec<(egui::Pos2, String)>) {
+            match shape {
+                egui::epaint::Shape::Vec(list) => for s in list { walk(s, out); }
+                egui::epaint::Shape::Text(t) => out.push((t.pos, t.galley.job.text.clone())),
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for clipped in &output.shapes { walk(&clipped.shape, &mut texts); }
+        texts.retain(|(_, t)| !t.trim().is_empty());
+        texts.sort_by_key(|(pos, _)| (pos.y as i32, pos.x as i32));
+        let body: String = texts.iter().map(|(p, t)| format!("{:6.0} {:6.0} {}\n", p.y, p.x, t.replace('\n', " ⏎ "))).collect();
+        std::fs::write(format!("{dir}/{face}.txt"), body).unwrap();
+        println!("dumped {face}: {} lines", texts.len());
+    }
+    // 欢迎页 / 终端页 / 技能页 / 待办页（同一 Local 应用顺序切页）。
+    let t = tempfile::tempdir().unwrap();
+    {
+        let (mut app, ctx) = app(&t.path().join("state"), Mode::Local);
+        dismiss_first_launch_settings(&mut app, &ctx);
+        dump(&mut app, &ctx, &dir, "welcome");
+        app.set_page_for_test(desktop::Page::Terminal);
+        dump(&mut app, &ctx, &dir, "terminal");
+        app.set_page_for_test(desktop::Page::Skills);
+        dump(&mut app, &ctx, &dir, "skills");
+        app.set_page_for_test(desktop::Page::Todo);
+        dump(&mut app, &ctx, &dir, "todo");
+    }
+    // 新建项目四页向导。
+    {
+        let (mut app, ctx) = app(&t.path().join("state-wizard"), Mode::Local);
+        dismiss_first_launch_settings(&mut app, &ctx);
+        app.send("create".into(), UiCommand::ProjectCreate { name: "盘点".into() });
+        go_to_projects(&mut app, &ctx);
+        wait(&mut app, |s| s.projects.len() == 1);
+        dump(&mut app, &ctx, &dir, "wizard-page0");
+        for page in 1..=3usize {
+            click_label(&mut app, &ctx, "下一步 ›");
+            dump(&mut app, &ctx, &dir, &format!("wizard-page{page}"));
+        }
+    }
+    // 设置向导：模型页 0 / Worker 页 1 / 汇总页 5。
+    for steps in [0usize, 1, 5] {
+        let t = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = app(&t.path().join("state"), Mode::Real);
+        for _ in 0..4 { let _ = render(&mut app, &ctx); }
+        for _ in 0..steps { click_label(&mut app, &ctx, "下一步"); }
+        dump(&mut app, &ctx, &dir, &format!("settings-step{steps}"));
+    }
+    // 删除确认弹框。
+    {
+        let (mut app, ctx) = app(&t.path().join("state-del"), Mode::Local);
+        dismiss_first_launch_settings(&mut app, &ctx);
+        app.send("create".into(), UiCommand::ProjectCreate { name: "盘点".into() });
+        go_to_projects(&mut app, &ctx);
+        wait(&mut app, |s| s.projects.len() == 1);
+        let _ = render(&mut app, &ctx);
+        let pos = ctx.read_response(egui::Id::new("project-delete-icon")).expect("trash icon").rect.center();
+        for pressed in [true, false] {
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(workbench_viewport()),
+                events: vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }],
+                ..Default::default()
+            }, |ui| { egui::CentralPanel::default().show(ui, |ui| app.show(ui)); });
+            output.textures_delta.clear();
+        }
+        dump(&mut app, &ctx, &dir, "delete-modal");
+    }
+    // 任务诊断放弃输入视图。
+    {
+        let ctx = egui::Context::default();
+        let mut app = b6_app(&ctx);
+        dismiss_first_launch_settings(&mut app, &ctx);
+        let mut run = b6_run("pinned-project", "running");
+        run.can_abandon = true;
+        let mut state = b6_snapshot(vec![]);
+        state.runs.push(run);
+        app.set_snapshot_for_test(state);
+        app.set_diagnostics_for_test(true);
+        click_label(&mut app, &ctx, "project-work-v1\nrunning  第 1 次\nrun-running");
+        click_label(&mut app, &ctx, "放弃任务…");
+        dump(&mut app, &ctx, &dir, "abandon-view");
+    }
+    // 项目诊断 config 区视图。
+    {
+        let (mut app, ctx) = app(&t.path().join("state-config"), Mode::Local);
+        dismiss_first_launch_settings(&mut app, &ctx);
+        app.send("create".into(), UiCommand::ProjectCreate { name: "盘点".into() });
+        go_to_projects(&mut app, &ctx);
+        wait(&mut app, |s| s.projects.len() == 1);
+        expand_project_directories(&mut app, &ctx);
+        click_label(&mut app, &ctx, "执行依赖配置");
+        dump(&mut app, &ctx, &dir, "config-view");
     }
 }
 

@@ -922,7 +922,7 @@ impl Workbench {
                     });
                     for (key, command) in skill_commands { self.send(key, command); }
                     egui::CentralPanel::default().show(ui, |ui| {
-                        ui.label("技能导入、列表与绑定。项目页左栏入口保留；顶栏“技能”直达此页。");
+                        ui.label("技能导入、列表与绑定。");
                     });
                 }
             }
