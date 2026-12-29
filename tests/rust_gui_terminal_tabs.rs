@@ -103,29 +103,27 @@ fn terminal_page_shows_instant_local_entry_and_drops_creation_form() {
     assert!(!text.contains("启动（自动排队）"), "the queue-submit button must be gone: {text}");
 }
 
-/// 点「＋」图标立刻出现本地会话图标（标题悬停即显）；再点出现第二个；
-/// 悬停某会话图标出现 ✕，点它关闭那个会话（VS Code 标签口径）。
+/// 点「＋」立刻出现本地会话行（`>_ 本地 1`，标题悬停即显）；再点出现第二行；
+/// 行右端 ✕ 点它关闭那个会话（Termius 会话条口径）。
 /// 这里驱动的是真实 ConPTY（Windows 上直接可用）。
 #[test]
 fn local_tabs_open_instantly_and_close_individually() {
     let t = tempfile::tempdir().unwrap();
     let (mut app, ctx) = app(t.path(), Mode::Local);
     click_label(&mut app, &ctx, "＋");
-    hover_label(&mut app, &ctx, ">_");
+    hover_label(&mut app, &ctx, ">_ 本地 1");
     let one = rendered_text(&render(&mut app, &ctx));
-    assert!(one.contains("本地 1"), "first local tab must reveal its title on hover: {one}");
+    assert!(one.contains("本地 shell · 本地 1"), "first local tab must reveal its title on hover: {one}");
     click_label(&mut app, &ctx, "＋");
-    hover_label(&mut app, &ctx, ">_·2");
     let two = rendered_text(&render(&mut app, &ctx));
-    assert!(two.contains("本地 1") && two.contains("本地 2"), "second local tab must appear: {two}");
-    // 悬停「本地 1」的图标出现 ✕：点它关闭，「本地 2」幸存。
-    hover_label(&mut app, &ctx, ">_");
+    assert!(two.contains(">_ 本地 1") && two.contains(">_ 本地 2"), "second local tab must appear with its own title: {two}");
+    // 「本地 1」行右端的 ✕：点它关闭，「本地 2」幸存。
+    hover_label(&mut app, &ctx, ">_ 本地 1");
     click_label(&mut app, &ctx, "✕");
     let after = rendered_text(&render(&mut app, &ctx));
     assert!(!after.contains("本地 1"), "closed tab must disappear from the rail: {after}");
-    hover_label(&mut app, &ctx, ">_");
     let survivor = rendered_text(&render(&mut app, &ctx));
-    assert!(survivor.contains("本地 2"), "remaining tab must survive (icon deduped to plain >_): {survivor}");
+    assert!(survivor.contains(">_ 本地 2"), "remaining tab must survive with its own title: {survivor}");
 }
 
 /// 没有配置 Worker 时点「☁」：必须可见地停在本地并说明原因（错误横幅在
@@ -180,10 +178,10 @@ fn remote_shell_spec_rejects_empty_password_visibly() {
     assert!(error.contains("172.28.8.221"), "error must name the affected host: {error}");
 }
 
-/// Termius 化（2026-12-28，用户裁定「Worker 即主机」；2026-12-29 图标化）：
-/// 每台已配置 Worker 一个主机图标（IPv4 取末段），悬停显完整主机名与状态，
-/// 点图标零表单直连**该台** Worker；没有存密码时可见报错并点名该主机
-/// （证明路由到的是被点的那台）。
+/// Termius 化（2026-12-28，用户裁定「Worker 即主机」；2026-12-29 第二轮
+/// 按用户截图改为完整 IP 行）：每台已配置 Worker 一行「色点 + 完整 IP」，
+/// 悬停显状态说明，点行零表单直连**该台** Worker；没有存密码时可见报错
+/// 并点名该主机（证明路由到的是被点的那台）。
 #[test]
 fn host_rows_click_connects_that_specific_worker() {
     let t = tempfile::tempdir().unwrap();
@@ -191,21 +189,21 @@ fn host_rows_click_connects_that_specific_worker() {
     app.set_configured_workers_for_test(["172.28.8.221", "192.0.2.50", "", ""], "");
     app.set_page_for_test(desktop::Page::Terminal);
     let text = rendered_text(&render(&mut app, &ctx));
-    assert!(text.contains("221"), "each configured worker must be a host icon (last octet): {text}");
-    assert!(text.contains("50"), "second worker must also be a host icon: {text}");
-    hover_label(&mut app, &ctx, "50");
+    assert!(text.contains("○ 172.28.8.221"), "each configured worker must be a full-IP row (unconfigured dot): {text}");
+    assert!(text.contains("○ 192.0.2.50"), "second worker must also be a full-IP row: {text}");
+    hover_label(&mut app, &ctx, "○ 192.0.2.50");
     let text = rendered_text(&render(&mut app, &ctx));
-    assert!(text.contains("192.0.2.50"), "hovering a host icon must reveal the full host: {text}");
+    assert!(text.contains("192.0.2.50"), "hovering a host row must reveal the full host: {text}");
     assert!(text.contains("待配置"), "hover must reveal the host status: {text}");
-    click_label(&mut app, &ctx, "50");
+    click_label(&mut app, &ctx, "○ 192.0.2.50");
     let after = rendered_text(&render(&mut app, &ctx));
     assert!(after.contains("192.0.2.50 密码为空"), "clicking a host with no stored password must name that host: {after}");
     assert!(!after.contains("172.28.8.221 密码为空"), "error must be about the clicked host only: {after}");
 }
 
-/// 会话图标归属各自主机（Termius 分组的图标化形态）：worker 主机的会话
-/// 图标先于派生主机的会话图标；没有 Worker 凭据的主机（203.0.113.9）的
-/// 会话也有图标，完整主机身份悬停即显。
+/// 会话行归属各自主机（Termius 分组）：worker 主机的会话行先于派生主机
+/// 的会话行；没有 Worker 凭据的主机（203.0.113.9）的会话也有自己的行，
+/// 完整主机身份悬停即显。
 #[test]
 fn sessions_render_grouped_under_their_host_rows() {
     fn session_row(id: &str, host: &str, label: &str, status: &str) -> RemoteSessionView {
@@ -255,17 +253,17 @@ fn sessions_render_grouped_under_their_host_rows() {
         queued_projects: vec![],
     });
     let text = rendered_text(&render(&mut app, &ctx));
-    assert!(text.contains("221"), "worker's session renders as a host-initial icon: {text}");
-    assert!(text.contains("9"), "session host without credentials still gets an icon (last octet): {text}");
-    let worker_icon = text.find("221").unwrap();
-    let orphan_icon = text.find("9").unwrap();
-    assert!(worker_icon < orphan_icon, "worker-host sessions precede derived-host sessions: {text}");
-    hover_label(&mut app, &ctx, "221");
+    assert!(text.contains("● 172.28.8.221"), "worker's session renders as a full-IP row: {text}");
+    assert!(text.contains("● 203.0.113.9"), "session host without credentials still gets a full-IP row: {text}");
+    let worker_row = text.find("● 172.28.8.221").unwrap();
+    let orphan_row = text.find("● 203.0.113.9").unwrap();
+    assert!(worker_row < orphan_row, "worker-host sessions precede derived-host sessions: {text}");
+    hover_label(&mut app, &ctx, "● 172.28.8.221");
     let text = rendered_text(&render(&mut app, &ctx));
     // 状态点按 affordance（账本行还没有实时视图 → ○占位；与旧 host 行同款）。
     assert!(text.contains("172.28.8.221 · ○running 实时会话"),
-        "hovering a session icon reveals host + session identity: {text}");
-    hover_label(&mut app, &ctx, "9");
+        "hovering a session row reveals host + session identity: {text}");
+    hover_label(&mut app, &ctx, "● 203.0.113.9");
     let text = rendered_text(&render(&mut app, &ctx));
     assert!(text.contains("203.0.113.9 · ○unknown 恢复会话"),
         "orphan host identity lives in the hover too: {text}");
@@ -292,7 +290,7 @@ fn new_tab_holds_keyboard_focus_immediately() {
     assert!(ctx.memory(|memory| memory.focused()).is_some(), "switching tabs must refocus the active terminal");
 }
 
-/// 会话图标悬停出现 ✕：点掉后该会话从 rail 消失（主机占位图标保留）。
+/// 会话行右端 ✕：点掉后该会话从 rail 消失（主机占位行保留）。
 /// 用户需求（2026-12-28）：远程会话要像本地终端一样支持删除。
 #[test]
 fn session_row_close_button_dismisses_it_from_the_rail() {
@@ -342,15 +340,15 @@ fn session_row_close_button_dismisses_it_from_the_rail() {
         ],
     });
     let text = rendered_text(&render(&mut app, &ctx));
-    assert!(text.contains("221"), "session renders as a host-initial icon: {text}");
-    hover_label(&mut app, &ctx, "221");
+    assert!(text.contains("● 172.28.8.221"), "session renders as a full-IP row: {text}");
+    hover_label(&mut app, &ctx, "● 172.28.8.221");
     let text = rendered_text(&render(&mut app, &ctx));
     assert!(text.contains("■exited 实时会话"), "hover reveals the session identity before dismissal: {text}");
     click_label(&mut app, &ctx, "✕");
     let after = rendered_text(&render(&mut app, &ctx));
-    assert!(after.contains("221"), "the host placeholder icon itself must stay: {after}");
-    hover_label(&mut app, &ctx, "221");
+    assert!(after.contains("○ 172.28.8.221"), "the host placeholder row itself must stay (needs-config dot): {after}");
+    hover_label(&mut app, &ctx, "○ 172.28.8.221");
     let after = rendered_text(&render(&mut app, &ctx));
     assert!(!after.contains("■exited 实时会话"), "dismissed session must vanish from the rail: {after}");
-    assert!(after.contains("172.28.8.221"), "host identity now comes from the host placeholder icon: {after}");
+    assert!(after.contains("待配置"), "host identity now comes from the host placeholder row: {after}");
 }

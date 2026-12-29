@@ -1,7 +1,9 @@
 //! 三支柱之终端页：本地 shell + 远程 Worker 真终端，多 tab。用户裁定
-//! （2026-12-29 图标化）：左栏是 VS Code Activity Bar 式图标条——「＋」直接
-//! 开本地 ConPTY shell，「☁」零表单直连 Worker 的登录 shell，动作说明悬停即显
-//! （claude/bobot 等工具本身在远程跑，tmux/断线重连机制保留）。
+//! （2026-12-29 第二轮，按用户截图）：左栏是 Termius 式竖排会话条——顶部
+//! 「＋」直接开本地 ConPTY shell、「☁」零表单直连 Worker 的登录 shell（纯
+//! 图标、说明悬停即显）；下方每行 = 状态色点 + 完整 IP/名称，选中行高亮，
+//! 行右端 ✕ 关会话（claude/bobot 等工具本身在远程跑，tmux/断线重连机制
+//! 保留）。
 //! 用户裁定（2026-12-28 傍晚，Termius 化）：rail 的「远程会话」flat 列表
 //! 升级为「主机」分组列表——每台已配置 Worker 一行（状态点 + 一键连接），
 //! 会话归属各自主机名下；无凭据的会话主机只读列出（不做任意主机录入）。
@@ -20,7 +22,7 @@ use std::rc::Rc;
 use agentranch::core::remote_ledger::RemoteSessionView;
 use agentranch::core::remote_sessions::{RemoteSessions, SessionSpec, SessionView};
 use agentranch::core::service::{AppSnapshot, GatewayView, UiCommand};
-use eframe::egui::{self, RichText};
+use eframe::egui::{self, AtomExt, RichText};
 use egui_xterm::{ScaleMode, TerminalConfig, TerminalInput, TerminalIoError, TerminalRuntime};
 use egui_xterm_pty::{PtyBackend, PtyConfig};
 
@@ -120,21 +122,7 @@ pub fn host_rows<'a>(
     rows
 }
 
-/// 会话/主机图标的短标识（图标化 rail 2026-12-29）：IPv4 取末段（221），
-/// 主机名取首字符（worker-1 → w）；完整身份在悬停提示里。
-fn host_icon_text(host: &str) -> String {
-    let host = host.trim();
-    let parts: Vec<&str> = host.split('.').collect();
-    let is_ipv4 = parts.len() == 4
-        && parts.iter().all(|p| !p.is_empty() && p.len() <= 3 && p.chars().all(|c| c.is_ascii_digit()));
-    if is_ipv4 {
-        parts[3].to_owned()
-    } else {
-        host.chars().next().map(|c| c.to_string()).unwrap_or_else(|| "?".to_owned())
-    }
-}
-
-/// 会话图标的颜色口径：Interactive 绿 / Reconnect 琥珀 / 其余灰。
+/// 会话行色点的颜色口径：Interactive 绿 / Reconnect 琥珀 / 其余灰。
 fn affordance_color(affordance: TabAffordance) -> egui::Color32 {
     match affordance {
         TabAffordance::Interactive => theme::OK_GREEN,
@@ -143,39 +131,46 @@ fn affordance_color(affordance: TabAffordance) -> egui::Color32 {
     }
 }
 
-/// 会话行：图标 + 右上角常驻小 ✕（✕ 平时淡化、悬停变亮）。✕ 必须是图标
-/// 旁边的独立命中区——盖在图标上会抢走 hover（提示不显示）和中心点击
-/// （点击激活会被劫持成关闭）。
-fn session_row_with_close(
+/// rail 行（2026-12-29 第二轮按用户截图，Termius 竖排会话条）：一行 =
+/// 色点 + 完整 IP/名称（文本左对齐、整行宽度），选中行高亮；closable 行
+/// 右端常驻 ✕（淡化、悬停变亮）。✕ 必须是行内的独立命中区——盖在整行上
+/// 会抢走 hover（提示不显示）和行点击（激活被劫持成关闭）。✕ 本身不能用
+/// Button：0.37 的 Button 有「内容+button_padding(8×2)」的硬下限（小矩形
+/// 意图实测被放大居中，盖过别的字形）；用 Ui::interact 精确注册矩形（无
+/// 最小尺寸放大），字形用 painter 画；后注册的命中区在重叠处赢过整行。
+fn rail_row(
     ui: &mut egui::Ui,
     selected: bool,
-    icon_text: egui::RichText,
+    text: egui::RichText,
     tooltip: String,
-) -> (egui::Response, egui::Response) {
-    // ✕ 不能是同行第二个按钮（egui Button 最小宽度撑爆 48px rail），也不能
-    // 盖住整个图标（抢走 hover 和中心点击）。放图标右上角小角标。角标本身
-    // 也不能用 Button：0.37 的 Button 有「内容+button_padding(8×2)」的硬下限
-    // （10×13 的意图实测渲染成 27.5×20，还会被 ui.put 在给定矩形里居中——
-    // 直接盖住图标字形，点字形中心被劫持成关闭）。用 Ui::interact 精确注册
-    // 角标矩形（无最小尺寸放大），字形用 painter 画；后注册的命中区在重叠处
-    // 赢过图标，所以角标矩形内=关闭、字形中心=激活。
-    let icon = ui.add_sized([26., 22.], egui::Button::selectable(selected, icon_text)).on_hover_text(tooltip);
-    let close_rect = egui::Rect::from_min_size(
-        egui::pos2(icon.rect.right() - 10., icon.rect.top() + 2.),
-        egui::vec2(10., 13.),
-    );
-    let close = ui.interact(close_rect, ui.id().with(("row-close", icon.id)), egui::Sense::click());
-    let close_color = if close.hovered() { theme::TEXT } else { theme::MUTED };
-    ui.painter().text(
-        close_rect.center(),
-        egui::Align2::CENTER_CENTER,
-        "✕",
-        egui::FontId::proportional(9.),
-        close_color,
-    );
-    close.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "关闭该会话"));
-    let close = close.on_hover_text("关闭该会话");
-    (icon, close)
+    closable: bool,
+) -> (egui::Response, Option<egui::Response>) {
+    let row = ui
+        .add_sized(
+            [ui.available_width(), 24.],
+            egui::Button::selectable(selected, text.atom_align(egui::Align2::LEFT_CENTER)),
+        )
+        .on_hover_text(tooltip);
+    let close = if closable {
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(row.rect.right() - 20., row.rect.top() + 3.),
+            egui::vec2(17., 18.),
+        );
+        let close = ui.interact(rect, ui.id().with(("row-close", row.id)), egui::Sense::click());
+        let color = if close.hovered() { theme::TEXT } else { theme::MUTED };
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "✕",
+            egui::FontId::proportional(9.),
+            color,
+        );
+        close.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "关闭该会话"));
+        Some(close.on_hover_text("关闭该会话"))
+    } else {
+        None
+    };
+    (row, close)
 }
 
 /// 远程 tab 的可交互形态（由账本状态 + 实时视图 + tmux 能力投影）。
@@ -481,117 +476,130 @@ impl TerminalPage {
 
         // 沉浸模式：rail 整个不渲染；pump/轮询照常，只少画一块面板。
         if !chrome_hidden {
-        // 图标化 rail（用户需求 2026-12-29）：参考 VS Code Activity Bar——
-        // 全部图标、动作说明悬停即显、点图标=执行动作；解释性文字删除。
+        // 竖排左栏（2026-12-29 第二轮按用户截图，Termius 会话条）：每行 =
+        // 状态色点 + 完整 IP/名称（文本左对齐、整行宽），选中行高亮，行右端
+        // ✕ 关会话；顶部动作（＋/☁）保持纯图标、说明悬停即显。
         // 页级错误改到中央横幅：错误必须可见，不能藏进悬停提示。
-        egui::Panel::left("terminal-tabs").resizable(false).exact_size(48.).show(ui, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(2.);
-                let new_local = ui.add_sized([30., 30.], egui::Button::new(RichText::new("＋").size(15.)))
+        egui::Panel::left("terminal-tabs").resizable(false).exact_size(220.).show(ui, |ui| {
+            ui.add_space(2.);
+            let (new_local, new_remote) = ui.horizontal(|ui| {
+                let new_local = ui.add_sized([30., 26.], egui::Button::new(RichText::new("＋").size(15.)))
                     .on_hover_text("新建本地终端（打开本地 shell）");
-                let new_remote = ui.add_sized([30., 30.], egui::Button::new(RichText::new("☁").size(15.)))
+                let new_remote = ui.add_sized([30., 26.], egui::Button::new(RichText::new("☁").size(15.)))
                     .on_hover_text("新建远程终端：连接第一个可用 Worker");
-                ui.add_space(2.);
-                ui.separator();
-                ui.add_space(2.);
-                // 图标文本去重：同标识（同主机多会话 / 多个本地 shell）从第二个
-                // 起追加 ·2 ·3 序号，保证点击目标唯一；身份细节在悬停提示里。
-                let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-                let mut icon_text = |base: &str| -> String {
-                    let n = seen.entry(base.to_owned()).or_insert(0);
-                    *n += 1;
-                    if *n == 1 { base.to_owned() } else { format!("{base}·{n}") }
-                };
-                let mut open_local: Option<usize> = None;
-                let mut close_local: Option<usize> = None;
-                for local in &self.locals {
-                    let selected = matches!(&self.active, Some(Active::Local(id)) if *id == local.id);
-                    let (icon, close) = session_row_with_close(
+                (new_local, new_remote)
+            }).inner;
+            ui.add_space(2.);
+            ui.separator();
+            ui.add_space(2.);
+            // 行文本去重：同主机多会话从第二个起追加 ·2 ·3 序号，保证点击
+            // 目标唯一；身份细节在悬停提示里。
+            let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+            let mut row_label = |base: String| -> String {
+                let n = seen.entry(base.clone()).or_insert(0);
+                *n += 1;
+                if *n == 1 { base } else { format!("{base} ·{n}") }
+            };
+            let mut open_local: Option<usize> = None;
+            let mut close_local: Option<usize> = None;
+            for local in &self.locals {
+                let selected = matches!(&self.active, Some(Active::Local(id)) if *id == local.id);
+                let label = row_label(format!(">_ {}", local.title));
+                let color = if selected { theme::TEXT } else { theme::MUTED };
+                let (hit, close) = rail_row(
+                    ui,
+                    selected,
+                    RichText::new(label).size(12.).color(color),
+                    format!("本地 shell · {}", local.title),
+                    true,
+                );
+                if hit.clicked() { open_local = Some(local.id); }
+                if close.is_some_and(|close| close.clicked()) { close_local = Some(local.id); }
+            }
+            let mut open_remote: Option<String> = None;
+            let mut dismiss_remote: Option<String> = None;
+            let rows = host_rows(&active_workers, &snapshot.gateways, &ledger, &views);
+            for row in &rows {
+                for session in &row.sessions {
+                    let selected = matches!(&self.active, Some(Active::Remote(id)) if *id == session.session_id);
+                    let label = row_label(row.host.clone());
+                    let (hit, close) = rail_row(
                         ui,
                         selected,
-                        RichText::new(icon_text(">_")).size(11.),
-                        format!("本地 shell · {}", local.title),
+                        RichText::new(format!("● {label}")).size(12.).color(affordance_color(session.affordance)),
+                        format!("{} · {}", row.host, session.label),
+                        true,
                     );
-                    if icon.clicked() { open_local = Some(local.id); }
-                    if close.clicked() { close_local = Some(local.id); }
+                    if hit.clicked() { open_remote = Some(session.session_id.clone()); }
+                    if close.is_some_and(|close| close.clicked()) { dismiss_remote = Some(session.session_id.clone()); }
                 }
-                let mut open_remote: Option<String> = None;
-                let mut dismiss_remote: Option<String> = None;
-                let rows = host_rows(&active_workers, &snapshot.gateways, &ledger, &views);
-                for row in &rows {
-                    let base = host_icon_text(&row.host);
-                    for session in &row.sessions {
-                        let selected = matches!(&self.active, Some(Active::Remote(id)) if *id == session.session_id);
-                        let (icon, close) = session_row_with_close(
-                            ui,
-                            selected,
-                            RichText::new(icon_text(&base)).size(12.).color(affordance_color(session.affordance)),
-                            format!("{} · {}", row.host, session.label),
-                        );
-                        if icon.clicked() { open_remote = Some(session.session_id.clone()); }
-                        if close.clicked() { dismiss_remote = Some(session.session_id.clone()); }
-                    }
-                    if row.sessions.is_empty() {
-                        // 没有会话的主机：占位图标，点击零表单直连该台；身份与
-                        // 状态在悬停提示里（Termius「Worker 即主机」口径不变）。
-                        let status_text = match row.status {
-                            HostStatus::Ready => "● 就绪，点击连接",
-                            HostStatus::Busy => "● 占用中，点击连接",
-                            HostStatus::NeedsConfig => "○ 待配置，填好凭据后点击连接",
-                        };
-                        let color = match row.status {
-                            HostStatus::Ready => theme::OK_GREEN,
-                            HostStatus::Busy => theme::WARN,
-                            HostStatus::NeedsConfig => theme::MUTED,
-                        };
-                        let response = ui.add_sized([30., 22.], egui::Button::selectable(false, RichText::new(icon_text(&base)).size(12.).color(color)))
-                            .on_hover_text(format!("{} · {}", row.host, status_text));
-                        if response.clicked() {
-                            if let Some(worker) = row.worker {
-                                match self.start_remote_shell_for(sessions, snapshot, state_dir, worker) {
-                                    Ok(session_id) => { self.error = None; open_remote = Some(session_id); }
-                                    Err(error) => self.error = Some(error),
-                                }
+                if row.sessions.is_empty() {
+                    // 没有会话的主机：占位行，点击零表单直连该台；状态说明在
+                    // 悬停提示里（Termius「Worker 即主机」口径不变）。
+                    let status_text = match row.status {
+                        HostStatus::Ready => "● 就绪，点击连接",
+                        HostStatus::Busy => "● 占用中，点击连接",
+                        HostStatus::NeedsConfig => "○ 待配置，填好凭据后点击连接",
+                    };
+                    let color = match row.status {
+                        HostStatus::Ready => theme::OK_GREEN,
+                        HostStatus::Busy => theme::WARN,
+                        HostStatus::NeedsConfig => theme::MUTED,
+                    };
+                    let glyph = if matches!(row.status, HostStatus::NeedsConfig) { "○" } else { "●" };
+                    let label = row_label(row.host.clone());
+                    let (hit, _) = rail_row(
+                        ui,
+                        false,
+                        RichText::new(format!("{glyph} {label}")).size(12.).color(color),
+                        format!("{} · {}", row.host, status_text),
+                        false,
+                    );
+                    if hit.clicked() {
+                        if let Some(worker) = row.worker {
+                            match self.start_remote_shell_for(sessions, snapshot, state_dir, worker) {
+                                Ok(session_id) => { self.error = None; open_remote = Some(session_id); }
+                                Err(error) => self.error = Some(error),
                             }
                         }
                     }
                 }
-                if let Some(id) = open_local {
-                    self.active = Some(Active::Local(id));
-                    if let Some(local) = self.locals.iter_mut().find(|local| local.id == id) {
-                        local.needs_focus = true;
+            }
+            if let Some(id) = open_local {
+                self.active = Some(Active::Local(id));
+                if let Some(local) = self.locals.iter_mut().find(|local| local.id == id) {
+                    local.needs_focus = true;
+                }
+            }
+            if let Some(id) = close_local {
+                self.locals.retain(|local| local.id != id);
+                if matches!(&self.active, Some(Active::Local(active)) if *active == id) {
+                    self.active = self.locals.first().map(|local| Active::Local(local.id));
+                }
+            }
+            if let Some(id) = open_remote {
+                self.focus_session(&id);
+            }
+            if let Some(id) = dismiss_remote {
+                self.dismiss_session(sessions, &id);
+            }
+            if new_local.clicked() {
+                if let Err(error) = Self::spawn_local(&mut self.locals, &mut self.next_local_id, &ctx) {
+                    self.error = Some(error);
+                } else {
+                    self.active = Some(Active::Local(self.next_local_id - 1));
+                }
+            }
+            if new_remote.clicked() {
+                let first = active_workers.first().copied().ok_or_else(|| "先在“设置”里配置 Worker。".to_owned());
+                match first.and_then(|worker| self.start_remote_shell_for(sessions, snapshot, state_dir, worker)) {
+                    Ok(session_id) => {
+                        self.error = None;
+                        self.focus_session(&session_id);
                     }
+                    Err(error) => self.error = Some(error),
                 }
-                if let Some(id) = close_local {
-                    self.locals.retain(|local| local.id != id);
-                    if matches!(&self.active, Some(Active::Local(active)) if *active == id) {
-                        self.active = self.locals.first().map(|local| Active::Local(local.id));
-                    }
-                }
-                if let Some(id) = open_remote {
-                    self.focus_session(&id);
-                }
-                if let Some(id) = dismiss_remote {
-                    self.dismiss_session(sessions, &id);
-                }
-                if new_local.clicked() {
-                    if let Err(error) = Self::spawn_local(&mut self.locals, &mut self.next_local_id, &ctx) {
-                        self.error = Some(error);
-                    } else {
-                        self.active = Some(Active::Local(self.next_local_id - 1));
-                    }
-                }
-                if new_remote.clicked() {
-                    let first = active_workers.first().copied().ok_or_else(|| "先在“设置”里配置 Worker。".to_owned());
-                    match first.and_then(|worker| self.start_remote_shell_for(sessions, snapshot, state_dir, worker)) {
-                        Ok(session_id) => {
-                            self.error = None;
-                            self.focus_session(&session_id);
-                        }
-                        Err(error) => self.error = Some(error),
-                    }
-                }
-            });
+            }
         });
         } // end !chrome_hidden (rail)
 

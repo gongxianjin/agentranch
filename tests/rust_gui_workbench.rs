@@ -155,7 +155,8 @@ fn immersive_mode_with_active_terminal_keeps_terminal_mesh_covering_central_area
 fn left_strip_texts(output: &egui::FullOutput) -> Vec<String> {
     fn walk(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
         match shape {
-            egui::epaint::Shape::Text(t) if t.pos.x < 48. => out.push(t.galley.job.text.clone()),
+            // 左栏宽 220（2026-12-29 第二轮：Termius 竖排会话条）。
+            egui::epaint::Shape::Text(t) if t.pos.x < 220. => out.push(t.galley.job.text.clone()),
             egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
             _ => {}
         }
@@ -182,10 +183,10 @@ fn mesh_summary(output: &egui::FullOutput) -> (usize, Option<egui::Rect>) {
 // 用户 bug 实测 2026-12-29：沉浸模式只应隐藏顶栏和左栏，不能连「没有终端
 // 可看」的指引一起吞掉——无活动 tab 时中央区不能是一块全黑。
 #[test]
-// 图标化 rail（用户需求 2026-12-29）：左栏全部图标化（VS Code Activity Bar
-// 口径），解释性文字删除；动作说明悬停即显（用户已确认悬停方案）。
+// 左栏（2026-12-29 第二轮按用户截图）：会话/主机行显示完整 IP（色点+全文），
+// 动作按钮（＋/☁）保持纯图标，解释性文字删除；动作说明悬停即显。
 #[test]
-fn terminal_rail_is_icon_only_and_reveals_text_on_hover() {
+fn terminal_rail_rows_show_full_host_text_and_actions_stay_icon_only() {
     let t = tempfile::tempdir().unwrap();
     let (mut app, ctx) = app(t.path(), Mode::Local);
     let text = rendered_text(&render(&mut app, &ctx));
@@ -202,20 +203,20 @@ fn terminal_rail_is_icon_only_and_reveals_text_on_hover() {
     assert!(text.contains("打开本地 shell）"), "hovering the plus icon must reveal its purpose: {text}");
 }
 
-// 会话图标（本地 >_，远程=主机首字符）：悬停出现 ✕ 关闭角标，点 ✕ 关会话。
+// 会话行（本地 `>_ 本地 1`，远程 `● 完整IP`）右端常驻 ✕：点 ✕ 关会话。
 #[test]
-fn rail_session_icons_close_via_hover_revealed_x() {
+fn rail_session_rows_close_via_their_x() {
     let t = tempfile::tempdir().unwrap();
     let (mut app, ctx) = app(t.path(), Mode::Local);
     click_label(&mut app, &ctx, "＋");
     let text = rendered_text(&render(&mut app, &ctx));
-    assert!(text.contains(">_"), "local session must appear as a terminal icon: {text}");
-    hover_label(&mut app, &ctx, ">_");
+    assert!(text.contains(">_ 本地 1"), "local session must appear as a full-text row: {text}");
+    hover_label(&mut app, &ctx, ">_ 本地 1");
     let text = rendered_text(&render(&mut app, &ctx));
-    assert!(text.contains("✕"), "hovering a session icon must reveal the close affordance: {text}");
+    assert!(text.contains("✕"), "the close affordance must render alongside the row: {text}");
     click_label(&mut app, &ctx, "✕");
     let text = rendered_text(&render(&mut app, &ctx));
-    assert!(!text.contains(">_"), "clicking the revealed ✕ must close the session: {text}");
+    assert!(!text.contains(">_"), "clicking ✕ must close the session: {text}");
 }
 
 #[test]

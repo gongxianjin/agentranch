@@ -122,9 +122,9 @@ fn tmux_less_disconnected_row_is_query_only() {
         unreattachable(row("run-d2", "sess-d2", "断线会话", "disconnected", "running", "interactive", None, None)),
     ]);
     go_to_terminal(&mut app, &context);
-    // rail 行的 chip 必须是 △（QueryOnly），不是 ▲（Reconnect）——图标化后
-    // chip 落在悬停提示里、图标颜色灰而非琥珀；断言查询操作条即可。
-    click_label(&mut app, &context, "w");
+    // rail 行的 chip 必须是 △（QueryOnly），不是 ▲（Reconnect）——chip 落在
+    // 悬停提示里、行颜色灰而非琥珀；断言查询操作条即可。
+    click_label(&mut app, &context, "● worker-1");
     let text = rendered(&mut app, &context);
     assert!(text.contains("查询远端"), "query-only bar offers remote query: {text}");
     assert!(!text.contains("重连"), "tmux-less disconnected row must not offer reconnect: {text}");
@@ -176,13 +176,13 @@ fn history_lists_ledger_rows() {
     ]);
     go_to_terminal(&mut app, &context);
     let text = rendered(&mut app, &context);
-    // 账本行身份活在悬停提示里（图标化 rail）；同主机两行图标去重 w/w·2。
+    // 账本行身份活在悬停提示里；同主机两行以 ·2 序号去重保证点击目标唯一。
     assert!(text.contains("worker-1 · ○running 实时会话"), "running ledger row identity surfaces in the hover hint: {text}");
     assert!(text.contains("worker-1 · ○unknown 恢复会话"), "unknown ledger row identity surfaces in the hover hint: {text}");
     // 启动时不自动选中行：中央给空态引导。
     assert!(text.contains("把鼠标放到图标上可查看说明"), "no row is auto-selected on entry: {text}");
-    // 点第二行的图标（w·2 = 同主机第二个会话）→ 中央给“未知/需恢复”操作条。
-    click_label(&mut app, &context, "w·2");
+    // 点第二行（worker-1 ·2 = 同主机第二个会话）→ 中央给“未知/需恢复”操作条。
+    click_label(&mut app, &context, "● worker-1 ·2");
     let text = rendered(&mut app, &context);
     assert!(text.contains("未知/需恢复") && text.contains("查询远端"),
         "unknown row body must offer the query affordance: {text}");
@@ -195,7 +195,7 @@ fn unknown_session_disables_input_and_shows_recover() {
         row("run-u1", "sess-u1", "恢复会话", "unknown", "unknown", "interactive", None, None),
     ]);
     go_to_terminal(&mut app, &context);
-    click_label(&mut app, &context, "w");
+    click_label(&mut app, &context, "● worker-1");
     let text = rendered(&mut app, &context);
     assert!(text.contains("查询远端"), "unknown row must offer the query button: {text}");
     assert!(text.contains("未知/需恢复"), "unknown row must show the unknown/recover copy: {text}");
@@ -210,7 +210,7 @@ fn disconnected_shows_reconnect_button() {
         row("run-d1", "sess-d1", "断线会话", "disconnected", "running", "interactive", None, None),
     ]);
     go_to_terminal(&mut app, &context);
-    click_label(&mut app, &context, "w");
+    click_label(&mut app, &context, "● worker-1");
     let text = rendered(&mut app, &context);
     assert!(text.contains("重连"), "disconnected row must offer reconnect: {text}");
     assert!(text.contains("不重新执行命令"), "reconnect takes over the existing tmux session: {text}");
@@ -225,7 +225,7 @@ fn simple_task_result_shows_diff_hash() {
             Some("abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890")),
     ]);
     go_to_terminal(&mut app, &context);
-    click_label(&mut app, &context, "w");
+    click_label(&mut app, &context, "● worker-1");
     let text = rendered(&mut app, &context);
     assert!(text.contains("diff 摘要") && text.contains("abcdef123456"),
         "terminal simple_task row must show the 12-hex diff digest prefix: {text}");
@@ -321,8 +321,8 @@ fn reconnect_refills_password_from_configured_worker() {
         row(&run_id, "sess-d1", "断线会话", "disconnected", "running", "interactive", None, None),
     ]));
     go_to_terminal(&mut app, &context);
-    // 终端页不自动选中行：先点 rail 图标，中央操作条（重连）才渲染。
-    click_label(&mut app, &context, "w");
+    // 终端页不自动选中行：先点 rail 行，中央操作条（重连）才渲染。
+    click_label(&mut app, &context, "● worker-1");
     assert!(rendered(&mut app, &context).contains("重连"));
     click_label(&mut app, &context, "重连");
     let spec = app.remote_sessions_for_test().entry_spec("sess-d1")
@@ -343,8 +343,8 @@ fn query_without_worker_password_stays_local() {
         row(&run_id, "sess-d1", "断线会话", "unknown", "unknown", "interactive", None, None),
     ]));
     go_to_terminal(&mut app, &context);
-    // 终端页不自动选中行：先点 rail 图标，中央操作条（查询远端）才渲染。
-    click_label(&mut app, &context, "w");
+    // 终端页不自动选中行：先点 rail 行，中央操作条（查询远端）才渲染。
+    click_label(&mut app, &context, "● worker-1");
     let text = rendered(&mut app, &context);
     assert!(text.contains("查询远端"));
     click_label(&mut app, &context, "查询远端");
