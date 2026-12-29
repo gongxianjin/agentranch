@@ -105,13 +105,14 @@ fn immersive_mode_hides_toolbar_and_rail_until_restore_is_clicked() {
     let text = rendered_text(&render(&mut app, &ctx));
     assert!(text.contains("agentranch"), "toolbar starts visible: {text}");
     assert!(left_strip_texts(&render(&mut app, &ctx)).iter().any(|t| t == "☁"), "terminal rail starts visible (icon in left strip): {text}");
-    assert!(text.contains("节点与依赖"), "bottom status strip starts visible: {text}");
+    // 用户裁定 2026-12-29：底部「节点与依赖」状态条从普通页面全部移除，
+    // 完整面板只在诊断模式（strip 不存在，就不存在「沉浸要不要藏它」）。
+    assert!(!text.contains("节点与依赖"), "dependency status strip is gone from normal pages: {text}");
 
     click_label(&mut app, &ctx, "沉浸");
     let text = rendered_text(&render(&mut app, &ctx));
     assert!(!text.contains("agentranch"), "toolbar must hide in immersive mode: {text}");
     assert!(!left_strip_texts(&render(&mut app, &ctx)).iter().any(|t| t == "☁"), "terminal rail must hide in immersive mode: {text}");
-    assert!(!text.contains("节点与依赖"), "bottom status strip must hide too: {text}");
     assert!(text.contains("显示界面"), "a mouse-reachable restore control must remain: {text}");
 
     click_label(&mut app, &ctx, "显示界面");

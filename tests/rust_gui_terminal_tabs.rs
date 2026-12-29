@@ -162,6 +162,101 @@ fn remote_shell_spec_targets_login_shell_of_the_worker() {
     assert_eq!(spec.known_hosts, "known-hosts-lines");
 }
 
+/// 左栏应可拖拽调宽（用户反馈 2026-12-29 第三轮）：拖右缘分隔条 +60px 后，
+/// 行（含行右端 ✕）整体右移、文字不换行（仍是一个 Text shape）；同时 IP 行
+/// 字号加大一档到 13。
+/// 注意（本文件 harness 口径）：click_label 的返回输出是 release 帧渲染，
+/// 点击后果（新 tab 行）在下一帧渲染里才出现——断言前必须再 render 一帧。
+#[test]
+fn terminal_rail_resizes_by_drag_and_rows_follow_width() {
+    let t = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = app(t.path(), Mode::Local);
+    app.set_configured_workers_for_test(["172.28.8.221", "", "", ""], "pw");
+    app.set_page_for_test(desktop::Page::Terminal);
+    let viewport = workbench_viewport();
+
+    fn find_shape(output: &egui::FullOutput, label: &str) -> egui::epaint::TextShape {
+        fn walk(shape: &egui::epaint::Shape, label: &str) -> Option<egui::epaint::TextShape> {
+            match shape {
+                egui::epaint::Shape::Text(s) if s.galley.job.text == label => Some(s.clone()),
+                egui::epaint::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, label)),
+                _ => None,
+            }
+        }
+        output
+            .shapes
+            .iter()
+            .find_map(|c| walk(&c.shape, label))
+            .unwrap_or_else(|| panic!("text shape {label:?} missing; rendered: {}", rendered_text(output)))
+    }
+
+    // IP 行字号 = 13（用户裁定加大一档；第一轮是 12）。
+    let output = render(&mut app, &ctx);
+    let host = find_shape(&output, "○ 172.28.8.221");
+    let size = host.galley.job.sections[0].format.font_id.size;
+    assert!(
+        (size - 13.0).abs() < 0.01,
+        "host row text must render at 13px, got {size}"
+    );
+
+    // 建一个本地 tab（closable 行），让行右端出现 ✕；行在点击的下一帧出现。
+    let _ = click_label(&mut app, &ctx, "＋");
+    let mut output = render(&mut app, &ctx);
+    assert!(rendered_text(&output).contains(">_ 本地 1"), "local tab row missing; rendered:\n{}", rendered_text(&output));
+
+    // ✕ 字形 rect = 行右缘 -20..-3（宽 17），中心 = 右缘 - 11.5 → 反推行右缘。
+    let close = find_shape(&output, "✕");
+    let close_center = close.pos + close.galley.size() / 2.;
+    let row_right = close_center.x + 11.5;
+    let border = egui::pos2(row_right + 4., 300.);
+    let drag = egui::vec2(60., 0.);
+
+    // 悬停分隔条 → 按下 → 按住拖 +60 → 松开（每帧一次 run_ui）。
+    let events_seq = [
+        vec![egui::Event::PointerMoved(border)],
+        vec![
+            egui::Event::PointerMoved(border),
+            egui::Event::PointerButton {
+                pos: border,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            },
+        ],
+        vec![egui::Event::PointerMoved(border + drag)],
+        vec![egui::Event::PointerButton {
+            pos: border + drag,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        }],
+    ];
+    for events in events_seq {
+        output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(viewport),
+                events,
+                ..Default::default()
+            },
+            |ui| { egui::CentralPanel::default().show(ui, |ui| app.show(ui)); },
+        );
+        output.textures_delta.clear();
+    }
+    // 布局后果在下一帧渲染里收口（Panel 宽度随拖动即时更新，取一帧净渲染）。
+    let output = render(&mut app, &ctx);
+
+    // 拖完后行右移 ≈60（rail 变宽、行跟随），且文字仍是单行 galley（未换行）。
+    let close2 = find_shape(&output, "✕");
+    let close2_center = close2.pos + close2.galley.size() / 2.;
+    let moved = close2_center.x - close_center.x;
+    assert!(
+        moved > 40.,
+        "dragging the rail border +60 must widen the rail and move rows (✕ moved {moved:.1}px)"
+    );
+    let host2 = find_shape(&output, "○ 172.28.8.221");
+    assert_eq!(host2.galley.rows.len(), 1, "host row must stay on one line after resize");
+}
+
 /// 密码为空的 Worker：spec 构建必须失败并把原因写给操作者（不得静默）。
 #[test]
 fn remote_shell_spec_rejects_empty_password_visibly() {

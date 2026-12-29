@@ -831,10 +831,10 @@ impl Workbench {
             if let Some(notice) = &self.notice { ui.strong(RichText::new(notice).color(theme::WARN)); }
         });
         } // end !hide_chrome (顶栏)
-        // Node/dependency engineering state: full detail only in diagnostics;
-        // the workflow view keeps a single honest status line so local mode
-        // stays visible before startup (dependency text is an anchor for tests).
-        if !hide_chrome { if self.diagnostics {
+        // 用户裁定 2026-12-29：底部「节点与依赖」状态条从所有普通页面移除
+        //（终端/项目/待办都不再显示一行依赖摘要）；完整面板只在诊断模式。
+        // 依赖状态仍可从顶栏状态点与连接设置弹窗进入查看。
+        if !hide_chrome && self.diagnostics {
         egui::Panel::bottom("dependencies").resizable(true).default_size(155.).show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt("dependency-scroll").max_height(220.).show(ui, |ui| {
                 ui.strong("节点与依赖");
@@ -849,16 +849,7 @@ impl Workbench {
                 ui.small(format!("快照生成：{}；不是远端进度证明。关闭窗口不等于取消任务。", stamp(snapshot.observed_at)));
             });
         });
-        } else {
-            egui::Panel::bottom("dependency-status").default_size(26.).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.small("节点与依赖：");
-                    for d in &snapshot.dependencies {
-                        ui.small(format!("{}：{} · {}", d.id, d.state, d.detail));
-                    }
-                });
-            });
-        } } // end !hide_chrome (底部状态条)
+        } // end !hide_chrome (底部状态条)
         if !self.diagnostics {
             if snapshot.mode == Mode::Real {
                 // 方案 A（2026-12-28）：原 worker-onboarding 顶板整行取消——状态并入

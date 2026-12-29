@@ -131,13 +131,15 @@ fn affordance_color(affordance: TabAffordance) -> egui::Color32 {
     }
 }
 
-/// rail 行（2026-12-29 第二轮按用户截图，Termius 竖排会话条）：一行 =
-/// 色点 + 完整 IP/名称（文本左对齐、整行宽度），选中行高亮；closable 行
-/// 右端常驻 ✕（淡化、悬停变亮）。✕ 必须是行内的独立命中区——盖在整行上
-/// 会抢走 hover（提示不显示）和行点击（激活被劫持成关闭）。✕ 本身不能用
-/// Button：0.37 的 Button 有「内容+button_padding(8×2)」的硬下限（小矩形
-/// 意图实测被放大居中，盖过别的字形）；用 Ui::interact 精确注册矩形（无
-/// 最小尺寸放大），字形用 painter 画；后注册的命中区在重叠处赢过整行。
+/// rail 行（2026-12-29 第二轮按用户截图，Termius 竖排会话条；第三轮行宽
+/// 跟随可拖拽栏宽）：一行 = 色点 + 完整 IP/名称（文本左对齐、整行宽度），
+/// 栏收窄时文本截断加省略号（不换行——`atom_max_width` 有限宽走 epaint 的
+/// Truncate 模式），加宽则多显示；选中行高亮；closable 行右端常驻 ✕（淡化、
+/// 悬停变亮）。✕ 必须是行内的独立命中区——盖在整行上会抢走 hover（提示
+/// 不显示）和行点击（激活被劫持成关闭）。✕ 本身不能用 Button：0.37 的
+/// Button 有「内容+button_padding(8×2)」的硬下限（小矩形意图实测被放大
+/// 居中，盖过别的字形）；用 Ui::interact 精确注册矩形（无最小尺寸放大），
+/// 字形用 painter 画；后注册的命中区在重叠处赢过整行。
 fn rail_row(
     ui: &mut egui::Ui,
     selected: bool,
@@ -145,10 +147,16 @@ fn rail_row(
     tooltip: String,
     closable: bool,
 ) -> (egui::Response, Option<egui::Response>) {
+    let width = ui.available_width();
+    // 文本上限 = 行宽 − 按钮左右 padding(16) − ✕ 区(20) − 余量(4)，
+    // 保证截断态的省略号也不压住行右端的 ✕。
     let row = ui
         .add_sized(
-            [ui.available_width(), 24.],
-            egui::Button::selectable(selected, text.atom_align(egui::Align2::LEFT_CENTER)),
+            [width, 24.],
+            egui::Button::selectable(
+                selected,
+                text.atom_max_width(width - 40.).atom_align(egui::Align2::LEFT_CENTER),
+            ),
         )
         .on_hover_text(tooltip);
     let close = if closable {
@@ -480,7 +488,9 @@ impl TerminalPage {
         // 状态色点 + 完整 IP/名称（文本左对齐、整行宽），选中行高亮，行右端
         // ✕ 关会话；顶部动作（＋/☁）保持纯图标、说明悬停即显。
         // 页级错误改到中央横幅：错误必须可见，不能藏进悬停提示。
-        egui::Panel::left("terminal-tabs").resizable(false).exact_size(220.).show(ui, |ui| {
+        // 第三轮（2026-12-29 用户反馈）：右缘分隔条可拖拽调宽（140–480），
+        // 默认 220；行文本随栏宽截断/舒展（见 rail_row）。
+        egui::Panel::left("terminal-tabs").resizable(true).default_size(220.).min_size(140.).max_size(480.).show(ui, |ui| {
             ui.add_space(2.);
             let (new_local, new_remote) = ui.horizontal(|ui| {
                 let new_local = ui.add_sized([30., 26.], egui::Button::new(RichText::new("＋").size(15.)))
@@ -509,7 +519,7 @@ impl TerminalPage {
                 let (hit, close) = rail_row(
                     ui,
                     selected,
-                    RichText::new(label).size(12.).color(color),
+                    RichText::new(label).size(13.).color(color),
                     format!("本地 shell · {}", local.title),
                     true,
                 );
@@ -526,7 +536,7 @@ impl TerminalPage {
                     let (hit, close) = rail_row(
                         ui,
                         selected,
-                        RichText::new(format!("● {label}")).size(12.).color(affordance_color(session.affordance)),
+                        RichText::new(format!("● {label}")).size(13.).color(affordance_color(session.affordance)),
                         format!("{} · {}", row.host, session.label),
                         true,
                     );
@@ -551,7 +561,7 @@ impl TerminalPage {
                     let (hit, _) = rail_row(
                         ui,
                         false,
-                        RichText::new(format!("{glyph} {label}")).size(12.).color(color),
+                        RichText::new(format!("{glyph} {label}")).size(13.).color(color),
                         format!("{} · {}", row.host, status_text),
                         false,
                     );
