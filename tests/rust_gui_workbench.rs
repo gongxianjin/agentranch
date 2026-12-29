@@ -1311,3 +1311,209 @@ fn fleet_rows_show_each_worker_usage_and_current_project() {
     assert!(modal.contains("空闲"), "idle usage missing: {modal}");
     assert!(modal.contains("当前项目：结算项目B"), "worker-b attribution missing: {modal}");
 }
+
+// ─── 软光栅取证（2026-12-29）───────────────────────────────────────────────
+// headless 环境把 egui 输出的形状光栅成 PNG，肉眼核对布局观感——「美观大方」
+// 不由几何断言代答。零新依赖：Mesh 三角形/矩形/线段/圆 + 文本块近似；
+// PNG 用 stored-deflate（RFC1951）纯手写。设 AR_WIZARD_PNG_OUT 才生效，平时零开销。
+#[test]
+fn wizard_page_rasterizes_to_inspectable_png_when_requested() {
+    let fixture = app; // 后面 `app` 会被元组变量遮蔽，先存函数别名给设置页分支用。
+    // 设置向导模型页可出 PNG（AR_SETTINGS_PNG_OUT）：第二轮输入美观化的目视核对面。
+    if let Some(out_path) = std::env::var("AR_SETTINGS_PNG_OUT").ok() {
+        let t = tempfile::tempdir().unwrap();
+        // 真实模式首启自动弹设置弹窗（无 Worker 配置），暖帧后直接渲染。
+        let (mut app, ctx) = fixture(&t.path().join("state"), Mode::Real);
+        for _ in 0..4 { let _ = render(&mut app, &ctx); }
+        let output = render(&mut app, &ctx);
+        let viewport = workbench_viewport();
+        let img = rasterize_output(&output, viewport.width() as usize, viewport.height() as usize);
+        write_png(&out_path, &img).expect("write settings png");
+        let rect = ctx.read_response(egui::Id::new("onboard-model-token")).expect("api key input").rect;
+        println!("PNG written: {out_path}; api-key rect {rect:?}");
+    }
+    let Some(out_path) = std::env::var("AR_WIZARD_PNG_OUT").ok() else { return };
+    let t = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = app(&t.path().join("state"), Mode::Local);
+    dismiss_first_launch_settings(&mut app, &ctx);
+    app.send("create".into(), UiCommand::ProjectCreate { name: "输入观感".into() });
+    go_to_projects(&mut app, &ctx);
+    wait(&mut app, |s| s.projects.len() == 1);
+    let output = render(&mut app, &ctx);
+    let viewport = workbench_viewport();
+    let img = rasterize_output(&output, viewport.width() as usize, viewport.height() as usize);
+    write_png(&out_path, &img).expect("write png");
+    let rect = ctx.read_response(egui::Id::new("doc-path-input")).expect("doc path input").rect;
+    println!("PNG written: {out_path}; {}x{}; doc-path-input rect {rect:?}", img.w, img.h);
+    // 文本块转储：定位任何可疑的大片文字区（「文字精简」的取证面）。
+    if std::env::var("AR_WIZARD_TEXT_DUMP").is_ok() {
+        fn walk(shape: &egui::epaint::Shape, out: &mut Vec<(egui::Pos2, String)>) {
+            use egui::epaint::Shape;
+            match shape {
+                Shape::Vec(list) => for s in list { walk(s, out); }
+                Shape::Text(t) => out.push((t.pos, t.galley.job.text.chars().take(60).collect())),
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for clipped in &output.shapes { walk(&clipped.shape, &mut texts); }
+        let mut texts: Vec<_> = texts.into_iter().filter(|(pos, _)| pos.y >= 430. && pos.y <= 950.).collect();
+        texts.sort_by_key(|(pos, _)| (pos.y as i32, pos.x as i32));
+        for (pos, text) in texts { println!("text@({:.0},{:.0}) {text:?}", pos.x, pos.y); }
+    }
+}
+
+struct RasterImg { w: usize, h: usize, px: Vec<[u8; 3]> }
+
+impl RasterImg {
+    fn blend(&mut self, x: usize, y: usize, c: egui::Color32, clip: &egui::Rect) {
+        if x >= self.w || y >= self.h { return; }
+        let px_x = x as f32 + 0.5; let px_y = y as f32 + 0.5;
+        if px_x < clip.left() || px_x > clip.right() || px_y < clip.top() || px_y > clip.bottom() { return; }
+        let a = c.a() as u32;
+        if a == 0 { return; }
+        let px = &mut self.px[y * self.w + x];
+        if a == 255 { *px = [c.r(), c.g(), c.b()]; return; }
+        for (ch, src) in px.iter_mut().zip([c.r(), c.g(), c.b()]) {
+            // egui 颜色是预乘 alpha：out = src + dst*(1-a)
+            *ch = (src as u32 + (*ch as u32) * (255 - a) / 255).min(255) as u8;
+        }
+    }
+    fn fill_rect(&mut self, rect: egui::Rect, c: egui::Color32, clip: &egui::Rect) {
+        if c.a() == 0 { return; }
+        let x0 = rect.left().floor().max(0.) as usize; let x1 = (rect.right().ceil() as usize).min(self.w);
+        let y0 = rect.top().floor().max(0.) as usize; let y1 = (rect.bottom().ceil() as usize).min(self.h);
+        for y in y0..y1 { for x in x0..x1 { self.blend(x, y, c, clip); } }
+    }
+    fn stroke_rect(&mut self, rect: egui::Rect, stroke: egui::Stroke, clip: &egui::Rect) {
+        if stroke.width <= 0. || stroke.color.a() == 0 { return; }
+        let w = stroke.width.max(1.);
+        self.fill_rect(egui::Rect::from_min_size(rect.left_top(), egui::vec2(rect.width(), w)), stroke.color, clip);
+        self.fill_rect(egui::Rect::from_min_size(egui::Pos2::new(rect.left(), rect.bottom() - w), egui::vec2(rect.width(), w)), stroke.color, clip);
+        self.fill_rect(egui::Rect::from_min_size(rect.left_top(), egui::vec2(w, rect.height())), stroke.color, clip);
+        self.fill_rect(egui::Rect::from_min_size(egui::Pos2::new(rect.right() - w, rect.top()), egui::vec2(w, rect.height())), stroke.color, clip);
+    }
+    fn line(&mut self, a: egui::Pos2, b: egui::Pos2, stroke: egui::Stroke, clip: &egui::Rect) {
+        if stroke.color.a() == 0 { return; }
+        let steps = ((b.x - a.x).hypot(b.y - a.y) * 2.).ceil().max(1.) as usize;
+        let half = (stroke.width.max(1.) / 2.).ceil() as i32;
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let px = a.x + (b.x - a.x) * t; let py = a.y + (b.y - a.y) * t;
+            for dy in -half..=half { for dx in -half..=half {
+                let x = (px as i32 + dx) as usize; let y = (py as i32 + dy) as usize;
+                self.blend(x, y, stroke.color, clip);
+            } }
+        }
+    }
+    fn tri(&mut self, a: egui::Pos2, b: egui::Pos2, c: egui::Pos2, color: egui::Color32, clip: &egui::Rect) {
+        if color.a() == 0 { return; }
+        let min_x = a.x.min(b.x).min(c.x).floor().max(0.) as usize;
+        let max_x = a.x.max(b.x).max(c.x).ceil() as usize;
+        let min_y = a.y.min(b.y).min(c.y).floor().max(0.) as usize;
+        let max_y = a.y.max(b.y).max(c.y).ceil() as usize;
+        let (ax, ay) = (a.x, a.y); let (bx, by) = (b.x, b.y); let (cx, cy) = (c.x, c.y);
+        let den = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
+        if den.abs() < 1e-6 { return; }
+        for y in min_y..max_y.min(self.h) { for x in min_x..max_x.min(self.w) {
+            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+            let l1 = ((by - cy) * (px - cx) + (cx - bx) * (py - cy)) / den;
+            let l2 = ((cy - ay) * (px - cx) + (ax - cx) * (py - cy)) / den;
+            let l3 = 1. - l1 - l2;
+            if l1 >= -0.001 && l2 >= -0.001 && l3 >= -0.001 { self.blend(x, y, color, clip); }
+        } }
+    }
+}
+
+fn paint_shape(shape: &egui::epaint::Shape, img: &mut RasterImg, clip: &egui::Rect) {
+    use egui::epaint::Shape;
+    match shape {
+        Shape::Noop | Shape::Band(_) | Shape::QuadraticBezier(_) | Shape::CubicBezier(_) | Shape::Callback(_) => {}
+        Shape::Vec(list) => for s in list { paint_shape(s, img, clip); }
+        Shape::Rect(r) => {
+            img.fill_rect(r.rect, r.fill, clip);
+            img.stroke_rect(r.rect, r.stroke, clip);
+        }
+        Shape::LineSegment { points, stroke } => img.line(points[0], points[1], *stroke, clip),
+        Shape::Circle(c) => {
+            let r = c.radius;
+            let bbox = egui::Rect::from_center_size(c.center, egui::vec2(r * 2., r * 2.));
+            let x0 = bbox.left().floor().max(0.) as usize; let x1 = (bbox.right().ceil() as usize).min(img.w);
+            let y0 = bbox.top().floor().max(0.) as usize; let y1 = (bbox.bottom().ceil() as usize).min(img.h);
+            for y in y0..y1 { for x in x0..x1 {
+                let d = ((x as f32 + 0.5 - c.center.x).powi(2) + (y as f32 + 0.5 - c.center.y).powi(2)).sqrt();
+                if d <= r { img.blend(x, y, c.fill, clip); }
+                else if d <= r + c.stroke.width.max(0.) { img.blend(x, y, c.stroke.color, clip); }
+            } }
+        }
+        Shape::Ellipse(_) | Shape::Path(_) => {
+            // PathShape（多边形填充用三角扇近似；描边略）。0.37 面板背景基本是 Rect，此项为兜底。
+        }
+        Shape::Text(t) => {
+            // 文本以半透明块表示覆盖范围（布局观感检查足够；字形无需真渲）。
+            let rect = egui::Rect::from_min_size(t.pos, t.galley.size());
+            img.fill_rect(rect, egui::Color32::from_rgba_premultiplied(150, 150, 158, 70), clip);
+        }
+        Shape::Mesh(mesh) => {
+            let tris = &mesh.indices;
+            for tri in tris.chunks(3) {
+                let (v0, v1, v2) = (&mesh.vertices[tri[0] as usize], &mesh.vertices[tri[1] as usize], &mesh.vertices[tri[2] as usize]);
+                img.tri(v0.pos, v1.pos, v2.pos, v0.color, clip);
+            }
+        }
+    }
+}
+
+fn rasterize_output(output: &egui::FullOutput, w: usize, h: usize) -> RasterImg {
+    let mut img = RasterImg { w, h, px: vec![[24, 24, 28]; w * h] };
+    for clipped in &output.shapes {
+        paint_shape(&clipped.shape, &mut img, &clipped.clip_rect);
+    }
+    img
+}
+
+fn write_png(path: &str, img: &RasterImg) -> std::io::Result<()> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 { crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 }; }
+        }
+        !crc
+    }
+    fn chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&crc32(&[tag.as_slice(), data].concat()).to_be_bytes());
+    }
+    let mut raw = Vec::with_capacity(img.h * (img.w * 3 + 1));
+    for row in img.px.chunks(img.w) {
+        raw.push(0u8); // filter: None
+        for p in row { raw.extend_from_slice(p); }
+    }
+    // zlib wrapper + stored deflate blocks
+    let mut idat = vec![0x78u8, 0x01u8];
+    let mut i = 0usize;
+    while i < raw.len() {
+        let n = (raw.len() - i).min(65535);
+        let last = if i + n >= raw.len() { 1u8 } else { 0u8 };
+        idat.extend_from_slice(&[last, (n & 0xff) as u8, ((n >> 8) & 0xff) as u8, (!(n & 0xff) & 0xff) as u8, (!((n >> 8) & 0xff) & 0xff) as u8]);
+        idat.extend_from_slice(&raw[i..i + n]);
+        i += n;
+    }
+    let (mut a, mut b): (u32, u32) = (1, 0);
+    for &byte in &raw { a = (a + byte as u32) % 65521; b = (b + a) % 65521; }
+    idat.extend_from_slice(&((b << 16) | a).to_be_bytes());
+
+    let mut png = Vec::new();
+    png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&(img.w as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(img.h as u32).to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8bit, RGB
+    chunk(&mut png, b"IHDR", &ihdr);
+    chunk(&mut png, b"IDAT", &idat);
+    chunk(&mut png, b"IEND", &[]);
+    std::fs::write(path, png)
+}
