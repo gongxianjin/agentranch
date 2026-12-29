@@ -1709,6 +1709,26 @@ fn guidance_document_card_is_single_without_losing_confirmation_control() {
     }
 }
 
+// 「文件清单」页的多行输入是主输入：空清单也要有约 5 行的舒适高度与全宽，
+// 不是一行窄条（2026-12-29 用户反馈③ 输入美观）。
+#[cfg(feature = "gui")]
+#[test]
+fn wizard_plan_editor_is_a_roomy_full_width_multiline_box() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut service, id) = streaming_service(root.path(), Arc::new(AtomicBool::new(false)), false);
+    let snapshot = (*service.snapshot()).clone();
+    service.stop();
+    let mut projects = desktop::projects::Projects::default();
+    projects.selected = Some(id.clone());
+    let ctx = eframe::egui::Context::default();
+    let output = hover_frame_projects(&mut projects, &snapshot, &ctx, "● direct project work", Some(1));
+    let _ = output_text(&output);
+    let rect = ctx.read_response(eframe::egui::Id::new("plan-input")).expect("plan editor must render on the 文件清单 page").rect;
+    eprintln!("DEBUG plan rect {rect:?}");
+    assert!(rect.width() >= 400., "plan editor must span the pane: {rect:?}");
+    assert!(rect.height() >= 90., "empty plan must still show ~5 comfortable rows (measured 5 rows + margins ≈ 99px; a one-line strip is ~40px), not a one-line strip: {rect:?}");
+}
+
 #[cfg(feature = "gui")]
 #[test]
 fn guidance_novice_list_uses_document_facts_without_promising_worker_readiness() {

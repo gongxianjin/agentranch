@@ -1093,8 +1093,12 @@ impl Projects {
                         display_plan.iter().map(|step| step.path.clone()).collect::<Vec<_>>().join("\n")
                     });
                     ui.add_space(4.);
-                    let response = ui.add(egui::TextEdit::multiline(&mut buffer)
-                        .desired_rows(display_plan.len().max(1)).desired_width(f32::INFINITY));
+                    // .id()（而非 id_salt）：显式 Id 原样生效，测试可 ctx.read_response 读回；
+                    // id_salt 会被 make_persistent_id 与父 Ui id 混合，测试猜不到。
+                    let response = ui.add(egui::TextEdit::multiline(&mut buffer).id(egui::Id::new("plan-input"))
+                        .hint_text("每行一个路径，例如：\nreadme.md\nsrc/main.py")
+                        .desired_rows(display_plan.len().max(5)).desired_width(f32::INFINITY)
+                        .margin(egui::Margin::symmetric(12, 12)));
                     if response.changed() {
                         self.plan_edits.insert(id.clone(), buffer.clone());
                     }
@@ -1366,7 +1370,10 @@ impl Projects {
                 }
                 ui.small(RichText::new(".md / .txt ≤ 256 KiB；也可以直接把文件拖进窗口").color(theme::MUTED))
                     .on_hover_text("UTF-8 编码；超过 256 KiB 的文件会被拒绝。");
-                ui.add(egui::TextEdit::singleline(&mut self.path).hint_text("设计文档路径（或把文件拖进窗口）").desired_width(f32::INFINITY));
+                // .id()：显式 Id 原样生效，测试可 ctx.read_response 读回（id_salt 会被持久化混合）。
+                ui.add(egui::TextEdit::singleline(&mut self.path).id(egui::Id::new("doc-path-input"))
+                    .hint_text("设计文档路径（或把文件拖进窗口）").desired_width(f32::INFINITY)
+                    .margin(egui::Margin::symmetric(12, 12)));
                 ui.horizontal_wrapped(|ui| {
                     #[cfg(windows)]
                     if ui.add_enabled(self.picker.is_none(), egui::Button::new("选择设计文件…")).clicked() {

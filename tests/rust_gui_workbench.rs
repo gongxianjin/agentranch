@@ -612,6 +612,22 @@ fn clicking_new_project_reaches_real_persisted_core() {
     assert!(!app.snapshot().projects[0].id.is_empty());
     assert!(app.snapshot().projects[0].document.is_none());
 }
+// 向导输入框「美观大方」钉扎（2026-12-29 用户反馈③）：定稿设计页的路径输入
+// 在右窗格内全宽、左对齐，且纵向留白比 egui 默认更舒展（更高的可点区域）。
+#[test]
+fn wizard_document_path_input_is_full_width_and_roomy() {
+    let t = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = app(&t.path().join("state"), Mode::Local);
+    app.send("create".into(), UiCommand::ProjectCreate { name: "输入观感".into() });
+    go_to_projects(&mut app, &ctx);
+    wait(&mut app, |s| s.projects.len() == 1);
+    let output = render(&mut app, &ctx);
+    let rect = ctx.read_response(egui::Id::new("doc-path-input")).expect("document path input must render").rect;
+    eprintln!("DEBUG path rect {rect:?}");
+    assert!(rect.left() >= 255., "input must live in the right pane, left-aligned with section content: {rect:?}");
+    assert!(rect.width() >= 500., "path input must span the pane, not hug the label: {rect:?}");
+    assert!(rect.height() >= 39., "path input must be roomy (roomier vertical padding than the egui default): {rect:?}");
+}
 // A dropped file must become an explicit import action, never an automatic
 // import/confirmation or a sample dispatch. File content still comes from core.
 #[test]
