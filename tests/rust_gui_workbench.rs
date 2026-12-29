@@ -653,6 +653,41 @@ fn skill_zip_input_is_roomy() {
     eprintln!("DEBUG zip rect {rect:?}");
     assert!(rect.height() >= 39., "skill zip input must be roomy, not a default strip: {rect:?}");
 }
+// 次要表面收尾（2026-12-29）：任务诊断里 can_abandon 的 run 必须给出与其它
+// 输入同构的 39px 房间；显式 id 供测试读回（id_salt 会被持久化混合读不到）。
+#[test]
+fn abandon_reason_input_is_roomy_in_diagnostics() {
+    let ctx = egui::Context::default();
+    let mut app = b6_app(&ctx);
+    dismiss_first_launch_settings(&mut app, &ctx);
+    let mut run = b6_run("pinned-project", "running");
+    run.can_abandon = true;
+    let mut state = b6_snapshot(vec![]);
+    state.runs.push(run);
+    app.set_snapshot_for_test(state);
+    app.set_diagnostics_for_test(true);
+    click_label(&mut app, &ctx, "project-work-v1\nrunning  第 1 次\nrun-running");
+    click_label(&mut app, &ctx, "放弃任务…");
+    let _ = render(&mut app, &ctx);
+    let rect = ctx.read_response(egui::Id::new("abandon-reason-input")).expect("abandon reason input must render with an explicit id after 放弃任务…").rect;
+    eprintln!("DEBUG abandon rect {rect:?}");
+    assert!(rect.height() >= 39., "abandon reason input must be roomy, not a default strip: {rect:?}");
+}
+// 项目诊断的「执行依赖配置」里 config 路径输入同样要房间的输入，不许默认窄条。
+#[test]
+fn diagnostics_config_path_input_is_roomy() {
+    let t = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = app(&t.path().join("state"), Mode::Local);
+    app.send("create".into(), UiCommand::ProjectCreate { name: "诊断输入".into() });
+    go_to_projects(&mut app, &ctx);
+    wait(&mut app, |s| s.projects.len() == 1);
+    expand_project_directories(&mut app, &ctx);
+    click_label(&mut app, &ctx, "执行依赖配置");
+    let _ = render(&mut app, &ctx);
+    let rect = ctx.read_response(egui::Id::new("config-path-input")).expect("config path input must render with an explicit id inside 执行依赖配置").rect;
+    eprintln!("DEBUG config rect {rect:?}");
+    assert!(rect.height() >= 39., "diagnostics config path input must be roomy, not a default strip: {rect:?}");
+}
 // A dropped file must become an explicit import action, never an automatic
 // import/confirmation or a sample dispatch. File content still comes from core.
 #[test]

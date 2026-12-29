@@ -1275,7 +1275,9 @@ impl Projects {
                 .id_salt("project-config")
                 .show(ui, |ui| {
                     ui.label("配置文件路径（由后台读取，不自动启动任务）");
-                    ui.text_edit_singleline(&mut self.config_path);
+                    // .id()：显式 Id 原样生效，测试可 read_response 读回；全宽 + 12px
+                    // 内边距与其它输入同构（2026-12-29 次要表面收尾）。
+                    ui.add(egui::TextEdit::singleline(&mut self.config_path).id(egui::Id::new("config-path-input")).desired_width(f32::INFINITY).margin(egui::Margin::symmetric(12, 12)));
                     action(ui, pending, commands, "加载执行配置", !self.config_path.trim().is_empty(), "project-configure", "project-configure".into(), UiCommand::ProjectConfigure { config_path: PathBuf::from(self.config_path.trim()) });
                 });
         }

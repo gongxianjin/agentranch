@@ -1385,7 +1385,9 @@ impl Workbench {
             if self.abandon_for.as_deref() == Some(r.id.as_str()) {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("放弃原因（必填）：");
-                    ui.text_edit_singleline(&mut self.abandon_reason);
+                    // .id()：显式 Id 原样生效，测试可 read_response 读回；全宽 + 12px
+                    // 内边距与其它输入同构（2026-12-29 次要表面收尾）。
+                    ui.add(egui::TextEdit::singleline(&mut self.abandon_reason).id(egui::Id::new("abandon-reason-input")).desired_width(f32::INFINITY).margin(egui::Margin::symmetric(12, 12)));
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.checkbox(&mut self.abandon_force, "强制（worker 账本仍显示执行中）");
