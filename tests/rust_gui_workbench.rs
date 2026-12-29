@@ -116,6 +116,49 @@ fn immersive_mode_hides_toolbar_and_rail_until_restore_is_clicked() {
     assert!(text.contains("本地 shell 与远程 Worker 终端共用同一渲染器"), "rail must come back after restore: {text}");
 }
 
+// 用户 bug 实测 2026-12-29：开着终端进沉浸，终端 widget 不能被顶部的恢复条
+// 挤成窗口底部一条细缝（egui with_layout(Align::Center) 会吞掉剩余全部高度），
+// 终端字形网格必须仍然覆盖中央区。
+#[test]
+fn immersive_mode_with_active_terminal_keeps_terminal_mesh_covering_central_area() {
+    let t = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = app(t.path(), Mode::Local);
+    click_label(&mut app, &ctx, "＋ 新建终端");
+    // 等终端 widget 完成首帧布局（字形/背景网格以 Mesh 绘制，无需等 PTY 出字）。
+    let mut mesh_ready = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let out = render(&mut app, &ctx);
+        let (verts, bbox) = mesh_summary(&out);
+        if verts > 50 && bbox.as_ref().is_some_and(|r| r.height() > 300.0) { mesh_ready = true; break; }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(mesh_ready, "non-immersive local terminal must paint a large mesh before immersive mode");
+    click_label(&mut app, &ctx, "沉浸");
+    let after = render(&mut app, &ctx);
+    let (verts, bbox) = mesh_summary(&after);
+    let bbox = bbox.expect("terminal mesh must still exist in immersive mode");
+    assert!(verts > 50, "terminal mesh must keep its glyphs/background in immersive mode, got {verts} verts");
+    assert!(
+        bbox.top() < 300.0 && bbox.height() > 300.0,
+        "terminal mesh must cover the central area below the restore strip, got bbox {bbox:?}"
+    );
+}
+
+fn mesh_summary(output: &egui::FullOutput) -> (usize, Option<egui::Rect>) {
+    use egui::epaint::Shape;
+    let mut verts = 0usize;
+    let mut bbox: Option<egui::Rect> = None;
+    for clipped_shape in &output.shapes {
+        if let Shape::Mesh(m) = &clipped_shape.shape {
+            verts += m.vertices.len();
+            let r = m.calc_bounds();
+            bbox = Some(match bbox { None => r, Some(a) => a.union(r) });
+        }
+    }
+    (verts, bbox)
+}
+
 // 用户 bug 实测 2026-12-29：沉浸模式只应隐藏顶栏和左栏，不能连「没有终端
 // 可看」的指引一起吞掉——无活动 tab 时中央区不能是一块全黑。
 #[test]

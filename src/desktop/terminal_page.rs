@@ -642,10 +642,14 @@ impl TerminalPage {
         chrome_hidden: bool,
     ) {
         // 沉浸模式恢复口：终端吃键盘焦点，恢复控件必须鼠标可达。细条贴顶，
-        // 只占一行。
+        // 只占一行。注意不能用 with_layout(right_to_left(Align::Center)) 直接
+        // 放在中央区——Align::Center 会把剩余全部高度划给恢复条，把终端挤压
+        // 成窗口底部一条细缝（用户实测 bug 2026-12-29，egui 吞高度坑）。
         if chrome_hidden {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("显示界面").clicked() { self.restore_chrome = true; }
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    if ui.small_button("显示界面").clicked() { self.restore_chrome = true; }
+                });
             });
         }
         let Some(active) = self.active.clone() else {
