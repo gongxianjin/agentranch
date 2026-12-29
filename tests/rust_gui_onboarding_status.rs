@@ -910,7 +910,7 @@ fn secret_fields_clear_after_accepted_submit_and_failure_receipt() {
 fn accepted_provision_receipt_restores_worker_password_for_remote_terminal() {
     // Bug（用户实测 2026-12-29）：提交「自动准备并连接 Worker」后内存密码按防泄漏
     // 约定立即清空，但连接设置已把明文存入本机 SQLite；成功回执落地时必须从
-    // 配置库重载 Worker 列表，否则「＋ 远程终端」和主机行永远报「密码为空」。
+    // 配置库重载 Worker 列表，否则「☁」新建远程终端和主机行永远报「密码为空」。
     // 失败路径不受影响（secret_fields_clear_after_accepted_submit_and_failure_receipt 继续钉住）。
     let context = egui::Context::default();
     let entered = Arc::new(Barrier::new(2));
@@ -930,8 +930,8 @@ fn accepted_provision_receipt_restores_worker_password_for_remote_terminal() {
     let workers = workbench.configured_workers_for_test();
     assert_eq!(workers.len(), 1, "reload must not change the worker count");
     assert_eq!(workers[0].3, "synthetic-password", "success receipt must restore the saved password from the connection settings store so remote terminals can start");
-    // 操作者可见结果：终端页「＋ 远程终端」不再报「密码为空」。
-    click_label(&mut workbench, &context, "＋ 远程终端");
+    // 操作者可见结果：终端页「☁」新建远程终端不再报「密码为空」（图标化 rail）。
+    click_label(&mut workbench, &context, "☁");
     let text = rendered(&mut workbench, &context);
     assert!(!text.contains("密码为空"), "remote terminal must start after a successful provision: {text}");
     release.store(true, Ordering::Release);

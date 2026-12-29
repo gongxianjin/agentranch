@@ -11,6 +11,10 @@ fn workbench_viewport() -> egui::Rect {
 
 fn app(state: &Path, mode: Mode) -> (desktop::Workbench, egui::Context) {
     let ctx = egui::Context::default();
+    // 图标化 rail（2026-12-29）的悬停提示测试：egui tooltip 有真实时间门槛
+    //（静止 delay/点击后 0.1s 抑制/同层「第一个赢」要等旧的自己关），headless
+    // 连帧全部过不了。用 egui 的调试开关让所有悬停提示无条件渲染（生产不变）。
+    ctx.memory_mut(|mem| mem.set_everything_is_visible(true));
     let app = desktop::Workbench::new(ServiceOptions { mode, state_dir: state.into(), worker_exe: env!("CARGO_BIN_EXE_aw-cli").into(), gateway_key: None, gateway_model_token: None, remote_sessions: None }, &ctx).unwrap();
     (app, ctx)
 }
@@ -79,16 +83,16 @@ fn seek_text(app: &mut desktop::Workbench, ctx: &egui::Context, needle: &str) ->
     }
     panic!("GUI text not reachable after bounded scrolling: {needle}");
 }
-// 用户裁定 2026-12-28（下午）：终端页像 Windows Terminal——「＋ 新建终端」
-// 直接开本地 shell；远程终端零表单直连 Worker。旧「新建远程会话」表单删除。
-// （上午的 remote-only 裁定仍约束项目/作业编排：任务执行在远程 Worker 上。）
+// 用户裁定 2026-12-28（下午）：终端页像 Windows Terminal——「＋」图标直接
+// 开本地 shell；「☁」零表单直连 Worker（2026-12-29 图标化 rail）。旧
+// 「新建远程会话」表单删除。（remote-only 裁定仍约束项目/作业编排。）
 #[test]
 fn terminal_page_offers_instant_local_tabs_and_zero_form_remote() {
     let t = tempfile::tempdir().unwrap();
     let (mut app, ctx) = app(t.path(), Mode::Local);
     let text = rendered_text(&render(&mut app, &ctx));
-    assert!(text.contains("＋ 新建终端"), "instant local terminal entry must be offered: {text}");
-    assert!(text.contains("＋ 远程终端"), "zero-form remote terminal entry must be offered: {text}");
+    assert!(text.contains("＋"), "instant local terminal entry must be offered: {text}");
+    assert!(text.contains("☁"), "zero-form remote terminal entry must be offered: {text}");
     assert!(!text.contains("新建远程会话"), "the creation form must be gone: {text}");
 }
 
@@ -100,20 +104,20 @@ fn immersive_mode_hides_toolbar_and_rail_until_restore_is_clicked() {
     let (mut app, ctx) = app(t.path(), Mode::Local);
     let text = rendered_text(&render(&mut app, &ctx));
     assert!(text.contains("agentranch"), "toolbar starts visible: {text}");
-    assert!(text.contains("本地 shell 与远程 Worker 终端共用同一渲染器"), "terminal rail starts visible: {text}");
+    assert!(left_strip_texts(&render(&mut app, &ctx)).iter().any(|t| t == "☁"), "terminal rail starts visible (icon in left strip): {text}");
     assert!(text.contains("节点与依赖"), "bottom status strip starts visible: {text}");
 
     click_label(&mut app, &ctx, "沉浸");
     let text = rendered_text(&render(&mut app, &ctx));
     assert!(!text.contains("agentranch"), "toolbar must hide in immersive mode: {text}");
-    assert!(!text.contains("本地 shell 与远程 Worker 终端共用同一渲染器"), "terminal rail must hide in immersive mode: {text}");
+    assert!(!left_strip_texts(&render(&mut app, &ctx)).iter().any(|t| t == "☁"), "terminal rail must hide in immersive mode: {text}");
     assert!(!text.contains("节点与依赖"), "bottom status strip must hide too: {text}");
     assert!(text.contains("显示界面"), "a mouse-reachable restore control must remain: {text}");
 
     click_label(&mut app, &ctx, "显示界面");
     let text = rendered_text(&render(&mut app, &ctx));
     assert!(text.contains("agentranch"), "toolbar must come back after restore: {text}");
-    assert!(text.contains("本地 shell 与远程 Worker 终端共用同一渲染器"), "rail must come back after restore: {text}");
+    assert!(left_strip_texts(&render(&mut app, &ctx)).iter().any(|t| t == "☁"), "rail must come back after restore: {text}");
 }
 
 // 用户 bug 实测 2026-12-29：开着终端进沉浸，终端 widget 不能被顶部的恢复条
@@ -123,7 +127,7 @@ fn immersive_mode_hides_toolbar_and_rail_until_restore_is_clicked() {
 fn immersive_mode_with_active_terminal_keeps_terminal_mesh_covering_central_area() {
     let t = tempfile::tempdir().unwrap();
     let (mut app, ctx) = app(t.path(), Mode::Local);
-    click_label(&mut app, &ctx, "＋ 新建终端");
+    click_label(&mut app, &ctx, "＋");
     // 等终端 widget 完成首帧布局（字形/背景网格以 Mesh 绘制，无需等 PTY 出字）。
     let mut mesh_ready = false;
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -145,6 +149,22 @@ fn immersive_mode_with_active_terminal_keeps_terminal_mesh_covering_central_area
     );
 }
 
+/// 左条带（rail 宽 48px）里画出的文本。rail 图标化后「☁/＋/>_」既出现在
+/// rail 图标里也出现在中央空态指引文字里；只有左条带坐标才能独证 rail 本体
+/// 的显隐（沉浸测试用）。
+fn left_strip_texts(output: &egui::FullOutput) -> Vec<String> {
+    fn walk(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::epaint::Shape::Text(t) if t.pos.x < 48. => out.push(t.galley.job.text.clone()),
+            egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    output.shapes.iter().for_each(|c| walk(&c.shape, &mut out));
+    out
+}
+
 fn mesh_summary(output: &egui::FullOutput) -> (usize, Option<egui::Rect>) {
     use egui::epaint::Shape;
     let mut verts = 0usize;
@@ -162,6 +182,43 @@ fn mesh_summary(output: &egui::FullOutput) -> (usize, Option<egui::Rect>) {
 // 用户 bug 实测 2026-12-29：沉浸模式只应隐藏顶栏和左栏，不能连「没有终端
 // 可看」的指引一起吞掉——无活动 tab 时中央区不能是一块全黑。
 #[test]
+// 图标化 rail（用户需求 2026-12-29）：左栏全部图标化（VS Code Activity Bar
+// 口径），解释性文字删除；动作说明悬停即显（用户已确认悬停方案）。
+#[test]
+fn terminal_rail_is_icon_only_and_reveals_text_on_hover() {
+    let t = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = app(t.path(), Mode::Local);
+    let text = rendered_text(&render(&mut app, &ctx));
+    assert!(!text.contains("共用同一渲染器"), "rail must drop engineering narration: {text}");
+    assert!(!text.contains("＋ 新建终端"), "rail actions must be icon-only: {text}");
+    assert!(!text.contains("在 Worker 上打开"), "rail must drop remote narration: {text}");
+    assert!(text.contains("☁"), "remote action must be a cloud icon: {text}");
+    hover_label(&mut app, &ctx, "☁");
+    let text = rendered_text(&render(&mut app, &ctx));
+    // 断言词取 tooltip 独有片段（空态指引里也有「新建远程终端」，避免空断言）。
+    assert!(text.contains("连接第一个可用 Worker"), "hovering the cloud icon must reveal its purpose: {text}");
+    hover_label(&mut app, &ctx, "＋");
+    let text = rendered_text(&render(&mut app, &ctx));
+    assert!(text.contains("打开本地 shell）"), "hovering the plus icon must reveal its purpose: {text}");
+}
+
+// 会话图标（本地 >_，远程=主机首字符）：悬停出现 ✕ 关闭角标，点 ✕ 关会话。
+#[test]
+fn rail_session_icons_close_via_hover_revealed_x() {
+    let t = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = app(t.path(), Mode::Local);
+    click_label(&mut app, &ctx, "＋");
+    let text = rendered_text(&render(&mut app, &ctx));
+    assert!(text.contains(">_"), "local session must appear as a terminal icon: {text}");
+    hover_label(&mut app, &ctx, ">_");
+    let text = rendered_text(&render(&mut app, &ctx));
+    assert!(text.contains("✕"), "hovering a session icon must reveal the close affordance: {text}");
+    click_label(&mut app, &ctx, "✕");
+    let text = rendered_text(&render(&mut app, &ctx));
+    assert!(!text.contains(">_"), "clicking the revealed ✕ must close the session: {text}");
+}
+
+#[test]
 fn immersive_mode_without_open_terminal_still_shows_guidance() {
     let t = tempfile::tempdir().unwrap();
     let (mut app, ctx) = app(t.path(), Mode::Local);
@@ -178,7 +235,7 @@ fn default_workbench_starts_on_terminal_and_projects_stay_design_led_not_sample_
     let t = tempfile::tempdir().unwrap();
     let (mut app, ctx) = app(t.path(), Mode::Local);
     let text = rendered_text(&render(&mut app, &ctx));
-    assert!(text.contains("主机"), "startup must land on the terminal page (Termius host rail): {text}");
+    assert!(left_strip_texts(&render(&mut app, &ctx)).iter().any(|t| t == "☁"), "startup must land on the terminal page (icon rail): {text}");
     assert!(!text.contains("sum-native-v1"), "fixed diagnostic template must not be the primary workflow");
     app.set_page_for_test(desktop::Page::Projects);
     let text = rendered_text(&render(&mut app, &ctx));
@@ -198,6 +255,28 @@ fn dismiss_first_launch_settings(app: &mut desktop::Workbench, ctx: &egui::Conte
     for _ in 0..3 { render(app, ctx); }
     click_label(app, ctx, "关闭设置");
     for _ in 0..3 { render(app, ctx); }
+}
+
+/// 悬停模拟（图标化 rail 用户需求 2026-12-29：文字补充悬停即显）。
+/// 只移动指针不按键，随后的 render 输出里应出现 tooltip 文本。
+fn hover_label(app: &mut desktop::Workbench, ctx: &egui::Context, label: &str) -> egui::FullOutput {
+    fn center(shape: &egui::epaint::Shape, label: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::epaint::Shape::Text(s) if s.galley.job.text == label => Some(s.pos + s.galley.size() / 2.),
+            egui::epaint::Shape::Vec(shapes) => shapes.iter().find_map(|shape| center(shape, label)),
+            _ => None,
+        }
+    }
+    let output = render(app, ctx);
+    let pos = output.shapes.iter().find_map(|shape| center(&shape.shape, label)).unwrap_or_else(|| panic!("missing hoverable label {label}; rendered text: {}", rendered_text(&output)));
+    let viewport = workbench_viewport();
+    let mut out = ctx.run_ui(egui::RawInput {
+        screen_rect: Some(viewport),
+        events: vec![egui::Event::PointerMoved(pos)],
+        ..Default::default()
+    }, |ui| { egui::CentralPanel::default().show(ui, |ui| app.show(ui)); });
+    out.textures_delta.clear();
+    out
 }
 
 fn click_label(app: &mut desktop::Workbench, ctx: &egui::Context, label: &str) -> egui::FullOutput {
@@ -785,7 +864,7 @@ fn toolbar_terminal_entry_opens_first_class_terminal_page_and_back_restores_proj
     assert!(projects.contains("新建项目"), "projects page must be open first: {projects}");
     click_label(&mut app, &ctx, "终端");
     let terminal = rendered_text(&render(&mut app, &ctx));
-    assert!(terminal.contains("＋ 新建终端"), "toolbar 终端 must open the first-class terminal page: {terminal}");
+    assert!(terminal.contains("☁"), "toolbar 终端 must open the first-class terminal page: {terminal}");
     assert!(!terminal.contains("新建项目"), "terminal page must be mutually exclusive with the project page: {terminal}");
     click_label(&mut app, &ctx, "项目");
     let restored = rendered_text(&render(&mut app, &ctx));
@@ -809,12 +888,12 @@ fn terminal_round_trip_preserves_selected_project_detail() {
     assert!(detail.contains("删除项目"), "the created project's detail page must be open first: {detail}");
     click_label(&mut app, &ctx, "终端");
     let terminal = rendered_text(&render(&mut app, &ctx));
-    assert!(terminal.contains("＋ 新建终端"), "terminal page must open over the project detail: {terminal}");
+    assert!(terminal.contains("☁"), "terminal page must open over the project detail: {terminal}");
     assert!(!terminal.contains("删除项目"), "terminal page must hide the project detail entirely: {terminal}");
     click_label(&mut app, &ctx, "项目");
     let restored = rendered_text(&render(&mut app, &ctx));
     assert!(restored.contains("删除项目"), "returning must restore the selected project's detail page: {restored}");
-    assert!(!restored.contains("＋ 新建终端"), "terminal page must be left after returning: {restored}");
+    assert!(!restored.contains("☁"), "terminal page must be left after returning: {restored}");
 }
 
 // 603b858 回归（四页 IA 版）：诊断视图打开时，顶栏“项目”页签必须真正退出诊断
