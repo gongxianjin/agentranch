@@ -1388,14 +1388,16 @@ fn wizard_page_rasterizes_to_inspectable_png_when_requested() {
     if let Some(out_path) = std::env::var("AR_SETTINGS_PNG_OUT").ok() {
         let t = tempfile::tempdir().unwrap();
         // 真实模式首启自动弹设置弹窗（无 Worker 配置），暖帧后直接渲染。
+        // AR_SETTINGS_STEP=N：先点 N 次「下一步」走到对应页（1=Worker 页，5=汇总页）。
+        let steps: usize = std::env::var("AR_SETTINGS_STEP").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         let (mut app, ctx) = fixture(&t.path().join("state"), Mode::Real);
         for _ in 0..4 { let _ = render(&mut app, &ctx); }
+        for _ in 0..steps { click_label(&mut app, &ctx, "下一步"); }
         let output = render(&mut app, &ctx);
         let viewport = workbench_viewport();
         let img = rasterize_output(&output, viewport.width() as usize, viewport.height() as usize);
         write_png(&out_path, &img).expect("write settings png");
-        let rect = ctx.read_response(egui::Id::new("onboard-model-token")).expect("api key input").rect;
-        println!("PNG written: {out_path}; api-key rect {rect:?}");
+        println!("PNG written: {out_path}; settings step {steps}");
     }
     let Some(out_path) = std::env::var("AR_WIZARD_PNG_OUT").ok() else { return };
     let t = tempfile::tempdir().unwrap();
