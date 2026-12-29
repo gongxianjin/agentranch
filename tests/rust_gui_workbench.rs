@@ -1319,6 +1319,71 @@ fn fleet_rows_show_each_worker_usage_and_current_project() {
 #[test]
 fn wizard_page_rasterizes_to_inspectable_png_when_requested() {
     let fixture = app; // 后面 `app` 会被元组变量遮蔽，先存函数别名给设置页分支用。
+    // 向导任意页（AR_WIZARD_PAGE_PNG_OUT + AR_WIZARD_PAGE=0..4）：点「下一步 ›」走用户路径。
+    if let Some(out_path) = std::env::var("AR_WIZARD_PAGE_PNG_OUT").ok() {
+        let page: usize = std::env::var("AR_WIZARD_PAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+        let t = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = fixture(&t.path().join("state"), Mode::Local);
+        dismiss_first_launch_settings(&mut app, &ctx);
+        app.send("create".into(), UiCommand::ProjectCreate { name: "输入观感".into() });
+        go_to_projects(&mut app, &ctx);
+        wait(&mut app, |s| s.projects.len() == 1);
+        for _ in 0..page { click_label(&mut app, &ctx, "下一步 ›"); }
+        let output = render(&mut app, &ctx);
+        let viewport = workbench_viewport();
+        let img = rasterize_output(&output, viewport.width() as usize, viewport.height() as usize);
+        write_png(&out_path, &img).expect("write wizard page png");
+        println!("PNG written: {out_path}; wizard page {page}");
+        if std::env::var("AR_WIZARD_TEXT_DUMP").is_ok() {
+            fn walk2(shape: &egui::epaint::Shape, out: &mut Vec<(egui::Pos2, String)>) {
+                match shape {
+                    egui::epaint::Shape::Vec(list) => for s in list { walk2(s, out); }
+                    egui::epaint::Shape::Text(t) => out.push((t.pos, t.galley.job.text.chars().take(60).collect())),
+                    _ => {}
+                }
+            }
+            let mut texts = Vec::new();
+            for clipped in &output.shapes { walk2(&clipped.shape, &mut texts); }
+            texts.sort_by_key(|(pos, _)| (pos.y as i32, pos.x as i32));
+            for (pos, text) in texts { println!("text@({:.0},{:.0}) {text:?}", pos.x, pos.y); }
+        }
+    }
+    // 删除确认弹框（AR_DELETE_MODAL_PNG_OUT）：点左栏垃圾桶图标后的一帧。
+    if let Some(out_path) = std::env::var("AR_DELETE_MODAL_PNG_OUT").ok() {
+        let t = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = fixture(&t.path().join("state"), Mode::Local);
+        dismiss_first_launch_settings(&mut app, &ctx);
+        app.send("create".into(), UiCommand::ProjectCreate { name: "输入观感".into() });
+        go_to_projects(&mut app, &ctx);
+        wait(&mut app, |s| s.projects.len() == 1);
+        let _ = render(&mut app, &ctx);
+        let pos = ctx.read_response(egui::Id::new("project-delete-icon")).expect("trash icon must render").rect.center();
+        for pressed in [true, false] {
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(workbench_viewport()),
+                events: vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }],
+                ..Default::default()
+            }, |ui| { egui::CentralPanel::default().show(ui, |ui| app.show(ui)); });
+            output.textures_delta.clear();
+        }
+        let output = render(&mut app, &ctx);
+        let viewport = workbench_viewport();
+        let img = rasterize_output(&output, viewport.width() as usize, viewport.height() as usize);
+        write_png(&out_path, &img).expect("write delete modal png");
+        println!("PNG written: {out_path}; delete confirm modal");
+    }
+    // 待办页（AR_TODO_PNG_OUT）。
+    if let Some(out_path) = std::env::var("AR_TODO_PNG_OUT").ok() {
+        let t = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = fixture(&t.path().join("state"), Mode::Local);
+        dismiss_first_launch_settings(&mut app, &ctx);
+        app.set_page_for_test(desktop::Page::Todo);
+        let output = render(&mut app, &ctx);
+        let viewport = workbench_viewport();
+        let img = rasterize_output(&output, viewport.width() as usize, viewport.height() as usize);
+        write_png(&out_path, &img).expect("write todo png");
+        println!("PNG written: {out_path}; todo page");
+    }
     // 设置向导模型页可出 PNG（AR_SETTINGS_PNG_OUT）：第二轮输入美观化的目视核对面。
     if let Some(out_path) = std::env::var("AR_SETTINGS_PNG_OUT").ok() {
         let t = tempfile::tempdir().unwrap();
