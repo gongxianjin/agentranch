@@ -628,6 +628,31 @@ fn wizard_document_path_input_is_full_width_and_roomy() {
     assert!(rect.width() >= 500., "path input must span the pane, not hug the label: {rect:?}");
     assert!(rect.height() >= 39., "path input must be roomy (roomier vertical padding than the egui default): {rect:?}");
 }
+// 输入观感统一（2026-12-29 用户反馈③「其他页面依次推理」）：左栏项目名称框
+// 与向导主输入同样舒展（12px 内边距高度），不是 egui 默认贴边窄条。
+#[test]
+fn project_name_input_is_roomy() {
+    let t = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = app(&t.path().join("state"), Mode::Local);
+    dismiss_first_launch_settings(&mut app, &ctx);
+    go_to_projects(&mut app, &ctx);
+    let _ = render(&mut app, &ctx);
+    let rect = ctx.read_response(egui::Id::new("project-name-input")).expect("project name input must render on the projects page").rect;
+    eprintln!("DEBUG name rect {rect:?}");
+    assert!(rect.height() >= 39., "project name input must be roomy, not a default strip: {rect:?}");
+}
+// 技能页的 ZIP 导入输入同样舒展；宽度保持 320（右侧还有三个按钮，不铺满）。
+#[test]
+fn skill_zip_input_is_roomy() {
+    let t = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = app(&t.path().join("state"), Mode::Local);
+    dismiss_first_launch_settings(&mut app, &ctx);
+    app.set_page_for_test(desktop::Page::Skills);
+    let _ = render(&mut app, &ctx);
+    let rect = ctx.read_response(egui::Id::new("skill-zip-input")).expect("skill zip input must render on the skills page").rect;
+    eprintln!("DEBUG zip rect {rect:?}");
+    assert!(rect.height() >= 39., "skill zip input must be roomy, not a default strip: {rect:?}");
+}
 // A dropped file must become an explicit import action, never an automatic
 // import/confirmation or a sample dispatch. File content still comes from core.
 #[test]

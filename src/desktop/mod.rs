@@ -1182,7 +1182,7 @@ impl Workbench {
                     ui.small("三项：模型服务地址、API key、默认模型。全部明文保存在本机 SQLite。");
                     ui.horizontal(|ui| {
                         ui.label("模型服务地址");
-                        if ui.text_edit_singleline(&mut self.onboarding_model_base_url).changed() && !self.token_origin.is_empty() {
+                        if ui.add(egui::TextEdit::singleline(&mut self.onboarding_model_base_url).id(egui::Id::new("onboard-model-url")).margin(egui::Margin::symmetric(12, 12))).changed() && !self.token_origin.is_empty() {
                             self.onboarding_model_token.clear();
                             self.token_origin.clear();
                             self.settings_notice = Some("服务地址已改变，请重新输入 API key；旧保存配置尚未改变。".into());
@@ -1191,12 +1191,12 @@ impl Workbench {
                     });
                     ui.horizontal(|ui| {
                         ui.label("API key");
-                        ui.text_edit_singleline(&mut self.onboarding_model_token);
+                        ui.add(egui::TextEdit::singleline(&mut self.onboarding_model_token).id(egui::Id::new("onboard-model-token")).margin(egui::Margin::symmetric(12, 12)));
                         ui.small("明文输入并保存在本机 SQLite，不写入日志或回执");
                     });
                     ui.horizontal(|ui| {
                         ui.label("默认模型");
-                        ui.text_edit_singleline(&mut self.onboarding_model);
+                        ui.add(egui::TextEdit::singleline(&mut self.onboarding_model).id(egui::Id::new("onboard-model-name")).margin(egui::Margin::symmetric(12, 12)));
                         ui.small("例如 gpt-6.1-sol");
                     });
                 }
@@ -1211,17 +1211,17 @@ impl Workbench {
                         Some(worker) => {
                             ui.horizontal(|ui| {
                                 ui.label("IP");
-                                ui.text_edit_singleline(&mut worker.host);
+                                ui.add(egui::TextEdit::singleline(&mut worker.host).id(egui::Id::new("worker-host").with(index)).margin(egui::Margin::symmetric(12, 12)));
                                 ui.small("例如 192.168.1.20");
                             });
                             ui.horizontal(|ui| {
                                 ui.label("账号");
-                                ui.text_edit_singleline(&mut worker.username);
+                                ui.add(egui::TextEdit::singleline(&mut worker.username).id(egui::Id::new("worker-username").with(index)).margin(egui::Margin::symmetric(12, 12)));
                                 ui.small("通常为 root");
                             });
                             ui.horizontal(|ui| {
                                 ui.label("密码");
-                                ui.text_edit_singleline(&mut worker.password);
+                                ui.add(egui::TextEdit::singleline(&mut worker.password).id(egui::Id::new("worker-password").with(index)).margin(egui::Margin::symmetric(12, 12)));
                                 ui.small("明文输入并保存到本机 SQLite，不写入日志或回执");
                             });
                             remove = ui.small_button("移除这台 Worker").clicked();

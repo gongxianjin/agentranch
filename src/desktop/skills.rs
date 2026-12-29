@@ -228,7 +228,8 @@ impl SkillsPanel {
         }
         ui.horizontal(|ui| {
             ui.label("导入 ZIP");
-            ui.add(egui::TextEdit::singleline(&mut self.zip_path).hint_text("选择或粘贴 .zip 路径").desired_width(320.));
+            ui.add(egui::TextEdit::singleline(&mut self.zip_path).hint_text("选择或粘贴 .zip 路径").desired_width(320.)
+                .id(egui::Id::new("skill-zip-input")).margin(egui::Margin::symmetric(12, 12)));
             if ui.button("选择 ZIP…").clicked() {
                 if let Some(path) = pick_zip() {
                     self.zip_path = path.display().to_string();

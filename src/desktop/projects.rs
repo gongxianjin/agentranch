@@ -720,7 +720,8 @@ impl Projects {
                 // 72 = 26×2 图标 + 2×10 item_spacing：预留不足会让行溢出，
                 // egui 0.37 面板每帧把扩大的 outer_rect 存回状态 → 左栏每帧涨 14px。
                 let field_width = (ui.available_width() - 72.).max(60.);
-                ui.add(egui::TextEdit::singleline(&mut self.name).hint_text("项目名称").desired_width(field_width));
+                ui.add(egui::TextEdit::singleline(&mut self.name).hint_text("项目名称").desired_width(field_width)
+                    .id(egui::Id::new("project-name-input")).margin(egui::Margin::symmetric(12, 12)));
                 let waiting = pending.contains("project-create");
                 let create_enabled = !self.name.trim().is_empty() && !waiting;
                 let create = components::icon_button(ui, "project-create-icon", components::IconKind::Plus, create_enabled,

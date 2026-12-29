@@ -1583,3 +1583,24 @@ fn settings_say_how_a_connected_worker_is_replaced_without_restarting() {
     assert!(text.contains("先在项目页取消或放弃"), "the settings must name the real recovery step: {text}");
     assert!(!text.contains("请关闭并重新打开工作台"), "restart is not the way to replace a connected Worker: {text}");
 }
+
+// 输入观感统一（2026-12-29 用户反馈③「输入要做的美观大方一点」其他页面依次推理）：
+// 设置向导模型页与 Worker 页的输入框要有舒展高度（同向导主输入 12px 内边距），
+// 不是 egui 默认贴边窄条。设置向导是新用户看到的第一张表单。
+#[test]
+fn settings_inputs_are_roomy_on_model_and_worker_pages() {
+    let context = egui::Context::default();
+    let mut app = app(&context);
+    open_settings(&mut app, &context);
+    assert!(rendered(&mut app, &context).contains("模型配置"), "settings wizard must open on the model page");
+    for id in ["onboard-model-url", "onboard-model-token", "onboard-model-name"] {
+        let rect = context.read_response(egui::Id::new(id))
+            .unwrap_or_else(|| panic!("{id} must render on the model page")).rect;
+        assert!(rect.height() >= 39., "{id} must be roomy, not a default strip: {rect:?}");
+    }
+    click_label(&mut app, &context, "下一步");
+    assert!(rendered(&mut app, &context).contains("Worker 配置机"), "wizard must advance to the first worker page");
+    let rect = context.read_response(egui::Id::new("worker-host").with(0))
+        .unwrap_or_else(|| panic!("worker host input must render on the worker page")).rect;
+    assert!(rect.height() >= 39., "worker host input must be roomy: {rect:?}");
+}
