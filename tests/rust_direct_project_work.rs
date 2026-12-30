@@ -1458,7 +1458,7 @@ fn project_page_reports_an_abandoned_task_and_names_the_next_step() {
     assert!(merged.contains("回执提示：名额已释放；可直接提交继续未完成步骤（需等旧任务结束）"), "missing abandoned receipt guidance: {merged}");
     assert!(merged.contains("现在做：点“提交项目”从未完成步骤继续（旧任务未结束时最多等 750 秒）"), "the page must name the recovery step: {merged}");
     assert!(merged.contains("该任务已放弃或取消，Worker 名额已释放；提交从未完成步骤继续（旧任务未结束时最多等 750 秒）。"), "missing abandoned submit guidance: {merged}");
-    for stale in ["执行中", "结果未知", "名额保留", "放弃任务并释放名额", "请新建项目"] {
+    for stale in ["执行中", "结果未知", "名额保留", "放弃任务", "请新建项目"] {
         assert!(!merged.contains(stale), "an abandoned page must not say {stale:?}: {merged}");
     }
     assert!(enabled, "an abandoned run may resume without re-preparing the Worker");
@@ -1499,7 +1499,7 @@ fn abandoned_project_task_stops_blocking_and_resubmits_after_the_worker_is_repre
     assert!(!abandoned.contains("执行中"), "an abandoned task is not running: {abandoned}");
     assert!(!abandoned.contains("结果未知"), "an abandoned task is no longer unknown: {abandoned}");
     assert!(!abandoned.contains("名额保留"), "an abandoned task no longer holds a slot: {abandoned}");
-    assert!(!abandoned.contains("放弃任务并释放名额"), "an abandoned task has nothing left to abandon: {abandoned}");
+    assert!(!abandoned.contains("放弃任务"), "an abandoned task has nothing left to abandon: {abandoned}");
     assert!(workbench_submit_enabled(&mut app, &ctx, &id), "an abandoned run may resume without re-preparing the Worker");
 
     app.send("worker-provision".into(), UiCommand::ProvisionWorker { request: request() });
@@ -1584,7 +1584,7 @@ fn project_page_abandon_button_releases_only_a_slot_holding_task() {
         let (output, commands) = paint(&mut projects, vec![]);
         assert!(commands.is_empty(), "idle frames must not emit: {commands:?}");
         let mut clicked = vec![];
-        if let Some(position) = output.shapes.iter().find_map(|shape| label_center(&shape.shape, "放弃任务并释放名额")) {
+        if let Some(position) = output.shapes.iter().find_map(|shape| label_center(&shape.shape, "放弃任务")) {
             for pressed in [true, false] {
                 clicked.extend(paint(&mut projects, vec![
                     eframe::egui::Event::PointerMoved(position),
@@ -2428,7 +2428,8 @@ fn accepted_submit_selects_project_and_reveals_output_only_once() {
     // The compact detail page fits one screen (secondary sections collapse), so
     // the previous scroll-away check no longer applies; the page must simply
     // stay stable across frames instead of snapping back to the top.
-    assert!(scrolled.contains("模型实时输出（SSE）") || scrolled.contains("‹ 工作台"), "detail page must stay stable: {scrolled}");
+    // （锚是详情头常驻文本；旧锚「‹ 工作台」已随返回按钮图标化移除。）
+    assert!(scrolled.contains("设计文档：已确认"), "detail page must stay stable: {scrolled}");
     projects.begin_live(71, id.clone());
     assert_eq!(projects.selected.as_deref(), Some(id.as_str()), "accepted request must select its own project");
     let mut revealed = String::new();

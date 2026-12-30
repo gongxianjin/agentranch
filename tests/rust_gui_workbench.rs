@@ -431,6 +431,92 @@ fn wizard_nav_and_content_column_are_centered_in_the_panel() {
     assert!(input.width() <= 760., "content column must stay a capped Apple-style column: width={}", input.width());
 }
 
+// 苹果式图标化（2026-12-30 用户反馈②「可以用图标尽量用图标…需要很多文字的
+// 都通过鼠标放在上面才展示」+ 澄清答复「主按钮留字，次要纯图标」）：
+// novice 视图的次要动作改 26×26 画笔图标，完整含义进悬停文本；主按钮留字。
+// 结构钉：图标盒 response ≤30px 见方——文本 Button（padding 9×2 + 字高 15）
+// 装不进这个尺寸，有且仅有图标才注册得出这样的矩形。
+#[test]
+fn novice_header_and_pick_actions_become_icons_with_hover_explanations() {
+    let t = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = app(t.path(), Mode::Local);
+    app.send("project-create".into(), UiCommand::ProjectCreate { name: "图标项目".into() });
+    wait(&mut app, |s| s.projects.len() == 1);
+    go_to_projects(&mut app, &ctx);
+    let output = render(&mut app, &ctx);
+    for (id, hover) in [("back-to-home-icon", "返回工作台"), ("pick-document-icon", "选择设计文件…")] {
+        let rect = ctx.read_response(egui::Id::new(id)).unwrap_or_else(|| panic!("{hover} icon must register {id}")).rect;
+        assert!(rect.width() <= 30. && rect.height() <= 30., "{hover} must be an icon box, not a text button: {rect:?}");
+    }
+    let text = rendered_text(&output);
+    assert!(text.contains("返回工作台"), "back icon must explain itself on hover: {text}");
+    assert!(text.contains("选择设计文件…"), "pick icon must explain itself on hover: {text}");
+    assert!(!find_text_shapes(&output, "导入设计文档").is_empty(), "the primary import action keeps its label");
+}
+
+// 恢复区的图标化与文案精简：刷新/重试改画笔图标（悬停给完整含义），
+// 「放弃任务并释放名额」精简为「放弃任务」+悬停细节；三句常驻说明文字收进悬停。
+// 恢复区对单个 run 在重试与放弃间互斥，所以分两个快照场景各测一侧。
+#[test]
+fn novice_recovery_actions_become_icons_and_copy_trims() {
+    let ctx = egui::Context::default();
+    // 悬停提示断言需要无条件渲染 tooltip（b6_app 不带这个调试开关）。
+    ctx.memory_mut(|mem| mem.set_everything_is_visible(true));
+    let mut app = b6_app(&ctx);
+    // 场景 A：名额被未知任务占住（can_abandon）+ 本机受管目录缺失（刷新图标）。
+    let mut state = b6_snapshot(vec![]);
+    let mut project = b6_project("icon-project", "图标项目", None, false);
+    project.project_path.clear();
+    state.projects.push(project);
+    let mut run = b6_run("icon-project", "unknown");
+    run.can_abandon = true;
+    state.runs.push(run);
+    go_to_projects(&mut app, &ctx);
+    app.set_snapshot_for_test(state);
+    // Real 模式空 base_url 会在启动时自动弹连接设置，遮挡层吞 chips 点击，先关。
+    click_label(&mut app, &ctx, "关闭设置");
+    // 已有 run → 向导初始页 = 4 结果；切到页 3 提交项目看任务恢复/项目目录区。
+    click_label(&mut app, &ctx, "3 提交项目");
+    let output = render(&mut app, &ctx);
+    let refresh = ctx.read_response(egui::Id::new("refresh-project-icon")).expect("refresh icon must register").rect;
+    assert!(refresh.width() <= 30. && refresh.height() <= 30., "refresh must be an icon box, not a text button: {refresh:?}");
+    // tooltip 只在 pointer 事件帧渲染（headless RawInput 无 pointer 时 egui 不画），
+    // 所以把指针移到图标上再取一帧；everything_is_visible 下该帧 dump 含全部悬停文本。
+    let text = rendered_text(&hover_frame(&mut app, &ctx, refresh.center()));
+    assert!(text.contains("准备并校验本机受管目录"), "refresh icon must explain on hover: {text}");
+    assert!(text.contains("释放名额"), "abandon button must keep its confirmation detail on hover: {text}");
+    // 常驻长句收进悬停后，页面默认文本里不再出现。
+    assert!(!text.contains("旧项目缺受管目录"), "directory narration must live in the hover, not the page: {text}");
+    assert!(!text.contains("放弃任务并释放名额"), "abandon label must trim to 放弃任务: {text}");
+
+    // 场景 B：失败但有精确退出证据（can_retry）→ 重试图标，解释收悬停。
+    let mut retried = b6_snapshot(vec![]);
+    let mut retried_project = b6_project("icon-project", "图标项目", None, false);
+    retried_project.project_path.clear();
+    retried.projects.push(retried_project);
+    let mut failed = b6_run("icon-project", "failed");
+    failed.can_retry = true;
+    retried.runs.push(failed);
+    app.set_snapshot_for_test(retried);
+    let _ = render(&mut app, &ctx);
+    let retry = ctx.read_response(egui::Id::new("retry-project-icon")).expect("retry icon must register").rect;
+    assert!(retry.width() <= 30. && retry.height() <= 30., "retry must be an icon box, not a text button: {retry:?}");
+    let retried_text = rendered_text(&hover_frame(&mut app, &ctx, retry.center()));
+    assert!(retried_text.contains("不重放旧结果"), "retry icon must explain on hover: {retried_text}");
+    assert!(!retried_text.contains("已有精确退出证据"), "retry narration must live in the hover, not the page: {retried_text}");
+}
+
+/// 把指针停在 `pos` 上渲染一帧并返回输出（悬停提示断言用）。
+fn hover_frame(app: &mut desktop::Workbench, ctx: &egui::Context, pos: egui::Pos2) -> egui::FullOutput {
+    let mut output = ctx.run_ui(egui::RawInput {
+        screen_rect: Some(workbench_viewport()),
+        events: vec![egui::Event::PointerMoved(pos)],
+        ..Default::default()
+    }, |ui| { egui::CentralPanel::default().show(ui, |ui| app.show(ui)); });
+    output.textures_delta.clear();
+    output
+}
+
 /// 四页 IA：启动落在终端页；断言项目工作流内容的测试先切到“项目”页。
 fn go_to_projects(app: &mut desktop::Workbench, ctx: &egui::Context) {
     app.set_page_for_test(desktop::Page::Projects);

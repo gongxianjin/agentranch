@@ -938,7 +938,8 @@ impl Projects {
         let id = &project.id;
         let document_ready = project.document.as_ref().is_some_and(|document| document.confirmed);
         ui.horizontal_wrapped(|ui| {
-            if ui.button("‹ 工作台").clicked() {
+            // 返回改画笔图标（2026-12-30 苹果式图标化：次要导航纯图标+悬停）。
+            if components::icon_button(ui, "back-to-home-icon", components::IconKind::Back, true, "返回工作台").clicked() {
                 self.open_home();
             }
             ui.label(RichText::new(&project.name).color(theme::TEXT).size(22.).strong());
@@ -1179,8 +1180,9 @@ impl Projects {
             let retry_safe = run.run.detail.get("retry_safe").and_then(|value| value.as_bool()).unwrap_or(false);
             if run.can_retry {
                 components::quiet_section(ui, "任务恢复", |ui| {
-                    ui.label("已有精确退出证据：可安全重试（新建 attempt，不重放旧结果）。");
-                    if ui.button("重试项目").clicked() {
+                    // 图标化+悬停（2026-12-30 苹果式图标化）："已有精确退出证据" 的
+                    // 解释常驻句收进图标悬停。
+                    if components::icon_button(ui, "retry-project-icon", components::IconKind::Retry, true, "重试项目：新建 attempt，不重放旧结果").clicked() {
                         commands.push((format!("retry:{}", run.run.id), UiCommand::Retry { run_id: run.run.id.clone(), attempt: run.run.attempt }));
                     }
                 });
@@ -1193,9 +1195,10 @@ impl Projects {
                     } else {
                         "任务已终止，名额尚未释放。"
                     });
-                    ui.label("确认不再需要结果后，释放名额再重新准备或提交。")
-                        .on_hover_text("系统不会自动重跑未知任务；放弃前请确认结果已不需要。");
-                    if ui.button("放弃任务并释放名额").clicked() {
+                    // 文案精简（2026-12-30）：按钮留破坏性主确认词，细节收悬停。
+                    if ui.button("放弃任务")
+                        .on_hover_text("确认不再需要结果后释放名额；系统不会自动重跑未知任务，未结束任务会挡住删除。")
+                        .clicked() {
                         commands.push((format!("abandon:{}", run.run.id), UiCommand::RunAbandon {
                             run_id: run.run.id.clone(),
                             reason: "用户在项目页放弃占用名额的任务".into(),
@@ -1208,9 +1211,14 @@ impl Projects {
         }
             if project.project_path.is_empty() || project.product_path.is_empty() {
                 components::quiet_section(ui, "项目目录", |ui| {
-                    ui.label("旧项目缺受管目录：刷新准备本机目录，不启动开发。")
-                        .on_hover_text("刷新只准备本机目录，不会派发任何开发任务。");
-                    action(ui, pending, commands, "刷新项目", true, &format!("project:{id}:refresh"), format!("refresh:{id}"), UiCommand::ProjectRefresh { project_id: id.clone() });
+                    // 图标化+悬停（2026-12-30）："旧项目缺受管目录" 解释句收进悬停；
+                    // pending 语义与左栏 ＋ 图标同构（灰显 + 悬停变等待文案）。
+                    let waiting = pending.contains(&format!("refresh:{id}"));
+                    let refresh = components::icon_button(ui, "refresh-project-icon", components::IconKind::Refresh, !waiting,
+                        if waiting { "刷新中：等待回执" } else { "刷新项目：准备并校验本机受管目录，不启动开发" });
+                    if refresh.clicked() && !waiting {
+                        commands.push((format!("refresh:{id}"), UiCommand::ProjectRefresh { project_id: id.clone() }));
+                    }
                 });
             }
             }
@@ -1390,12 +1398,18 @@ impl Projects {
                     .margin(egui::Margin::symmetric(12, 12)));
                 ui.horizontal_wrapped(|ui| {
                     #[cfg(windows)]
-                    if ui.add_enabled(self.picker.is_none(), egui::Button::new("选择设计文件…")).clicked() {
-                        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-                        self.picker = Some(receiver);
-                        let project_id = id.clone();
-                        let ctx = ui.ctx().clone();
-                        std::thread::spawn(move || { let path = pick_document(); let _ = sender.send((project_id, path)); ctx.request_repaint(); });
+                    {
+                        // 图标化（2026-12-30 苹果式：文件选择是工具动作，纯图标+悬停）。
+                        let picking = self.picker.is_some();
+                        let pick = components::icon_button(ui, "pick-document-icon", components::IconKind::Folder, !picking,
+                            if picking { "正在等待文件选择…" } else { "选择设计文件…" });
+                        if pick.clicked() && !picking {
+                            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+                            self.picker = Some(receiver);
+                            let project_id = id.clone();
+                            let ctx = ui.ctx().clone();
+                            std::thread::spawn(move || { let path = pick_document(); let _ = sender.send((project_id, path)); ctx.request_repaint(); });
+                        }
                     }
                     action_step(ui, pending, commands, "导入设计文档", !self.path.trim().is_empty(), primary, &format!("project:{id}:import"), format!("import:{id}"), UiCommand::ProjectImport { project_id: id.clone(), path: PathBuf::from(self.path.trim()) });
                 });

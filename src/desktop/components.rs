@@ -84,6 +84,14 @@ pub(crate) enum IconKind {
     Plus,
     /// Trash can: delete the selected project.
     Trash,
+    /// Left chevron: back to the workbench home.
+    Back,
+    /// Folder: pick a file / open a directory.
+    Folder,
+    /// Circular arrow (clockwise): refresh / re-prepare.
+    Refresh,
+    /// Circular arrow (counter-clockwise): retry with a fresh attempt.
+    Retry,
 }
 
 /// Fixed-`id_salt` click target in a 26×26 box; the caller dispatches on
@@ -114,6 +122,34 @@ pub(crate) fn icon_button(ui: &mut egui::Ui, id_salt: &str, kind: IconKind, enab
             painter.rect_stroke(egui::Rect::from_min_max(egui::pos2(left + 6., top + 9.), egui::pos2(right - 6., bottom - 3.)), 2., stroke, egui::StrokeKind::Outside);
             painter.line_segment([egui::pos2(cx - 2.5, top + 12.), egui::pos2(cx - 2.5, bottom - 6.)], stroke);
             painter.line_segment([egui::pos2(cx + 2.5, top + 12.), egui::pos2(cx + 2.5, bottom - 6.)], stroke);
+        }
+        IconKind::Back => {
+            // ‹ 左箭头：两段折线。
+            let (top, bottom, left, right) = (rect.top(), rect.bottom(), rect.left(), rect.right());
+            let cy = rect.center().y;
+            painter.line_segment([egui::pos2(right - 9., top + 7.), egui::pos2(left + 8., cy)], stroke);
+            painter.line_segment([egui::pos2(left + 8., cy), egui::pos2(right - 9., bottom - 7.)], stroke);
+        }
+        IconKind::Folder => {
+            // 文件夹主体 + 顶部 tab 横线。
+            let (top, bottom, left, right) = (rect.top(), rect.bottom(), rect.left(), rect.right());
+            painter.rect_stroke(egui::Rect::from_min_max(egui::pos2(left + 4., top + 8.), egui::pos2(right - 4., bottom - 5.)), 2., stroke, egui::StrokeKind::Outside);
+            painter.line_segment([egui::pos2(left + 4., top + 8.), egui::pos2(left + 9., top + 5.)], stroke);
+            painter.line_segment([egui::pos2(left + 9., top + 5.), egui::pos2(right - 9., top + 5.)], stroke);
+        }
+        IconKind::Refresh => {
+            // 顺时针圆弧箭头（⟳）：整圆 + 右上出口的两笔箭头。
+            let center = rect.center();
+            painter.circle_stroke(center, 6., stroke);
+            painter.line_segment([center + egui::vec2(2., -8.), center + egui::vec2(6., -8.)], stroke);
+            painter.line_segment([center + egui::vec2(6., -8.), center + egui::vec2(6., -4.)], stroke);
+        }
+        IconKind::Retry => {
+            // 逆时针圆弧箭头（↺）：整圆 + 左上出口的两笔箭头，与 Refresh 镜像区分。
+            let center = rect.center();
+            painter.circle_stroke(center, 6., stroke);
+            painter.line_segment([center + egui::vec2(-2., -8.), center + egui::vec2(-6., -8.)], stroke);
+            painter.line_segment([center + egui::vec2(-6., -8.), center + egui::vec2(-6., -4.)], stroke);
         }
     }
     response
