@@ -80,7 +80,7 @@ fn an_idle_gate_failure_is_told_apart_from_the_total_budget() {
     assert!(midway.contains("中途停止") && !midway.contains("没有送来任何输出"), "{midway}");
     for hint in [never, midway] {
         assert!(hint.contains("空闲上限") && !hint.contains("超时预算"), "{hint}");
-        assert!(hint.contains("放弃任务并释放名额") && hint.contains("重新准备 Worker"), "the next step must be a control the project page has: {hint}");
+        assert!(hint.contains("放弃任务") && hint.contains("重新准备 Worker"), "the next step must be a control the project page has: {hint}");
     }
 }
 

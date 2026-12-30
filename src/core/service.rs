@@ -76,18 +76,18 @@ pub fn unknown_next_step(cause: &str) -> Option<&'static str> {
 }
 
 /// One next step per [`StreamFailure`]. Every step names controls the project
-/// page really has: “放弃任务并释放名额”, then “重新准备 Worker”.
+/// page really has: “放弃任务”, then “重新准备 Worker”.
 fn stream_failure_hint(failure: StreamFailure) -> &'static str {
     match failure {
-        StreamFailure::Idle { output_started: false } => "模型连接已建立（HTTP 200），但网关在空闲上限内没有送来任何输出：多为网关上游排队、限流或该模型不可用，不是 ACL 问题；可点“放弃任务并释放名额”，重新准备 Worker 后再提交，反复出现请更换模型或网关",
-        StreamFailure::Idle { output_started: true } => "模型已开始输出，但中途停止，在空闲上限内没有新内容：多为网关上游断流；可点“放弃任务并释放名额”，重新准备 Worker 后再提交，反复出现请更换模型或网关",
-        StreamFailure::NoOutput => "模型连接已建立（HTTP 200），但直到超时都没有输出任何内容：多为网关上游排队、限流或该模型不可用，不是 ACL 问题；可点“放弃任务并释放名额”，重新准备 Worker 后再提交，反复出现请更换模型或网关",
-        StreamFailure::ReasoningOnly => "模型连接已建立（HTTP 200），到超时为止只收到推理内容，正文一个字都没开始写：这次输入对所选模型可能太重；可点“放弃任务并释放名额”并重新准备 Worker，提交前请缩小设计文档或换推理更快的模型",
-        StreamFailure::Stalled => "模型连接已建立（HTTP 200）并已写出部分正文，但最后 60 秒以上没有新内容直到超时：可能中途停止；可点“放弃任务并释放名额”，重新准备 Worker 后再提交，反复出现请更换模型或网关",
-        StreamFailure::OverBudget => "模型连接已建立（HTTP 200），到超时前不久还在输出，但这次生成超出了超时预算、正文多半没写完：原样重试很可能再次超时；请先拆小设计文档或缩小任务范围，再点“放弃任务并释放名额”并重新准备 Worker 后提交",
-        StreamFailure::FinishedWithoutDone => "模型已发出结束标记，但网关没有正常收尾（未收到结束帧）：多为网关兼容问题；可点“放弃任务并释放名额”，重新准备 Worker 后再提交，并把原因反馈给网关方",
-        StreamFailure::Unrecorded => "模型连接已建立（HTTP 200），但响应流没能在超时预算内读完；这次运行没有记录输出进度，无法判断是模型没有输出、中途停止还是没有写完；可点“放弃任务并释放名额”，重新准备 Worker 后再提交",
-        StreamFailure::Malformed => "模型连接已建立（HTTP 200），但响应流没有正常结束，具体原因见上（finish_reason=length 表示达到模型单次输出上限）；可点“放弃任务并释放名额”，重新准备 Worker 后再提交",
+        StreamFailure::Idle { output_started: false } => "模型连接已建立（HTTP 200），但网关在空闲上限内没有送来任何输出：多为网关上游排队、限流或该模型不可用，不是 ACL 问题；可点“放弃任务”，重新准备 Worker 后再提交，反复出现请更换模型或网关",
+        StreamFailure::Idle { output_started: true } => "模型已开始输出，但中途停止，在空闲上限内没有新内容：多为网关上游断流；可点“放弃任务”，重新准备 Worker 后再提交，反复出现请更换模型或网关",
+        StreamFailure::NoOutput => "模型连接已建立（HTTP 200），但直到超时都没有输出任何内容：多为网关上游排队、限流或该模型不可用，不是 ACL 问题；可点“放弃任务”，重新准备 Worker 后再提交，反复出现请更换模型或网关",
+        StreamFailure::ReasoningOnly => "模型连接已建立（HTTP 200），到超时为止只收到推理内容，正文一个字都没开始写：这次输入对所选模型可能太重；可点“放弃任务”并重新准备 Worker，提交前请缩小设计文档或换推理更快的模型",
+        StreamFailure::Stalled => "模型连接已建立（HTTP 200）并已写出部分正文，但最后 60 秒以上没有新内容直到超时：可能中途停止；可点“放弃任务”，重新准备 Worker 后再提交，反复出现请更换模型或网关",
+        StreamFailure::OverBudget => "模型连接已建立（HTTP 200），到超时前不久还在输出，但这次生成超出了超时预算、正文多半没写完：原样重试很可能再次超时；请先拆小设计文档或缩小任务范围，再点“放弃任务”并重新准备 Worker 后提交",
+        StreamFailure::FinishedWithoutDone => "模型已发出结束标记，但网关没有正常收尾（未收到结束帧）：多为网关兼容问题；可点“放弃任务”，重新准备 Worker 后再提交，并把原因反馈给网关方",
+        StreamFailure::Unrecorded => "模型连接已建立（HTTP 200），但响应流没能在超时预算内读完；这次运行没有记录输出进度，无法判断是模型没有输出、中途停止还是没有写完；可点“放弃任务”，重新准备 Worker 后再提交",
+        StreamFailure::Malformed => "模型连接已建立（HTTP 200），但响应流没有正常结束，具体原因见上（finish_reason=length 表示达到模型单次输出上限）；可点“放弃任务”，重新准备 Worker 后再提交",
     }
 }
 

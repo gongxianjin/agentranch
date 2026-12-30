@@ -1564,7 +1564,7 @@ fn abandoned_project_run_no_longer_reads_as_a_running_task() {
     for expected in ["已放弃", "名额已释放", "继续未完成步骤"] {
         assert!(text.contains(expected), "an abandoned project needs {expected:?}: {text}");
     }
-    for stale in ["执行中", "结果未知", "名额保留", "放弃任务并释放名额", "请新建项目"] {
+    for stale in ["执行中", "结果未知", "名额保留", "放弃任务", "请新建项目"] {
         assert!(!text.contains(stale), "an abandoned project must not read {stale:?}: {text}");
     }
 }
