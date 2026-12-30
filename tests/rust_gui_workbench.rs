@@ -317,12 +317,14 @@ fn project_sidebar_icons_drops_duplicate_entries_and_one_line_rows() {
         let plus_now = ctx.read_response(egui::Id::new("project-create-icon")).expect("plus icon must keep rendering").rect;
         assert_eq!(plus_now, plus_rect, "sidebar width must not drift between frames (panel size feedback loop): {plus_rect:?} -> {plus_now:?}");
     }
-    // 「新建项目」只能是图标的 hover tooltip，不得再是文字按钮：action 按钮文本
-    // 显式 15px（action.rs render），tooltip 用 theme Body 字号 16。everything_is_visible
-    // 下 tooltip 无条件渲染，所以用字号区分两者。
+    // 「新建项目」只能是图标的 hover tooltip，不得再是文字按钮：everything_is_visible
+    // 下 tooltip 无条件渲染，tooltip 字号必须精确等于 theme Body（苹果排版后 Body=15，
+    // 与 action 按钮显式 15 同值——「不是按钮」的结构证明由上方 ≥2 笔画图标钉承担，
+    // 这里钉 tooltip 跟随主题排版而非写死字号）。
+    let body_size = ctx.style_of(egui::Theme::Dark).text_styles[&egui::TextStyle::Body].size;
     for shape in find_text_shapes(&output, "新建项目") {
         let size = shape.galley.job.sections.first().map(|s| s.format.font_id.size).unwrap_or_default();
-        assert!(size > 15., "「新建项目」must be a tooltip (theme body 16), not the old text button (15px): size={size}");
+        assert_eq!(size, body_size, "「新建项目」must be the icon tooltip tracking theme Body, not a standalone button style: size={size} body={body_size}");
     }
     let row = output.shapes.iter().find_map(|c| {
         fn find(shape: &egui::epaint::Shape) -> Option<egui::epaint::TextShape> {
@@ -700,6 +702,29 @@ fn skills_page_footer_copy_is_trimmed() {
     assert!(text.contains("技能导入、列表与绑定。"), "skills footer must keep the functional line: {text}");
     assert!(!text.contains("左栏入口保留"), "skills footer must drop changelog-speak navigation note: {text}");
     assert!(!text.contains("直达此页"), "skills footer must drop changelog-speak navigation note: {text}");
+}
+// 苹果设计语言（用户 2026-12-30 指令：深色底 + apple.com.cn 风格）：
+// 胶囊按钮、苹果深色蓝、发丝线、三级排版、疏朗间距——token 层一次到位。
+#[test]
+fn design_tokens_follow_apple_dark_language() {
+    let t = tempfile::tempdir().unwrap();
+    let (_app, ctx) = app(&t.path().join("state"), Mode::Local);
+    let style = (*ctx.style_of(egui::Theme::Dark)).clone();
+    // 苹果深色蓝作为唯一强调色（主按钮/链接/当前步标记）。
+    assert_eq!(style.visuals.hyperlink_color, egui::Color32::from_rgb(10, 132, 255), "accent must be Apple dark-mode blue");
+    // 按钮胶囊化：交互态统一大圆角 + 加大内边距。
+    assert_eq!(style.visuals.widgets.inactive.corner_radius, egui::CornerRadius::same(18), "buttons must be pill-shaped");
+    assert_eq!(style.visuals.widgets.hovered.corner_radius, egui::CornerRadius::same(18), "buttons must be pill-shaped");
+    assert_eq!(style.spacing.button_padding, egui::vec2(16., 9.), "roomier pill padding");
+    // 疏朗间距（苹果留白比例）。
+    assert_eq!(style.spacing.item_spacing, egui::vec2(12., 10.));
+    // 排版层级：大标题更大气，正文更轻。
+    assert_eq!(style.text_styles[&egui::TextStyle::Heading], egui::FontId::proportional(24.));
+    assert_eq!(style.text_styles[&egui::TextStyle::Body], egui::FontId::proportional(15.));
+    // 窗口/弹窗更圆润。
+    assert_eq!(style.visuals.window_corner_radius, egui::CornerRadius::same(14));
+    // 发丝线：分隔更安静（苹果 separator 深色系）。
+    assert_eq!(style.visuals.widgets.noninteractive.bg_stroke.color, egui::Color32::from_rgb(58, 58, 62));
 }
 // A dropped file must become an explicit import action, never an automatic
 // import/confirmation or a sample dispatch. File content still comes from core.

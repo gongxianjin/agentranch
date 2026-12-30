@@ -717,9 +717,10 @@ impl Projects {
             // ＋ 新建（名字非空可用）、垃圾桶删除（选中详情可用，点击弹确认框）。
             // egui 默认字体缺 ✚ 字形，真机渲染空白——图标一律画笔绘制。
             ui.horizontal(|ui| {
-                // 72 = 26×2 图标 + 2×10 item_spacing：预留不足会让行溢出，
-                // egui 0.37 面板每帧把扩大的 outer_rect 存回状态 → 左栏每帧涨 14px。
-                let field_width = (ui.available_width() - 72.).max(60.);
+                // 76 = 26×2 图标 + 2×12 item_spacing（2026-12-30 苹果间距 10→12 同步调）：
+                // 预留不足会让行溢出，egui 0.37 面板每帧把扩大的 outer_rect 存回
+                // 状态 → 左栏每帧膨胀（曾 14px/帧、本次 4px/帧），点击坐标随之漂移。
+                let field_width = (ui.available_width() - 76.).max(60.);
                 ui.add(egui::TextEdit::singleline(&mut self.name).hint_text("项目名称").desired_width(field_width)
                     .id(egui::Id::new("project-name-input")).margin(egui::Margin::symmetric(12, 12)));
                 let waiting = pending.contains("project-create");

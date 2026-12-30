@@ -7,19 +7,20 @@ pub(crate) const BG: egui::Color32 = egui::Color32::from_rgb(17, 19, 24);
 /// Card and modal surface.
 pub(crate) const CARD_BG: egui::Color32 = egui::Color32::from_rgb(24, 28, 36);
 /// Primary brand color: main buttons, current-step markers, links.
-pub(crate) const BRAND: egui::Color32 = egui::Color32::from_rgb(120, 151, 255);
+/// Apple system blue, dark-mode variant (用户 2026-12-30：苹果设计语言)。
+pub(crate) const BRAND: egui::Color32 = egui::Color32::from_rgb(10, 132, 255);
 /// Completed-step / healthy green.
 pub(crate) const OK_GREEN: egui::Color32 = egui::Color32::from_rgb(69, 211, 154);
 /// Blocker/warning amber for ⚠ cards.
 pub(crate) const WARN: egui::Color32 = egui::Color32::from_rgb(240, 180, 92);
-/// Secondary/helper text.
-pub(crate) const MUTED: egui::Color32 = egui::Color32::from_rgb(139, 149, 167);
+/// Secondary/helper text. Apple secondaryLabel, dark variant.
+pub(crate) const MUTED: egui::Color32 = egui::Color32::from_rgb(142, 142, 147);
 /// Primary text.
 pub(crate) const TEXT: egui::Color32 = egui::Color32::from_rgb(232, 236, 244);
-/// Subtle card border.
-pub(crate) const CARD_STROKE: egui::Color32 = egui::Color32::from_rgb(42, 50, 66);
-/// Hairline used for quiet group dividers; quieter than a card border.
-pub(crate) const HAIRLINE: egui::Color32 = egui::Color32::from_rgb(31, 35, 43);
+/// Subtle card border. Apple separator, dark variant (#3A3A3C).
+pub(crate) const CARD_STROKE: egui::Color32 = egui::Color32::from_rgb(58, 58, 62);
+/// Hairline used for quiet group dividers; quieter than a card border (#2C2C2E).
+pub(crate) const HAIRLINE: egui::Color32 = egui::Color32::from_rgb(44, 44, 46);
 
 /// Install the dark commercial-style workspace visuals.
 pub(crate) fn apply(ctx: &egui::Context) {
@@ -34,25 +35,29 @@ pub(crate) fn apply(ctx: &egui::Context) {
     visuals.selection.stroke = egui::Stroke::new(1., BRAND);
     visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1., CARD_STROKE);
     visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1., MUTED);
-    visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(30, 35, 46);
-    visuals.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(26, 31, 40);
+    visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(10);
+    visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(30, 30, 32);
+    visuals.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(28, 28, 30);
     visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1., TEXT);
-    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(38, 45, 60);
-    visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(34, 40, 53);
+    visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(18);
+    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(44, 44, 46);
+    visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(40, 40, 42);
     visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1., egui::Color32::WHITE);
+    visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(18);
     visuals.widgets.active.bg_fill = BRAND;
     visuals.widgets.active.weak_bg_fill = BRAND;
     visuals.widgets.active.fg_stroke = egui::Stroke::new(1., egui::Color32::WHITE);
-    visuals.window_corner_radius = egui::CornerRadius::same(12);
+    visuals.widgets.active.corner_radius = egui::CornerRadius::same(18);
+    visuals.window_corner_radius = egui::CornerRadius::same(14);
     ctx.set_theme(egui::ThemePreference::Dark);
     ctx.set_visuals_of(egui::Theme::Dark, visuals);
     let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
-    style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(16.));
-    style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(16.));
-    style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(22.));
+    style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(15.));
+    style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(15.));
+    style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(24.));
     style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(13.));
-    style.spacing.item_spacing = egui::vec2(10., 8.);
-    style.spacing.button_padding = egui::vec2(12., 6.);
+    style.spacing.item_spacing = egui::vec2(12., 10.);
+    style.spacing.button_padding = egui::vec2(16., 9.);
     ctx.set_style_of(egui::Theme::Dark, style);
 }
 
