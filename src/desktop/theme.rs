@@ -83,3 +83,12 @@ pub(crate) fn pill(ui: &mut egui::Ui, text: &str, color: egui::Color32) -> egui:
         })
         .response
 }
+
+/// 苹果式居中限宽内容列（2026-12-30 用户反馈「整个页面看起来不对称」）：
+/// 面板宽时内容收成两侧对称留白的窄列（苹果官网签名式排版），面板窄时铺满如旧。
+pub(crate) fn centered<R>(ui: &mut egui::Ui, max_width: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
+    let margin = ((ui.available_width() - max_width) / 2.).max(0.).round() as i8;
+    egui::Frame::new()
+        .outer_margin(egui::Margin { left: margin, right: margin, ..Default::default() })
+        .show(ui, add)
+}

@@ -379,6 +379,58 @@ fn novice_detail_becomes_a_four_page_wizard_with_bottom_nav() {
     let _ = page4;
 }
 
+// 苹果式布局对称钉扎（2026-12-30 用户反馈「整个页面看起来不对称」）：
+// 向导导航条（上一步/页签/下一步）与页面内容列都应在中央面板水平居中——
+// 行左缘到面板左缘的距离 ≈ 面板右缘到行右缘的距离。中央面板背景是输出里
+// 高度最大的填充矩形（顶栏/左栏都更矮，卡片在面板内不高于面板）。
+fn tallest_painted_rect(output: &egui::FullOutput) -> egui::Rect {
+    fn walk(shape: &egui::epaint::Shape, best: &mut Option<egui::Rect>) {
+        match shape {
+            egui::epaint::Shape::Rect(r) if r.fill != egui::epaint::Color32::TRANSPARENT
+                // 中央面板背景：500 ≤ 宽 < 1100 排除顶栏与全屏底色（宽恰 1100）、
+                // 左栏（254 宽）；全场只有中央面板同时够宽够高。
+                && r.rect.width() >= 500. && r.rect.width() < 1100. => {
+                if best.map_or(true, |b| r.rect.height() > b.height()) { *best = Some(r.rect); }
+            }
+            egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| walk(s, best)),
+            _ => {}
+        }
+    }
+    let mut best: Option<egui::Rect> = None;
+    output.shapes.iter().for_each(|c| walk(&c.shape, &mut best));
+    best.expect("central panel background must be the tallest painted rect")
+}
+
+#[test]
+fn wizard_nav_and_content_column_are_centered_in_the_panel() {
+    let t = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = app(t.path(), Mode::Local);
+    app.send("project-create".into(), UiCommand::ProjectCreate { name: "居中项目".into() });
+    wait(&mut app, |s| s.projects.len() == 1);
+    go_to_projects(&mut app, &ctx);
+    let output = render(&mut app, &ctx);
+    let panel = tallest_painted_rect(&output);
+    // 对称性用文本矩形证明（按钮 padding 左右同值，结论同构）；文本精确匹配
+    // 避免把 section 标题等撞进来。
+    let nav = |needle: &str| {
+        find_text_shapes(&output, needle).first().map(|t| {
+            egui::Rect::from_min_size(t.pos, t.galley.size())
+        }).unwrap_or_else(|| panic!("wizard nav text missing: {needle}"))
+    };
+    let prev = nav("‹ 上一步");
+    let next = nav("下一步 ›");
+    let left_gap = prev.left() - panel.left();
+    let right_gap = panel.right() - next.right();
+    assert!((left_gap - right_gap).abs() <= 8., "wizard nav row must be centered in the panel: left_gap={left_gap} right_gap={right_gap} panel={panel:?} prev={prev:?} next={next:?}");
+    // 内容列：定稿设计页的路径输入是全宽子控件，其左右留白与列对称同构；
+    // 且列有上限（苹果签名式窄内容列 ~760），不铺满整个面板。
+    let input = ctx.read_response(egui::Id::new("doc-path-input")).expect("design page path input must render").rect;
+    let input_left_gap = input.left() - panel.left();
+    let input_right_gap = panel.right() - input.right();
+    assert!((input_left_gap - input_right_gap).abs() <= 8., "content column must be centered: left={input_left_gap} right={input_right_gap} input={input:?}");
+    assert!(input.width() <= 760., "content column must stay a capped Apple-style column: width={}", input.width());
+}
+
 /// 四页 IA：启动落在终端页；断言项目工作流内容的测试先切到“项目”页。
 fn go_to_projects(app: &mut desktop::Workbench, ctx: &egui::Context) {
     app.set_page_for_test(desktop::Page::Projects);

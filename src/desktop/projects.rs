@@ -464,9 +464,13 @@ impl Projects {
         if has_run || live_here { 3 } else { 2 }
     }
     /// 翻页向导导航条：固定在详情滚动区外底部（不随内容滚动）。
+    /// 苹果分页栏（2026-12-30 用户反馈「不对称」）：整行水平居中于面板。
+    /// egui 流式横排不吃 main_align——用内建 Aligned 容器（上一帧测量尺寸，
+    /// 首帧隐形 + discard 重画）做未知尺寸内容的居中。
     fn wizard_nav(&mut self, ui: &mut egui::Ui) {
         self.wizard_page = self.wizard_page.min(NOVICE_WIZARD_PAGES.len() - 1);
         ui.separator();
+        egui::Aligned::new(egui::Align2::CENTER_CENTER).show(ui, |ui| {
         ui.horizontal(|ui| {
             if ui.add_enabled(self.wizard_page > 0, egui::Button::new("‹ 上一步")).clicked() {
                 self.wizard_page -= 1;
@@ -479,6 +483,7 @@ impl Projects {
             if ui.add_enabled(self.wizard_page < NOVICE_WIZARD_PAGES.len() - 1, egui::Button::new("下一步 ›")).clicked() {
                 self.wizard_page += 1;
             }
+            });
         });
     }
     /// Workbench 每帧同步技能面板状态，确保左栏按钮文案与实际面板一致。
@@ -925,6 +930,11 @@ impl Projects {
     }
 
     fn detail_novice(&mut self, ui: &mut egui::Ui, project: &ProjectSnapshot, snapshot: &AppSnapshot, pending: &Pending, commands: &mut Vec<(String, UiCommand)>) {
+        // Apple 式窄内容列（2026-12-30 用户反馈「整个页面看起来不对称」）：
+        // 标题、状态行、五步轨、向导四页与回执全部收进居中的 ~760px 列。
+        theme::centered(ui, 760., |ui| self.detail_novice_body(ui, project, snapshot, pending, commands));
+    }
+    fn detail_novice_body(&mut self, ui: &mut egui::Ui, project: &ProjectSnapshot, snapshot: &AppSnapshot, pending: &Pending, commands: &mut Vec<(String, UiCommand)>) {
         let id = &project.id;
         let document_ready = project.document.as_ref().is_some_and(|document| document.confirmed);
         ui.horizontal_wrapped(|ui| {
